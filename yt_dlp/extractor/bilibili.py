@@ -720,7 +720,28 @@ class BiliBiliIE(BilibiliBaseIE):
             'timestamp': 1791775129,
             'upload_date': '20261012',
             '_old_archive_ids': ['bilibili 117425764829567_part1'],
+        }, {
+        'note': 'video with collaborators',
+        'url': 'https://www.bilibili.com/video/BV1449oBzE4F/',
+        'info_dict': {
+            'id': 'BV1449oBzE4F',
+            'ext': 'mp4',
+            'title': '【原创编舞冠军作】【T✰PAZ】野外刷新了异色炫彩mmj！［アンチユー/ANTI YOU］',
+            'tags': list,
+            'description': 'md5:7e27b748b966de01852f23ffdac182e0',
+            'duration': 215.104,
+            'upload_date': '20260503',
+            'uploader': '兮蔷_',
+            'uploader_id': '273745778',
+            'timestamp': 1777802400,
+            'creators': ['兮蔷_', '是洛凉噢', '南流影', '樱桃烧酒Luo', '亿哩哩'],
+            'comment_count': int,
+            'view_count': int,
+            'like_count': int,
+            'thumbnail': r're:^https?://.*\.(jpg|jpeg|png)$',
+            '_old_archive_ids': ['bilibili 116509393296679_part1'],
         },
+        'params': {'skip_download': True},
     }, {
         'url': 'https://www.bilibili.com/video/BV1jL41167ZG/',
         'info_dict': {
@@ -867,6 +888,7 @@ class BiliBiliIE(BilibiliBaseIE):
                 'timestamp': ('pubdate', {int_or_none}),
                 'view_count': (('viewCount', ('stat', 'view')), {int_or_none}),
                 'comment_count': ('stat', 'reply', {int_or_none}),
+                'creators': ('staff', ..., 'name', {str}, all, filter),
             }, get_all=False),
         }
 
