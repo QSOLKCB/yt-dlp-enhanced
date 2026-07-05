@@ -48,9 +48,10 @@ class GronkhIE(InfoExtractor):
         data_json = self._download_json(f'https://backend.gronkh.tv/v3/videos/episode/{video_id}', video_id)['data']
         m3u8_url = traverse_obj(data_json, ('urls', 'playlist'))
         formats, subtitles = self._extract_m3u8_formats_and_subtitles(m3u8_url, video_id)
-        if traverse_obj(data_json, ('urls', 'vtt')):
+        vtt_url = traverse_obj(data_json, ('urls', 'vtt'))
+        if vtt_url:
             subtitles.setdefault('en', []).append({
-                'url': traverse_obj(data_json, ('urls', 'vtt')),
+                'url': vtt_url,
                 'ext': 'vtt',
             })
         return {
