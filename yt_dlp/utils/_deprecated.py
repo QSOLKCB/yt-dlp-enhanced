@@ -85,5 +85,8 @@ def long_to_bytes(n, blocksize=0):
 def encode_compat_str(string, encoding=preferredencoding(), errors='strict'):
     return string if isinstance(string, str) else str(string, encoding, errors)
 
+def encodeArgument(s):
+    return s if isinstance(s, str) else s.decode('ascii')
+
 
 compiled_regex_type = type(re.compile(''))
