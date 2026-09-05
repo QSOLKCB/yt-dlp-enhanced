@@ -122,7 +122,6 @@ from .utils import (
     deprecation_warning,
     determine_ext,
     determine_protocol,
-    encode_compat_str,
     escapeHTML,
     expand_path,
     extract_basic_auth,
@@ -1085,10 +1084,11 @@ class YoutubeDL:
         error = sys.exception()
         if self.params.get('verbose'):
             if tb is None:
-                if error is not None:  # if .trouble has been called from an except block
-                    exc_info = getattr(error, 'exc_info', None)
-                    tb = ''.join(traceback.format_exception(*exc_info)) if exc_info and exc_info[0] else ''
-                    tb += ''.join(traceback.format_exception(error))
+                if sys.exc_info()[0]:  # if .trouble has been called from an except block
+                    tb = ''
+                    if hasattr(sys.exc_info()[1], 'exc_info') and sys.exc_info()[1].exc_info[0]:
+                        tb += ''.join(traceback.format_exception(*sys.exc_info()[1].exc_info))
+                    tb += traceback.format_exc()
                 else:
                     tb_data = traceback.format_list(traceback.extract_stack())
                     tb = ''.join(tb_data)
@@ -1747,7 +1747,7 @@ class YoutubeDL:
                     self.report_error(str(e), e.format_traceback())
                 except Exception as e:
                     if self.params.get('ignoreerrors'):
-                        self.report_error(str(e), tb=encode_compat_str(traceback.format_exc()))
+                        self.report_error(str(e), tb=traceback.format_exc())
                     else:
                         raise
                 break
