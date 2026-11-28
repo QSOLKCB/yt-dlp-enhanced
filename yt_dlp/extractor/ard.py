@@ -386,7 +386,7 @@ class ARDMediathekCollectionIE(InfoExtractor):
         (?:(?:beta|www)\.)?ardmediathek\.de/
         (?![^/?#]+/(?:video|live)/)
         (?:[^/?#]+/)?
-        (?P<playlist>sendung|serie|sammlung|radiobremen|rbb|sw?r|(?:nd|md|b|h)r)/
+        (?P<playlist>sendung|serie|sammlung|film|radiobremen|rbb|sw?r|(?:nd|md|b|h)r)/
         (?:(?P<display_id>[^?#]+?)/)?
         (?P<id>[a-zA-Z0-9-_]+)
         (?:/(?P<season>\d+)(?:/(?P<version>OV|AD))?)?/?(?:[?#]|$)'''
@@ -498,6 +498,15 @@ class ARDMediathekCollectionIE(InfoExtractor):
             'description': 'md5:ada2899f7ea13c65ff47ea56a7e1c6cf',
         },
         'playlist_count': 425,
+    }, {
+        # Type 'film'
+        'url': 'https://www.ardmediathek.de/film/der-talentierte-mr-f/Y3JpZDovL21kci5kZS9zZW5kZXJlaWhlbi8yYjcwOGU3OC04YWNjLTQ4OWEtOThiNy00NmVjNGRhMTQxMzAvcHJvZ3JhbS01MzMxMzYtNTA3ODU5',
+        'info_dict': {
+            'id': 'Y3JpZDovL21kci5kZS9zZW5kZXJlaWhlbi8yYjcwOGU3OC04YWNjLTQ4OWEtOThiNy00NmVjNGRhMTQxMzAvcHJvZ3JhbS01MzMxMzYtNTA3ODU5',
+            'display_id': 'der-talentierte-mr-f',
+            'title': 'Der talentierte Mr. F.',
+        },
+        'playlist_count': 4,
     }, {
         # playlist of type 'sendung'
         'url': 'https://www.ardmediathek.de/ard/sendung/doctor-who/Y3JpZDovL3dkci5kZS9vbmUvZG9jdG9yIHdobw/',
