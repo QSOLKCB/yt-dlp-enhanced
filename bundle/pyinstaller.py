@@ -37,7 +37,8 @@ def main():
     opts = [
         f'--name={name}',
         '--icon=devscripts/logo.ico',
-        '--upx-exclude=vcruntime140.dll',
+        # As of Python 3.15, UPX can cause crashes, so don't use it
+        '--noupx',
         # setuptools and packaging are PyInstaller runtime dependencies,
         # but would be collected due to cffi's imports if we don't exclude
         '--exclude-module=setuptools',

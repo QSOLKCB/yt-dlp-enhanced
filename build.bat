@@ -6,4 +6,4 @@ if "%PY%" EQU "" set PY=py
 %PY% -m pip install -U --pre pyinstaller
 %PY% devscripts/install_deps.py --include pyinstaller
 %PY% devscripts/make_lazy_extractors.py
-%PY% -m bundle.pyinstaller
+%PY% -m bundle.pyinstaller --noupx
