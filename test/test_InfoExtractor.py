@@ -1078,6 +1078,84 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
         self.ie._remove_duplicate_formats(formats)
         self.assertEqual(formats, [bad[0], good, *bad[1:], bad[0].copy()])
 
+    def test_remove_duplicate_formats_distinct_discriminators(self):
+        from unittest.mock import patch
+
+        from yt_dlp.utils import urljoin
+
+        url = 'https://example.com/'
+        base = {'url': url + 'manifest', 'protocol': 'http_dash_segments',
+                'fragment_base_url': url, 'fragments': [{'path': 'seg'}]}
+        a = {**base, 'format_id': 'same', 'ext': 'mp4'}
+        b = {**base, 'format_id': 'same', 'ext': 'm4a'}
+        c = {**base, 'format_id': 'other', 'ext': 'mp4'}
+        with patch('yt_dlp.extractor.common.urljoin', wraps=urljoin) as join:
+            formats = [a, b, c]
+            self.ie._remove_duplicate_formats(formats)
+            self.assertEqual(join.call_count, 0)
+            self.assertEqual(formats, [a, b, c])
+
+        # Repeated discriminators still need full identity; interleaving direct,
+        # preselected and uncertain descriptors must preserve survivor order.
+        distinct = {**a, 'fragments': [{'path': 'different'}]}
+        direct = {'url': url}
+        preselected = {'requested_formats': [a]}
+        unknown = {**base, 'format_id': 1, 'ext': 'mp4'}
+        formats = [a, direct, b, preselected, distinct, a.copy(), unknown,
+                   direct.copy(), c, unknown.copy(), distinct.copy()]
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(formats, [a, direct, b, preselected, distinct, unknown, c])
+
+    def test_remove_duplicate_formats_alternating_duplicate_sequences(self):
+        from unittest.mock import patch
+
+        from yt_dlp.utils import urljoin
+
+        url = 'https://example.com/'
+        first = [{'path': f'{n}.m4s'} for n in range(128)]
+        second = [fragment.copy() for fragment in first]
+        seed = {'url': url + 'manifest', 'protocol': 'http_dash_segments',
+                'fragment_base_url': url, 'fragments': [f.copy() for f in first]}
+        formats = [seed, *({**seed, 'fragments': (first, second)[i % 2]} for i in range(64))]
+        with patch('yt_dlp.extractor.common.urljoin', wraps=urljoin) as join:
+            self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(len(formats), 1)
+        self.assertIs(formats[0], seed)
+        self.assertEqual(join.call_count, 384)
+
+    @unittest.skipUnless(sys.implementation.name == 'cpython', 'CPython allocation tracing required')
+    def test_remove_duplicate_formats_small_calls_release_helpers(self):
+        import gc
+        import tracemalloc
+
+        if tracemalloc.is_tracing():
+            self.skipTest('Independent allocation trace required')
+        url = 'https://example.com/data'
+        ordinary = {'url': url}
+        fragmented = {'url': url, 'fragments': [{'url': url}]}
+        gc_enabled = gc.isenabled()
+        gc.disable()
+        tracemalloc.start()
+        try:
+            before, _ = tracemalloc.get_traced_memory()
+            for _ in range(4000):
+                formats = [ordinary, ordinary.copy()]
+                self.ie._remove_duplicate_formats(formats)
+                self.assertEqual(len(formats), 1)
+            after, _ = tracemalloc.get_traced_memory()
+            self.assertLess(after - before, 256 * 1024)
+
+            for _ in range(1000):
+                formats = [fragmented, fragmented.copy()]
+                self.ie._remove_duplicate_formats(formats)
+                self.assertEqual(len(formats), 1)
+            after, _ = tracemalloc.get_traced_memory()
+            self.assertLess(after - before, 512 * 1024)
+        finally:
+            tracemalloc.stop()
+            if gc_enabled:
+                gc.enable()
+
     def test_parse_m3u8_formats(self):
         _TEST_CASES = [
             (

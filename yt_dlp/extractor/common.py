@@ -1965,13 +1965,43 @@ class InfoExtractor:
     @staticmethod
     def _remove_duplicate_formats(formats):
         # Only stable built-in lists support cross-format object memoization.
-        # Do not invoke a custom collection's iteration or mutation hooks.
         if type(formats) is not list:
             return
-        if len(formats) == 1 and type(formats[0]) is dict and all(
-                type(k) is str for k in formats[0]) and 'fragments' in formats[0]:
-            return
 
+        keep = [True] * len(formats)
+        seen_urls = set()
+        fragmented = []
+        counts = collections.Counter()
+        for index, f in enumerate(formats):
+            # Check raw field names before reserved-key lookups.
+            if type(f) is not dict or any(type(k) is not str for k in f):
+                continue
+            if 'requested_formats' in f:
+                continue
+            fragments = f.get('fragments')
+            if fragments is None:
+                url = f['url']
+                if type(url) is str:
+                    if url in seen_urls:
+                        keep[index] = False
+                    else:
+                        seen_urls.add(url)
+            elif (type(fragments) is list or type(fragments) is tuple) and fragments:
+                # These exact strings are already part of full format identity.
+                # Different pairs cannot compare equal; uncertain values share
+                # a fallback group. No descriptor or fragment is mutated.
+                format_id, ext = f.get('format_id'), f.get('ext')
+                discriminator = (format_id, ext) if type(format_id) is str and type(ext) is str else None
+                counts[discriminator] += 1
+                fragmented.append((index, f, discriminator))
+
+        candidates = [(index, f) for index, f, key in fragmented if counts[key] > 1]
+        if candidates:
+            InfoExtractor._remove_duplicate_fragment_formats(candidates, keep)
+        formats[:] = [f for index, f in enumerate(formats) if keep[index]]
+
+    @staticmethod
+    def _remove_duplicate_fragment_formats(candidates, keep):
         # Intern exact, flat byte keys, not recursively hashed tuples. Child IDs
         # make shared graphs cheap and avoid attacker-controlled integer hashes.
         # Python's byte-key dictionary still checks exact equality on collisions.
@@ -1979,7 +2009,7 @@ class InfoExtractor:
         memo = {}
         active = set()
         fragment_sequences = {}
-        last_duplicate = None
+        duplicate_sequences = {}
         invalid_sequences = set()
 
         def intern(key):
@@ -2116,89 +2146,61 @@ class InfoExtractor:
             while len(memo) > checkpoint:
                 memo.popitem()
 
-        seen_urls = set()
         seen_fragment_keys = set()
-        unique_formats = []
         try:
-            for f in formats:
-                # Validate keys before any lookup or comparison with reserved names.
-                if type(f) is not dict or any(type(k) is not str for k in f):
-                    unique_formats.append(f)
-                    continue
-                # Preselected inputs can have fragments only in their children,
-                # or lack an outer URL entirely (e.g. a merged format selector).
-                if 'requested_formats' in f:
-                    unique_formats.append(f)
-                    continue
-                fragments = f.get('fragments')
-                if fragments is not None and type(fragments) is not list and type(fragments) is not tuple:
-                    unique_formats.append(f)
-                    continue
-                if fragments is not None:
-                    if not fragments:
-                        # Empty explicit descriptors have uncertain semantics.
-                        unique_formats.append(f)
+            for index, f in candidates:
+                fragments = f['fragments']
+                node_checkpoint, memo_checkpoint = len(nodes), len(memo)
+                try:
+                    context = fragment_context(f, fragments)
+                    if context in invalid_sequences:
                         continue
-                    node_checkpoint, memo_checkpoint = len(nodes), len(memo)
-                    try:
-                        context = fragment_context(f, fragments)
-                        if context in invalid_sequences:
-                            unique_formats.append(f)
-                            continue
-                        normalize, base_url = context[1:]
-                        metadata = fields_identity((k, v) for k, v in f.items() if k != 'fragments'
-                                                   and not (normalize and k == 'fragment_base_url'))
-                        cached = fragment_sequences.get(context)
-                        if cached is None and last_duplicate is not None and last_duplicate[0] == context:
-                            cached = last_duplicate[1]
-                        if cached is None:
-                            try:
-                                fragment_id = fragment_sequence(fragments, normalize, base_url)
-                            except (ValueError, TypeError, RecursionError):
-                                # Bound the cost of unrelated, malformed lists.
-                                if len(invalid_sequences) >= 256:
-                                    invalid_sequences.clear()
-                                invalid_sequences.add(context)
-                                raise
-                        else:
-                            fragment_id = cached[1]
-                        identity = sequence(b'F', (metadata, fragment_id))
-                    except (ValueError, TypeError, RecursionError):
-                        # No sequence cache entry is published before success.
-                        rollback_memo(memo_checkpoint)
-                        while len(nodes) > node_checkpoint:
-                            nodes.popitem()
-                        unique_formats.append(f)
-                        continue
-                    if identity in seen_fragment_keys:
-                        # Equal complete identities imply a previously interned
-                        # sequence ID. Keep just the most recent duplicate context.
-                        last_duplicate = (context, (fragments, fragment_id))
-                        # A duplicate does not justify retaining fresh memo objects.
-                        rollback_memo(memo_checkpoint)
-                        continue
-                    fragment_sequences[context] = (fragments, fragment_id)
-                    seen_fragment_keys.add(identity)
-                    unique_formats.append(f)
-                else:
-                    url = f['url']
-                    if type(url) is not str:
-                        unique_formats.append(f)
-                    elif url not in seen_urls:
-                        seen_urls.add(url)
-                        unique_formats.append(f)
-
-            formats[:] = unique_formats
+                    normalize, base_url = context[1:]
+                    metadata = fields_identity((k, v) for k, v in f.items() if k != 'fragments'
+                                               and not (normalize and k == 'fragment_base_url'))
+                    cached = fragment_sequences.get(context)
+                    if cached is None:
+                        cached = duplicate_sequences.get(context)
+                    if cached is None:
+                        try:
+                            fragment_id = fragment_sequence(fragments, normalize, base_url)
+                        except (ValueError, TypeError, RecursionError):
+                            if len(invalid_sequences) >= 256:
+                                invalid_sequences.clear()
+                            invalid_sequences.add(context)
+                            raise
+                    else:
+                        fragment_id = cached[1]
+                    identity = sequence(b'F', (metadata, fragment_id))
+                except (ValueError, TypeError, RecursionError):
+                    rollback_memo(memo_checkpoint)
+                    while len(nodes) > node_checkpoint:
+                        nodes.popitem()
+                    continue
+                if identity in seen_fragment_keys:
+                    # A successful duplicate may reuse the existing sequence ID.
+                    # Two bounded FIFO entries cover alternating shared lists.
+                    if context not in fragment_sequences and context not in duplicate_sequences:
+                        if len(duplicate_sequences) == 2:
+                            del duplicate_sequences[next(iter(duplicate_sequences))]
+                        duplicate_sequences[context] = (fragments, fragment_id)
+                    rollback_memo(memo_checkpoint)
+                    keep[index] = False
+                    continue
+                fragment_sequences[context] = (fragments, fragment_id)
+                duplicate_sequences.pop(context, None)
+                seen_fragment_keys.add(identity)
         finally:
-            # Local recursive helpers form closure cycles. Release their large
-            # tables deterministically, including on an exceptional exit.
             nodes.clear()
             memo.clear()
             active.clear()
             fragment_sequences.clear()
-            last_duplicate = None
+            duplicate_sequences.clear()
             invalid_sequences.clear()
             valid_url.cache_clear()
+            # All recursive helper cycles pass through this cell. Releasing it
+            # makes even small calls reclaimable without cyclic collection.
+            freeze = None
 
     def _is_valid_url(self, url, video_id, item='video', headers={}):
         url = self._proto_relative_url(url, scheme='http:')
