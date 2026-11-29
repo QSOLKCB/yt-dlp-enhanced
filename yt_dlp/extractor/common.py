@@ -102,6 +102,7 @@ from ..utils import (
 )
 from ..utils._utils import _request_dump_filename
 from ..utils.jslib import devalue
+from ..utils.networking import HTTPHeaderDict
 
 
 class InfoExtractor:
@@ -1967,42 +1968,101 @@ class InfoExtractor:
 
     @staticmethod
     def _remove_duplicate_formats(formats):
-        def freeze(value):
-            # Only compare plain, finite, structurally supported values.
-            # Type tags prevent e.g. bool/int and bytes/string collisions.
-            kind = type(value)
-            if value is None or kind in (str, bytes, bool, int):
-                return kind, value
-            if kind is float and math.isfinite(value):
-                return kind, value.hex()
-            if kind is dict:
-                return kind, frozenset((freeze(k), freeze(v)) for k, v in value.items())
-            if kind in (list, tuple):
-                return kind, tuple(map(freeze, value))
-            raise ValueError('Unsupported fragment metadata')
+        # Intern exact, flat byte keys, not recursively hashed tuples. Child IDs
+        # make shared graphs cheap and avoid attacker-controlled integer hashes.
+        # Python's byte-key dictionary still checks exact equality on collisions.
+        nodes = {}
+        memo = {}
+        active = set()
 
+        def intern(key):
+            return nodes.setdefault(key, len(nodes))
+
+        def sequence(tag, ids):
+            return intern(tag + b','.join(str(i).encode('ascii') for i in ids))
+
+        def mapping(items):
+            pairs = sorted((freeze(k), freeze(v)) for k, v in items)
+            return sequence(b'd', (i for pair in pairs for i in pair))
+
+        def freeze(value):
+            kind = type(value)
+            if value is None:
+                return intern(b'n')
+            if kind is str:
+                return intern(b's' + value.encode('utf-8', 'surrogatepass'))
+            if kind is bytes:
+                return intern(b'b' + value)
+            if kind is bool:
+                return intern(b't' if value else b'f')
+            if kind is int:
+                return intern(b'i' + hex(value).encode('ascii'))
+            if kind is float and math.isfinite(value):
+                return intern(b'r' + value.hex().encode('ascii'))
+            if kind not in (dict, list, tuple, HTTPHeaderDict):
+                raise ValueError('Unsupported fragment metadata')
+            oid = id(value)
+            if oid in active:
+                raise ValueError('Cyclic fragment metadata')
+            if oid in memo:
+                return memo[oid][1]
+            active.add(oid)
+            try:
+                if kind is HTTPHeaderDict:
+                    result = header_identity(value)
+                elif kind is dict:
+                    result = mapping(value.items())
+                else:
+                    result = sequence(b'l' if kind is list else b'q', map(freeze, value))
+                # Keep a strong reference for the lifetime of the memo.
+                memo[oid] = (value, result)
+                return result
+            finally:
+                active.remove(oid)
+
+        def header_identity(headers):
+            if headers is None:
+                return freeze(None)
+            if type(headers) is HTTPHeaderDict:
+                headers = headers.sensitive()
+            if type(headers) is not dict or any(
+                    type(k) is not str or type(v) not in (str, bytes)
+                    for k, v in headers.items()):
+                raise ValueError('Unsupported request headers')
+            # Preserve raw spelling and insertion order. In particular, two
+            # case-colliding names can select different effective values.
+            return sequence(b'h', (freeze(x) for pair in headers.items() for x in pair))
+
+        @functools.lru_cache(maxsize=4096)
         def valid_url(url):
-            if type(url) is not str or not url or any(ch.isspace() for ch in url):
+            if not url or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
                 return False
             parts = urllib.parse.urlsplit(url)
-            # Accessing port also validates malformed explicit ports.
             return parts.scheme in ('http', 'https') and bool(parts.hostname) and (
                 parts.port is None or 0 < parts.port <= 65535)
 
+        def fields_identity(fields):
+            pairs = sorted((freeze(k), header_identity(v) if k == 'http_headers' else freeze(v))
+                           for k, v in fields)
+            return sequence(b'd', (i for pair in pairs for i in pair))
+
         def fragment_identity(f, fragments):
-            # Compare all format fields, including unknown downloader options.
-            # The base URL is redundant only for resolved DASH-style locators.
-            normalize = f.get('protocol') in (None, 'http_dash_segments')
-            metadata = {k: v for k, v in f.items() if k != 'fragments'
-                        and not (normalize and k == 'fragment_base_url')}
+            protocol = f.get('protocol')
+            if protocol is not None and type(protocol) is not str:
+                raise ValueError('Invalid protocol')
+            normalize = protocol in (None, 'http_dash_segments', 'http_dash_segments_generator', 'mhtml')
+            metadata = fields_identity((k, v) for k, v in f.items() if k != 'fragments'
+                                       and not (normalize and k == 'fragment_base_url'))
             key = []
             for fragment in fragments:
                 if type(fragment) is not dict:
                     raise ValueError('Invalid fragment')
                 url = fragment.get('url')
+                if url is not None and type(url) is not str:
+                    raise ValueError('Invalid fragment URL')
                 if not url:
                     base_url, path = f.get('fragment_base_url'), fragment.get('path')
-                    if not valid_url(base_url) or not isinstance(path, str) or not path:
+                    if type(base_url) is not str or not valid_url(base_url) or type(path) is not str or not path:
                         raise ValueError('Invalid fragment path')
                     url = urljoin(base_url, path)
                 if not valid_url(url):
@@ -2020,9 +2080,11 @@ class InfoExtractor:
                 else:
                     byte_range = None
                 excluded = ('url', 'path', 'byte_range') if normalize else ('byte_range',)
-                extra = frozenset((freeze(k), freeze(v)) for k, v in fragment.items() if k not in excluded)
-                key.append((url, byte_range, extra))
-            return freeze(metadata), tuple(key)
+                extra = fields_identity((k, v) for k, v in fragment.items() if k not in excluded)
+                # Avoid memoizing temporary range tuples across fragments.
+                range_id = sequence(b'q', map(freeze, byte_range)) if byte_range else freeze(None)
+                key.append(sequence(b'g', (freeze(url), range_id, extra)))
+            return sequence(b'F', itertools.chain((metadata,), key))
 
         seen_urls = set()
         seen_fragment_keys = set()
@@ -2030,16 +2092,20 @@ class InfoExtractor:
         for f in formats:
             fragments = f.get('fragments')
             if fragments is not None and type(fragments) not in (list, tuple):
-                # Never evaluate lazy, callable or malformed sources.
                 unique_formats.append(f)
                 continue
-            if fragments:
+            if fragments is not None:
+                if not fragments:
+                    # An empty explicit descriptor has uncertain semantics.
+                    unique_formats.append(f)
+                    continue
                 try:
                     identity = fragment_identity(f, fragments)
                 except (ValueError, TypeError, RecursionError):
-                    # Uncertain equality must not discard a playable format.
                     unique_formats.append(f)
                     continue
+                finally:
+                    memo.clear()
                 if identity in seen_fragment_keys:
                     continue
                 seen_fragment_keys.add(identity)

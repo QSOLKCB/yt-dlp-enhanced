@@ -745,6 +745,67 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
         self.ie._remove_duplicate_formats(formats)
         self.assertEqual(formats, expected)
 
+    def test_remove_duplicate_formats_header_order_and_lazy_locator(self):
+        from yt_dlp.utils.networking import HTTPHeaderDict
+
+        url = 'https://example.com/data'
+        base = {'url': url, 'protocol': 'http_dash_segments', 'fragments': [{'url': url}]}
+        pairs = [('X-Edition', 'A'), ('x-edition', 'B')]
+        a, b = ({**base, 'http_headers': dict(p)} for p in (pairs, pairs[::-1]))
+        self.assertNotEqual(HTTPHeaderDict(a['http_headers'])['X-Edition'],
+                            HTTPHeaderDict(b['http_headers'])['X-Edition'])
+        formats = [a, b, a.copy(), b.copy()]
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(formats, [a, b])
+
+        formats = [{**base, 'http_headers': HTTPHeaderDict({'X': 'A'})} for _ in range(2)]
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(len(formats), 1)
+
+        def broken():
+            self.fail('lazy locator was evaluated')
+            yield None
+
+        for locator in (LazyList(broken()), 'https://host\x00/path'):
+            f = {**base, 'fragments': [{'url': locator}]}
+            formats = [f, f.copy()]
+            self.ie._remove_duplicate_formats(formats)
+            self.assertEqual(len(formats), 2)
+
+    def test_remove_duplicate_formats_shared_graph(self):
+        url = 'https://example.com/data'
+        base = {'url': url, 'fragments': [{'url': url}]}
+        value = 0
+        other = 0
+        for _ in range(64):
+            value = [value, value]
+            other = [other, other]
+        formats = [{**base, 'option': value}, {**base, 'option': other}]
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(len(formats), 1)
+
+        formats = [{**base, 'option': i * sys.hash_info.modulus} for i in range(1024)]
+        expected = formats.copy()
+        formats.extend(f.copy() for f in expected)
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(formats, expected)
+
+    def test_remove_duplicate_formats_native_relative_locators(self):
+        url = 'https://example.com/'
+        for protocol in ('http_dash_segments_generator', 'mhtml', 'ism'):
+            with self.subTest(protocol=protocol):
+                base = {'url': url + 'manifest', 'protocol': protocol}
+                a = {**base, 'fragment_base_url': url, 'fragments': [{'path': 'image'}]}
+                b = {**base, 'fragments': [{'url': url + 'image'}]}
+                formats = [a, b]
+                self.ie._remove_duplicate_formats(formats)
+                self.assertEqual(len(formats), 2 if protocol == 'ism' else 1)
+
+        formats = [{'url': url, 'fragments': [], 'request_data': b'A'},
+                   {'url': url, 'fragments': [], 'request_data': b'B'}]
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(len(formats), 2)
+
     def test_parse_m3u8_formats(self):
         _TEST_CASES = [
             (
