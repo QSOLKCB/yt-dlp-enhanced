@@ -2148,7 +2148,6 @@ class InfoExtractor:
             active.clear()
             valid_url.cache_clear()
 
-
     def _is_valid_url(self, url, video_id, item='video', headers={}):
         url = self._proto_relative_url(url, scheme='http:')
         # For now assume non HTTP(S) URLs always valid
