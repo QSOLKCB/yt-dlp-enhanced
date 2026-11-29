@@ -910,8 +910,16 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
                 self.ie._remove_duplicate_formats(formats)
                 self.assertEqual(formats, expected)
 
-        # The merged selector shape need not contain a top-level URL.
-        merged = {'requested_formats': [child, {'url': url, 'vcodec': 'none'}]}
+        # The actual merged selector shape need not contain a top-level URL.
+        from yt_dlp import YoutubeDL
+
+        video = {**child, 'id': 'x', 'format_id': 'v', 'ext': 'mp4', 'vcodec': 'avc1', 'acodec': 'none'}
+        audio = {'id': 'x', 'format_id': 'a', 'url': url + '/audio', 'protocol': 'https',
+                 'ext': 'm4a', 'vcodec': 'none', 'acodec': 'mp4a'}
+        with YoutubeDL({'quiet': True, 'cachedir': False}, auto_init=False) as ydl:
+            merged, = ydl.build_format_selector('bv+ba')({
+                'formats': [audio, video], 'has_merged_format': False, 'incomplete_formats': False})
+        self.assertNotIn('url', merged)
         formats = [merged, merged.copy()]
         self.ie._remove_duplicate_formats(formats)
         self.assertEqual(len(formats), 2)
@@ -1016,6 +1024,32 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
                 self.ie._remove_duplicate_formats(formats)
             self.assertEqual(len(formats), 16)
             self.assertEqual(join.call_count, 64)
+
+    def test_remove_duplicate_formats_duplicate_first_sequence_work(self):
+        from unittest.mock import patch
+
+        from yt_dlp.utils import urljoin
+
+        url = 'https://example.com/'
+        shared = [{'path': f'{n}.m4s'} for n in range(128)]
+        seed = {'url': url + 'manifest', 'protocol': 'http_dash_segments',
+                'fragment_base_url': url, 'fragments': [f.copy() for f in shared]}
+        formats = [seed, *({**seed, 'fragments': shared} for _ in range(64))]
+        with patch('yt_dlp.extractor.common.urljoin', wraps=urljoin) as join:
+            self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(len(formats), 1)
+        self.assertIs(formats[0], seed)
+        self.assertEqual(join.call_count, 256)
+
+    def test_remove_duplicate_formats_negative_cache_bound(self):
+        url = 'https://example.com/'
+        # Distinct malformed sequences may evict negative entries, but cannot
+        # suppress a valid alternative or change its first-seen ordering.
+        bad = [{'url': url, 'fragments': [{'url': 'invalid'}]} for _ in range(300)]
+        good = {'url': url, 'fragments': [{'url': url}]}
+        formats = [bad[0], good, *bad[1:], bad[0].copy(), good.copy()]
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(formats, [bad[0], good, *bad[1:], bad[0].copy()])
 
     def test_parse_m3u8_formats(self):
         _TEST_CASES = [

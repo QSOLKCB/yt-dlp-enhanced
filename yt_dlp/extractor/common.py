@@ -1983,6 +1983,7 @@ class InfoExtractor:
         memo = {}
         active = set()
         fragment_sequences = {}
+        last_duplicate = None
         invalid_sequences = set()
 
         def intern(key):
@@ -2152,10 +2153,15 @@ class InfoExtractor:
                         metadata = fields_identity((k, v) for k, v in f.items() if k != 'fragments'
                                                    and not (normalize and k == 'fragment_base_url'))
                         cached = fragment_sequences.get(context)
+                        if cached is None and last_duplicate is not None and last_duplicate[0] == context:
+                            cached = last_duplicate[1]
                         if cached is None:
                             try:
                                 fragment_id = fragment_sequence(fragments, normalize, base_url)
                             except (ValueError, TypeError, RecursionError):
+                                # Bound the cost of unrelated, malformed lists.
+                                if len(invalid_sequences) >= 256:
+                                    invalid_sequences.clear()
                                 invalid_sequences.add(context)
                                 raise
                         else:
@@ -2169,6 +2175,9 @@ class InfoExtractor:
                         unique_formats.append(f)
                         continue
                     if identity in seen_fragment_keys:
+                        # Equal complete identities imply a previously interned
+                        # sequence ID. Keep just the most recent duplicate context.
+                        last_duplicate = (context, (fragments, fragment_id))
                         # A duplicate does not justify retaining fresh memo objects.
                         rollback_memo(memo_checkpoint)
                         continue
@@ -2191,6 +2200,7 @@ class InfoExtractor:
             memo.clear()
             active.clear()
             fragment_sequences.clear()
+            last_duplicate = None
             invalid_sequences.clear()
             valid_url.cache_clear()
 
