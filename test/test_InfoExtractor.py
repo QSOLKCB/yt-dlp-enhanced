@@ -676,7 +676,7 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
             fmt([{**a, 'duration': 1}, b]),
         ]
         relative = fmt([{'path': 'a'}, {'path': 'b'}], fragment_base_url=base)
-        formats = expected + [relative, *expected]
+        formats = [*expected, relative, *expected]
         self.ie._remove_duplicate_formats(formats)
         self.assertEqual(formats, expected)
 
@@ -686,6 +686,63 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
         formats = [malformed, malformed, lazy, lazy, ordinary, ordinary]
         self.ie._remove_duplicate_formats(formats)
         self.assertEqual(formats, [malformed, malformed, lazy, lazy, ordinary])
+
+    def test_remove_duplicate_formats_request_identity(self):
+        url = 'https://example.com/data'
+        base = {'url': url, 'fragments': [{'url': url}]}
+        for field, left, right in (
+            ('request_data', b'A', b'B'),
+            ('hls_media_playlist_data', 'a', 'b'),
+            ('has_drm', True, False),
+            ('manifest_stream_number', 0, 1),
+            ('unknown_option', {'x': [1]}, {'x': [2]}),
+        ):
+            with self.subTest(field=field):
+                a, b = {**base, field: left}, {**base, field: right}
+                formats = [a, b, a.copy(), b.copy()]
+                self.ie._remove_duplicate_formats(formats)
+                self.assertEqual(formats, [a, b])
+
+        formats = [base, {**base, 'url': url + '.m3u8'}]
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(len(formats), 2)
+
+    def test_remove_duplicate_formats_uncertain_identity(self):
+        from yt_dlp.utils import LazyList
+
+        url = 'https://example.com/data'
+        def broken():
+            raise AssertionError('lazy fragment source was evaluated')
+            yield
+
+        for fragments in (LazyList(broken()), {}, '', 0, [{'url': 'not a URL'}],
+                          [{'path': 'x'}], [{'path': url}]):
+            with self.subTest(kind=type(fragments)):
+                f = {'url': url, 'fragments': fragments, 'fragment_base_url': 'https://['}
+                formats = [f, f.copy()]
+                self.ie._remove_duplicate_formats(formats)
+                self.assertEqual(len(formats), 2)
+
+        cyclic = {}
+        cyclic['self'] = cyclic
+        f = {'url': url, 'fragments': [{'url': url}], 'option': cyclic}
+        formats = [f, f.copy()]
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(len(formats), 2)
+
+        formats = [{'url': url, 'fragments': [{'url': url, 'byte_range': r}]}
+                   for r in ({}, None)]
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(len(formats), 1)
+
+    def test_remove_duplicate_formats_distinct_metadata(self):
+        url = 'https://example.com/data'
+        formats = [{'url': url, 'fragments': [{'url': url, 'duration': i}]}
+                   for i in range(1024)]
+        expected = formats.copy()
+        formats.extend(f.copy() for f in expected)
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(formats, expected)
 
     def test_parse_m3u8_formats(self):
         _TEST_CASES = [

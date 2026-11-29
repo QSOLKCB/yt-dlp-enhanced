@@ -1967,57 +1967,79 @@ class InfoExtractor:
 
     @staticmethod
     def _remove_duplicate_formats(formats):
+        def freeze(value):
+            # Only compare plain, finite, structurally supported values.
+            # Type tags prevent e.g. bool/int and bytes/string collisions.
+            kind = type(value)
+            if value is None or kind in (str, bytes, bool, int):
+                return kind, value
+            if kind is float and math.isfinite(value):
+                return kind, value.hex()
+            if kind is dict:
+                return kind, frozenset((freeze(k), freeze(v)) for k, v in value.items())
+            if kind in (list, tuple):
+                return kind, tuple(map(freeze, value))
+            raise ValueError('Unsupported fragment metadata')
+
+        def valid_url(url):
+            if not isinstance(url, str) or not url:
+                return False
+            parts = urllib.parse.urlsplit(url)
+            return parts.scheme in ('http', 'https') and bool(parts.hostname)
+
+        def fragment_identity(f, fragments):
+            # Compare all format fields, including unknown downloader options.
+            # The base URL is redundant only for resolved DASH-style locators.
+            normalize = f.get('protocol') in (None, 'http_dash_segments')
+            metadata = {k: v for k, v in f.items() if k != 'fragments'
+                        and not (normalize and k == 'fragment_base_url')}
+            key = []
+            for fragment in fragments:
+                if type(fragment) is not dict:
+                    raise ValueError('Invalid fragment')
+                url = fragment.get('url')
+                if not url:
+                    base_url, path = f.get('fragment_base_url'), fragment.get('path')
+                    if not valid_url(base_url) or not isinstance(path, str) or not path:
+                        raise ValueError('Invalid fragment path')
+                    url = urljoin(base_url, path)
+                if not valid_url(url):
+                    raise ValueError('Invalid fragment URL')
+                byte_range = fragment.get('byte_range')
+                if byte_range is not None and byte_range != {}:
+                    if type(byte_range) is not dict or byte_range.keys() != {'start', 'end'}:
+                        raise ValueError('Invalid byte range')
+                    start, end = byte_range['start'], byte_range['end']
+                    if type(start) is not int or type(end) is not int or not 0 <= start < end:
+                        raise ValueError('Invalid byte range')
+                    byte_range = (start, end)
+                else:
+                    byte_range = None
+                excluded = ('url', 'path', 'byte_range') if normalize else ('byte_range',)
+                extra = frozenset((freeze(k), freeze(v)) for k, v in fragment.items() if k not in excluded)
+                key.append((url, byte_range, extra))
+            return freeze(metadata), tuple(key)
+
         seen_urls = set()
-        seen_fragment_keys = {}
+        seen_fragment_keys = set()
         unique_formats = []
         for f in formats:
             fragments = f.get('fragments')
-            if callable(fragments):
+            if fragments is not None and type(fragments) not in (list, tuple):
+                # Never evaluate lazy, callable or malformed sources.
                 unique_formats.append(f)
-
-            elif fragments:
-                # A manifest is an ordered sequence, not a set of URLs.
-                # Do not consume lazy iterators or guess at malformed descriptors.
-                if not isinstance(fragments, (list, tuple)):
+                continue
+            if fragments:
+                try:
+                    identity = fragment_identity(f, fragments)
+                except (ValueError, TypeError, RecursionError):
+                    # Uncertain equality must not discard a playable format.
                     unique_formats.append(f)
                     continue
-                key = []
-                metadata = []
-                for fragment in fragments:
-                    if not isinstance(fragment, dict):
-                        break
-                    url = fragment.get('url')
-                    if not url:
-                        base_url, path = f.get('fragment_base_url'), fragment.get('path')
-                        if not isinstance(base_url, str) or not isinstance(path, str):
-                            break
-                        url = urljoin(base_url, path)
-                    if not isinstance(url, str) or not url:
-                        break
-                    byte_range = fragment.get('byte_range')
-                    if byte_range is not None:
-                        if not isinstance(byte_range, dict):
-                            break
-                        start, end = byte_range.get('start'), byte_range.get('end')
-                        if type(start) is not int or type(end) is not int or not 0 <= start < end:
-                            break
-                        byte_range = (start, end)
-                    key.append((url, byte_range))
-                    metadata.append({k: v for k, v in fragment.items()
-                                     if k not in ('url', 'path', 'byte_range')})
-                else:
-                    # Retain request/decryption differences even when URLs match.
-                    request = tuple(f.get(k) for k in (
-                        'protocol', 'http_headers', 'extra_param_to_segment_url',
-                        'extra_param_to_key_url', 'hls_aes', 'is_live', 'is_from_start',
-                        '_download_params'))
-                    candidates = seen_fragment_keys.setdefault(tuple(key), [])
-                    identity = (request, metadata)
-                    if identity in candidates:
-                        continue
-                    candidates.append(identity)
+                if identity in seen_fragment_keys:
+                    continue
+                seen_fragment_keys.add(identity)
                 unique_formats.append(f)
-
             elif f['url'] not in seen_urls:
                 seen_urls.add(f['url'])
                 unique_formats.append(f)
