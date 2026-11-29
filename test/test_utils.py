@@ -1153,6 +1153,26 @@ class TestUtil(unittest.TestCase):
             self.assertEqual(parse_iso8601(f'2026-01-01{delimiter}00:00:00Z', delimiter=delimiter),
                              1767225600)
 
+    def test_temporal_ascii_zone_names_and_calendar_width(self):
+        for token in ('PſT', 'EſT', 'ſ', 'PſTPST', 'İST', 'KST'):
+            for clock in ('2024-03-01T00:00:00', '2024-03-01 00:00:00'):
+                with self.subTest(token=token, clock=clock):
+                    source = clock + token
+                    self.assertIsNone(unified_timestamp(source))
+                    self.assertIsNone(unified_strdate(source))
+                    self.assertIsNone(parse_iso8601(source, delimiter=clock[10]))
+
+        for token in ('pst', 'PST', 'pSt'):
+            source = '2024-03-01T00:00:00' + token
+            expected = dt.datetime(2024, 3, 1, 8, tzinfo=dt.UTC)
+            self.assertEqual(unified_timestamp(source), int(expected.timestamp()))
+            self.assertEqual(parse_iso8601(source), int(expected.timestamp()))
+            self.assertEqual(unified_strdate(source), '20240301')
+
+        for year in (1, 9, 99, 999, 1000, 9999):
+            source = f'{year:04d}-01-01T00:00:00Z'
+            self.assertEqual(unified_strdate(source), f'{year:04d}0101')
+
     def test_unified_trailing_comment_whitespace(self):
         prefix = 'Thu, 01 Jan 2026 01:00:00 +0530'
         for separator in ('\n', '\r', '\v', '\r\n', '\x00', '\u00a0'):
