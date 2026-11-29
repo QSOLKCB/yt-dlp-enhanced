@@ -1968,7 +1968,7 @@ class InfoExtractor:
     @staticmethod
     def _remove_duplicate_formats(formats):
         seen_urls = set()
-        seen_fragment_urls = set()
+        seen_fragment_keys = {}
         unique_formats = []
         for f in formats:
             fragments = f.get('fragments')
@@ -1976,12 +1976,47 @@ class InfoExtractor:
                 unique_formats.append(f)
 
             elif fragments:
-                fragment_urls = frozenset(
-                    fragment.get('url') or urljoin(f['fragment_base_url'], fragment['path'])
-                    for fragment in fragments)
-                if fragment_urls not in seen_fragment_urls:
-                    seen_fragment_urls.add(fragment_urls)
+                # A manifest is an ordered sequence, not a set of URLs.
+                # Do not consume lazy iterators or guess at malformed descriptors.
+                if not isinstance(fragments, (list, tuple)):
                     unique_formats.append(f)
+                    continue
+                key = []
+                metadata = []
+                for fragment in fragments:
+                    if not isinstance(fragment, dict):
+                        break
+                    url = fragment.get('url')
+                    if not url:
+                        base_url, path = f.get('fragment_base_url'), fragment.get('path')
+                        if not isinstance(base_url, str) or not isinstance(path, str):
+                            break
+                        url = urljoin(base_url, path)
+                    if not isinstance(url, str) or not url:
+                        break
+                    byte_range = fragment.get('byte_range')
+                    if byte_range is not None:
+                        if not isinstance(byte_range, dict):
+                            break
+                        start, end = byte_range.get('start'), byte_range.get('end')
+                        if type(start) is not int or type(end) is not int or not 0 <= start < end:
+                            break
+                        byte_range = (start, end)
+                    key.append((url, byte_range))
+                    metadata.append({k: v for k, v in fragment.items()
+                                     if k not in ('url', 'path', 'byte_range')})
+                else:
+                    # Retain request/decryption differences even when URLs match.
+                    request = tuple(f.get(k) for k in (
+                        'protocol', 'http_headers', 'extra_param_to_segment_url',
+                        'extra_param_to_key_url', 'hls_aes', 'is_live', 'is_from_start',
+                        '_download_params'))
+                    candidates = seen_fragment_keys.setdefault(tuple(key), [])
+                    identity = (request, metadata)
+                    if identity in candidates:
+                        continue
+                    candidates.append(identity)
+                unique_formats.append(f)
 
             elif f['url'] not in seen_urls:
                 seen_urls.add(f['url'])

@@ -659,6 +659,34 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
                 }],
             })
 
+    def test_remove_duplicate_formats_ordered_fragments(self):
+        base = 'https://example.com/'
+        a, b = {'url': base + 'a'}, {'url': base + 'b'}
+        def fmt(fragments, **kwargs):
+            return {'url': base + 'manifest', 'fragments': fragments, **kwargs}
+
+        expected = [
+            fmt([a, b]),
+            fmt([b, a]),
+            fmt([a, a, b]),
+            fmt([{**a, 'byte_range': {'start': 0, 'end': 10}}, b]),
+            fmt([{**a, 'byte_range': {'start': 10, 'end': 20}}, b]),
+            fmt([a, b], http_headers={'Referer': base}),
+            fmt([a, b], protocol='m3u8_native'),
+            fmt([{**a, 'duration': 1}, b]),
+        ]
+        relative = fmt([{'path': 'a'}, {'path': 'b'}], fragment_base_url=base)
+        formats = expected + [relative, *expected]
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(formats, expected)
+
+        malformed = fmt([{**a, 'byte_range': {'start': 0}}])
+        lazy = fmt(lambda ctx: iter([a]))
+        ordinary = {'url': base + 'file'}
+        formats = [malformed, malformed, lazy, lazy, ordinary, ordinary]
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(formats, [malformed, malformed, lazy, lazy, ordinary])
+
     def test_parse_m3u8_formats(self):
         _TEST_CASES = [
             (
