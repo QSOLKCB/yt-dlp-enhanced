@@ -1989,10 +1989,16 @@ class InfoExtractor:
             kind = type(value)
             if value is None:
                 return intern(b'n')
-            if kind is str:
-                return intern(b's' + value.encode('utf-8', 'surrogatepass'))
-            if kind is bytes:
-                return intern(b'b' + value)
+            if kind in (str, bytes):
+                # Reuse expensive scalar encodings when the caller shares them.
+                if len(value) < 256:
+                    return intern(b's' + value.encode('utf-8', 'surrogatepass')
+                                  if kind is str else b'b' + value)
+                oid = id(value)
+                if oid not in memo:
+                    memo[oid] = (value, intern(b's' + value.encode('utf-8', 'surrogatepass')
+                                               if kind is str else b'b' + value))
+                return memo[oid][1]
             if kind is bool:
                 return intern(b't' if value else b'f')
             if kind is int:
@@ -2033,9 +2039,13 @@ class InfoExtractor:
             # case-colliding names can select different effective values.
             return sequence(b'h', (freeze(x) for pair in headers.items() for x in pair))
 
+        def valid_locator(value):
+            return type(value) is str and bool(value) and not any(
+                ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
         @functools.lru_cache(maxsize=4096)
         def valid_url(url):
-            if not url or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
+            if not valid_locator(url):
                 return False
             parts = urllib.parse.urlsplit(url)
             return parts.scheme in ('http', 'https') and bool(parts.hostname) and (
@@ -2050,19 +2060,24 @@ class InfoExtractor:
             protocol = f.get('protocol')
             if protocol is not None and type(protocol) is not str:
                 raise ValueError('Invalid protocol')
-            normalize = protocol in (None, 'http_dash_segments', 'http_dash_segments_generator', 'mhtml')
+            # Only normalize for explicitly known path-aware downloaders.
+            # Missing protocol can dispatch to ISM or another direct-URL handler.
+            normalize = protocol in ('http_dash_segments', 'http_dash_segments_generator', 'mhtml')
             metadata = fields_identity((k, v) for k, v in f.items() if k != 'fragments'
                                        and not (normalize and k == 'fragment_base_url'))
             key = []
             for fragment in fragments:
-                if type(fragment) is not dict:
+                if type(fragment) is not dict or any(type(k) is not str for k in fragment):
                     raise ValueError('Invalid fragment')
                 url = fragment.get('url')
                 if url is not None and type(url) is not str:
                     raise ValueError('Invalid fragment URL')
+                path = fragment.get('path')
+                if path is not None and not valid_locator(path):
+                    raise ValueError('Invalid fragment path')
                 if not url:
-                    base_url, path = f.get('fragment_base_url'), fragment.get('path')
-                    if type(base_url) is not str or not valid_url(base_url) or type(path) is not str or not path:
+                    base_url = f.get('fragment_base_url')
+                    if type(base_url) is not str or not valid_url(base_url) or not valid_locator(path):
                         raise ValueError('Invalid fragment path')
                     url = urljoin(base_url, path)
                 if not valid_url(url):
@@ -2071,7 +2086,7 @@ class InfoExtractor:
                 if byte_range is not None and type(byte_range) is not dict:
                     raise ValueError('Invalid byte range')
                 if byte_range:
-                    if byte_range.keys() != {'start', 'end'}:
+                    if any(type(k) is not str for k in byte_range) or byte_range.keys() != {'start', 'end'}:
                         raise ValueError('Invalid byte range')
                     start, end = byte_range['start'], byte_range['end']
                     if type(start) is not int or type(end) is not int or not 0 <= start < end:
@@ -2089,32 +2104,50 @@ class InfoExtractor:
         seen_urls = set()
         seen_fragment_keys = set()
         unique_formats = []
-        for f in formats:
-            fragments = f.get('fragments')
-            if fragments is not None and type(fragments) not in (list, tuple):
-                unique_formats.append(f)
-                continue
-            if fragments is not None:
-                if not fragments:
-                    # An empty explicit descriptor has uncertain semantics.
+        try:
+            for f in formats:
+                # Validate keys before any lookup or comparison with reserved names.
+                if type(f) is not dict or any(type(k) is not str for k in f):
                     unique_formats.append(f)
                     continue
-                try:
-                    identity = fragment_identity(f, fragments)
-                except (ValueError, TypeError, RecursionError):
+                fragments = f.get('fragments')
+                if fragments is not None and type(fragments) not in (list, tuple):
                     unique_formats.append(f)
                     continue
-                finally:
-                    memo.clear()
-                if identity in seen_fragment_keys:
-                    continue
-                seen_fragment_keys.add(identity)
-                unique_formats.append(f)
-            elif f['url'] not in seen_urls:
-                seen_urls.add(f['url'])
-                unique_formats.append(f)
+                if fragments is not None:
+                    if not fragments:
+                        # An empty explicit descriptor has uncertain semantics.
+                        unique_formats.append(f)
+                        continue
+                    node_checkpoint, memo_checkpoint = len(nodes), len(memo)
+                    try:
+                        identity = fragment_identity(f, fragments)
+                    except (ValueError, TypeError, RecursionError):
+                        # Roll back only entries introduced by this failed format.
+                        # Remove memo references before recycling their node IDs.
+                        while len(memo) > memo_checkpoint:
+                            memo.popitem()
+                        while len(nodes) > node_checkpoint:
+                            nodes.popitem()
+                        unique_formats.append(f)
+                        continue
+                    if identity in seen_fragment_keys:
+                        continue
+                    seen_fragment_keys.add(identity)
+                    unique_formats.append(f)
+                elif f['url'] not in seen_urls:
+                    seen_urls.add(f['url'])
+                    unique_formats.append(f)
 
-        formats[:] = unique_formats
+            formats[:] = unique_formats
+        finally:
+            # Local recursive helpers form closure cycles. Release their large
+            # tables deterministically, including on an exceptional exit.
+            nodes.clear()
+            memo.clear()
+            active.clear()
+            valid_url.cache_clear()
+
 
     def _is_valid_url(self, url, video_id, item='video', headers={}):
         url = self._proto_relative_url(url, scheme='http:')

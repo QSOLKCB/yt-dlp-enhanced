@@ -665,7 +665,7 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
         a, b = {'url': base + 'a'}, {'url': base + 'b'}
 
         def fmt(fragments, **kwargs):
-            return {'url': base + 'manifest', 'fragments': fragments, **kwargs}
+            return {'url': base + 'manifest', 'protocol': 'http_dash_segments', 'fragments': fragments, **kwargs}
 
         expected = [
             fmt([a, b]),
@@ -805,6 +805,61 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
                    {'url': url, 'fragments': [], 'request_data': b'B'}]
         self.ie._remove_duplicate_formats(formats)
         self.assertEqual(len(formats), 2)
+
+    def test_remove_duplicate_formats_implicit_protocol_and_bad_paths(self):
+        base = 'https://example.com/'
+        for primary in ('ism://example.com/manifest', base + 'manifest'):
+            relative = {'url': primary, 'fragment_base_url': base, 'fragments': [{'path': 'pic'}]}
+            absolute = {'url': primary, 'fragments': [{'url': base + 'pic'}]}
+            formats = [relative, absolute]
+            self.ie._remove_duplicate_formats(formats)
+            self.assertEqual(len(formats), 2)
+            self.assertIs(formats[1], absolute)
+
+        for path in ('pi\tc', 'p\nic', '\x00pic', 'x\x00y', '\rpic'):
+            relative = {'url': base, 'protocol': 'http_dash_segments',
+                        'fragment_base_url': base, 'fragments': [{'path': path}]}
+            absolute = {'url': base, 'protocol': 'http_dash_segments',
+                        'fragments': [{'url': base + 'pic'}]}
+            formats = [relative, absolute, relative.copy()]
+            self.ie._remove_duplicate_formats(formats)
+            self.assertEqual(len(formats), 3)
+
+    def test_remove_duplicate_formats_unsupported_keys(self):
+        class Key(str):
+            __hash__ = str.__hash__
+
+            def __eq__(self, other):
+                raise AssertionError('unsupported key compared')
+
+            def __ne__(self, other):
+                raise AssertionError('unsupported key compared')
+
+        url = 'https://example.com/data'
+        for level in ('format', 'fragment', 'range'):
+            fragment = {'url': url}
+            f = {'url': url, 'fragments': [fragment]}
+            if level == 'format':
+                target = f
+            elif level == 'fragment':
+                target = fragment
+            else:
+                target = fragment['byte_range'] = {'start': 0, 'end': 1}
+            target[Key('optional')] = 1
+            formats = [f, f.copy()]
+            self.ie._remove_duplicate_formats(formats)
+            self.assertEqual(len(formats), 2)
+
+    def test_remove_duplicate_formats_failed_prefix_and_shared_metadata(self):
+        url = 'https://example.com/data'
+        shared = {'payload': 'x' * 4096, 'nested': [1, 2, 3]}
+        good = {'url': url, 'fragments': [{'url': url}], 'option': shared}
+        bad = {'url': url, 'fragments': [{'url': url + str(i)} for i in range(256)]
+               + [{'url': 'bad'}], 'option': {'other': shared}}
+        different = {**good, 'option': {'payload': 'y' * 4096}}
+        formats = [bad, good, bad.copy(), different, good.copy(), different.copy()]
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(formats, [bad, good, bad.copy(), different])
 
     def test_parse_m3u8_formats(self):
         _TEST_CASES = [
