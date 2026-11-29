@@ -887,6 +887,77 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
             if gc_enabled:
                 gc.enable()
 
+    def test_remove_duplicate_formats_preselected_inputs(self):
+        url = 'https://example.com/manifest'
+        pairs = [('X-Audio', 'A'), ('x-audio', 'B')]
+        formats = [
+            {'url': url, 'protocol': 'http_dash_segments', 'fragments': [{'url': url}],
+             'requested_formats': [{'url': url, 'http_headers': dict(headers)}]}
+            for headers in (pairs, pairs[::-1])]
+        expected = formats.copy()
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(formats, expected)
+
+    def test_remove_duplicate_formats_header_spelling_hooks(self):
+        from yt_dlp.utils.networking import HTTPHeaderDict
+
+        class Key(str):
+            armed = False
+
+            def __hash__(self):
+                if self.armed:
+                    raise AssertionError('unsupported header spelling hashed')
+                return super().__hash__()
+
+        key = Key('X-Test')
+        headers = HTTPHeaderDict()
+        headers[key] = 'value'
+        url = 'https://example.com/data'
+        f = {'url': url, 'fragments': [{'url': url}], 'http_headers': headers}
+        formats = [f, f.copy()]
+        key.armed = True
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(len(formats), 2)
+
+    def test_remove_duplicate_formats_unsupported_type_hooks(self):
+        class Meta(type):
+            def __eq__(cls, other):
+                raise AssertionError('unsupported type compared')
+
+            def __ne__(cls, other):
+                raise AssertionError('unsupported type compared')
+
+        class Value(metaclass=Meta):
+            pass
+
+        url = 'https://example.com/data'
+        for f in ({'url': url, 'fragments': [{'url': url}], 'option': Value()},
+                  {'url': url, 'fragments': Value()},
+                  {'url': url, 'fragments': [{'url': url}], 'http_headers': {'X': Value()}}):
+            formats = [f, f.copy()]
+            self.ie._remove_duplicate_formats(formats)
+            self.assertEqual(len(formats), 2)
+
+        class Unstable(list):
+            def __iter__(self):
+                raise AssertionError('unsupported outer iterator invoked')
+
+        formats = Unstable([{'url': url}, {'url': url}])
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(len(formats), 2)
+
+    def test_remove_duplicate_formats_shared_sequence_context(self):
+        url = 'https://example.com/'
+        shared = [{'path': 'seg'}]
+        base = {'url': url + 'manifest', 'protocol': 'http_dash_segments', 'fragments': shared}
+        a = {**base, 'fragment_base_url': url + 'a/'}
+        b = {**base, 'fragment_base_url': url + 'b/'}
+        equivalent = {**base, 'fragments': [{'url': url + 'a/seg'}]}
+        bad = {**base, 'fragment_base_url': 'invalid'}
+        formats = [bad, a, b, equivalent, a.copy(), bad.copy(), b.copy()]
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(formats, [bad, a, b, bad.copy()])
+
     def test_parse_m3u8_formats(self):
         _TEST_CASES = [
             (

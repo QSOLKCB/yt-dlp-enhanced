@@ -48,6 +48,19 @@ class HTTPHeaderDict(dict):
             for key, value in self.items()
         }
 
+    def _identity_items(self, /):
+        # Validate raw names before reconstructing any case-sensitive keys.
+        # A str subclass can override hashing and comparison.
+        spellings = self.__sensitive_map
+        if type(spellings) is not dict or any(
+                type(k) is not str or type(v) is not str for k, v in spellings.items()):
+            raise ValueError('Unsupported header spelling')
+        if any(type(k) is not str or type(v) is not str for k, v in dict.items(self)):
+            raise ValueError('Unsupported header value')
+        if spellings.keys() != dict.keys(self):
+            raise ValueError('Inconsistent header spelling')
+        return tuple((spellings[k], v) for k, v in dict.items(self))
+
     def __contains__(self, key: str, /) -> bool:
         return super().__contains__(key.title() if isinstance(key, str) else key)
 

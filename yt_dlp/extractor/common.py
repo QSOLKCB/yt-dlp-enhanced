@@ -1968,12 +1968,22 @@ class InfoExtractor:
 
     @staticmethod
     def _remove_duplicate_formats(formats):
+        # Only stable built-in lists support cross-format object memoization.
+        # Do not invoke a custom collection's iteration or mutation hooks.
+        if type(formats) is not list:
+            return
+        if len(formats) == 1 and type(formats[0]) is dict and all(
+                type(k) is str for k in formats[0]) and 'fragments' in formats[0]:
+            return
+
         # Intern exact, flat byte keys, not recursively hashed tuples. Child IDs
         # make shared graphs cheap and avoid attacker-controlled integer hashes.
         # Python's byte-key dictionary still checks exact equality on collisions.
         nodes = {}
         memo = {}
         active = set()
+        fragment_sequences = {}
+        invalid_sequences = set()
 
         def intern(key):
             return nodes.setdefault(key, len(nodes))
@@ -1989,7 +1999,7 @@ class InfoExtractor:
             kind = type(value)
             if value is None:
                 return intern(b'n')
-            if kind in (str, bytes):
+            if kind is str or kind is bytes:
                 # Reuse expensive scalar encodings when the caller shares them.
                 if len(value) < 256:
                     return intern(b's' + value.encode('utf-8', 'surrogatepass')
@@ -2005,7 +2015,7 @@ class InfoExtractor:
                 return intern(b'i' + hex(value).encode('ascii'))
             if kind is float and math.isfinite(value):
                 return intern(b'r' + value.hex().encode('ascii'))
-            if kind not in (dict, list, tuple, HTTPHeaderDict):
+            if kind is not dict and kind is not list and kind is not tuple and kind is not HTTPHeaderDict:
                 raise ValueError('Unsupported fragment metadata')
             oid = id(value)
             if oid in active:
@@ -2030,14 +2040,16 @@ class InfoExtractor:
             if headers is None:
                 return freeze(None)
             if type(headers) is HTTPHeaderDict:
-                headers = headers.sensitive()
-            if type(headers) is not dict or any(
-                    type(k) is not str or type(v) not in (str, bytes)
-                    for k, v in headers.items()):
+                pairs = headers._identity_items()
+            elif type(headers) is dict:
+                pairs = headers.items()
+            else:
+                raise ValueError('Unsupported request headers')
+            if any(type(k) is not str or (type(v) is not str and type(v) is not bytes) for k, v in pairs):
                 raise ValueError('Unsupported request headers')
             # Preserve raw spelling and insertion order. In particular, two
             # case-colliding names can select different effective values.
-            return sequence(b'h', (freeze(x) for pair in headers.items() for x in pair))
+            return sequence(b'h', (freeze(x) for pair in pairs for x in pair))
 
         def valid_locator(value):
             return type(value) is str and bool(value) and not any(
@@ -2056,15 +2068,18 @@ class InfoExtractor:
                            for k, v in fields)
             return sequence(b'd', (i for pair in pairs for i in pair))
 
-        def fragment_identity(f, fragments):
+        def fragment_context(f, fragments):
             protocol = f.get('protocol')
+            base_url = f.get('fragment_base_url')
             if protocol is not None and type(protocol) is not str:
                 raise ValueError('Invalid protocol')
-            # Only normalize for explicitly known path-aware downloaders.
-            # Missing protocol can dispatch to ISM or another direct-URL handler.
+            if base_url is not None and type(base_url) is not str:
+                raise ValueError('Invalid fragment base')
+            # Missing protocol can dispatch to a direct-URL handler.
             normalize = protocol in ('http_dash_segments', 'http_dash_segments_generator', 'mhtml')
-            metadata = fields_identity((k, v) for k, v in f.items() if k != 'fragments'
-                                       and not (normalize and k == 'fragment_base_url'))
+            return id(fragments), normalize, base_url
+
+        def fragment_sequence(fragments, normalize, base_url):
             key = []
             for fragment in fragments:
                 if type(fragment) is not dict or any(type(k) is not str for k in fragment):
@@ -2076,8 +2091,7 @@ class InfoExtractor:
                 if path is not None and not valid_locator(path):
                     raise ValueError('Invalid fragment path')
                 if not url:
-                    base_url = f.get('fragment_base_url')
-                    if type(base_url) is not str or not valid_url(base_url) or not valid_locator(path):
+                    if type(base_url) is not str or not valid_url(base_url) or path is None:
                         raise ValueError('Invalid fragment path')
                     url = urljoin(base_url, path)
                 if not valid_url(url):
@@ -2099,7 +2113,11 @@ class InfoExtractor:
                 # Avoid memoizing temporary range tuples across fragments.
                 range_id = sequence(b'q', map(freeze, byte_range)) if byte_range else freeze(None)
                 key.append(sequence(b'g', (freeze(url), range_id, extra)))
-            return sequence(b'F', itertools.chain((metadata,), key))
+            return sequence(b'G', key)
+
+        def rollback_memo(checkpoint):
+            while len(memo) > checkpoint:
+                memo.popitem()
 
         seen_urls = set()
         seen_fragment_keys = set()
@@ -2111,33 +2129,55 @@ class InfoExtractor:
                     unique_formats.append(f)
                     continue
                 fragments = f.get('fragments')
-                if fragments is not None and type(fragments) not in (list, tuple):
+                if fragments is not None and type(fragments) is not list and type(fragments) is not tuple:
                     unique_formats.append(f)
                     continue
                 if fragments is not None:
-                    if not fragments:
-                        # An empty explicit descriptor has uncertain semantics.
+                    if not fragments or 'requested_formats' in f:
+                        # Preselected inputs have downloader-specific semantics,
+                        # including nested FFmpeg headers. Do not guess equality.
                         unique_formats.append(f)
                         continue
                     node_checkpoint, memo_checkpoint = len(nodes), len(memo)
                     try:
-                        identity = fragment_identity(f, fragments)
+                        context = fragment_context(f, fragments)
+                        if context in invalid_sequences:
+                            unique_formats.append(f)
+                            continue
+                        normalize, base_url = context[1:]
+                        metadata = fields_identity((k, v) for k, v in f.items() if k != 'fragments'
+                                                   and not (normalize and k == 'fragment_base_url'))
+                        cached = fragment_sequences.get(context)
+                        if cached is None:
+                            try:
+                                fragment_id = fragment_sequence(fragments, normalize, base_url)
+                            except (ValueError, TypeError, RecursionError):
+                                invalid_sequences.add(context)
+                                raise
+                        else:
+                            fragment_id = cached[1]
+                        identity = sequence(b'F', (metadata, fragment_id))
                     except (ValueError, TypeError, RecursionError):
-                        # Roll back only entries introduced by this failed format.
-                        # Remove memo references before recycling their node IDs.
-                        while len(memo) > memo_checkpoint:
-                            memo.popitem()
+                        # No sequence cache entry is published before success.
+                        rollback_memo(memo_checkpoint)
                         while len(nodes) > node_checkpoint:
                             nodes.popitem()
                         unique_formats.append(f)
                         continue
                     if identity in seen_fragment_keys:
+                        # A duplicate does not justify retaining fresh memo objects.
+                        rollback_memo(memo_checkpoint)
                         continue
+                    fragment_sequences[context] = (fragments, fragment_id)
                     seen_fragment_keys.add(identity)
                     unique_formats.append(f)
-                elif f['url'] not in seen_urls:
-                    seen_urls.add(f['url'])
-                    unique_formats.append(f)
+                else:
+                    url = f['url']
+                    if type(url) is not str:
+                        unique_formats.append(f)
+                    elif url not in seen_urls:
+                        seen_urls.add(url)
+                        unique_formats.append(f)
 
             formats[:] = unique_formats
         finally:
@@ -2146,6 +2186,8 @@ class InfoExtractor:
             nodes.clear()
             memo.clear()
             active.clear()
+            fragment_sequences.clear()
+            invalid_sequences.clear()
             valid_url.cache_clear()
 
     def _is_valid_url(self, url, video_id, item='video', headers={}):
