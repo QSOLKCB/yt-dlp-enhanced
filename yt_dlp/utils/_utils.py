@@ -1198,7 +1198,7 @@ def extract_timezone(date_str, default=None):
     m = re.search(
         r'''(?x)
             ^.{8,}?                                              # >=8 char non-TZ prefix, if present
-            (?P<tz>Z|                                            # just the UTC Z, or
+            (?P<tz>
                 (?:(?<=.\b\d{4}|\b\d{2}:\d\d)|                   # preceded by 4 digits or hh:mm or
                    (?<!.\b[a-zA-Z]{3}|[a-zA-Z]{4}|..\b\d\d))     # not preceded by 3 alpha word or >= 4 alpha or 2 digits
                    [ ]?                                          # optional space
@@ -1206,27 +1206,22 @@ def extract_timezone(date_str, default=None):
                 (?P<hours>[0-9]{2}):?(?P<minutes>[0-9]{2})       # hh[:]mm
             $)
         ''', date_str)
-    timezone = None
-
-    if not m:
-        m = re.search(r'\d{1,2}:\d{1,2}(?:\.\d+)?(?P<tz>\s*[A-Z]+)$', date_str)
-        timezone = TIMEZONE_NAMES.get(m and m.group('tz').strip())
-        if timezone is not None:
-            date_str = date_str[:-len(m.group('tz'))]
-            timezone = dt.timedelta(hours=timezone)
+    if m:
+        sign = 1 if m.group('sign') == '+' else -1
+        timezone = dt.timedelta(
+            hours=sign * int(m.group('hours')),
+            minutes=sign * int(m.group('minutes')))
     else:
-        date_str = date_str[:-len(m.group('tz'))]
-        if m.group('sign'):
-            sign = 1 if m.group('sign') == '+' else -1
-            timezone = dt.timedelta(
-                hours=sign * int(m.group('hours')),
-                minutes=sign * int(m.group('minutes')))
+        m = re.search(r'(?P<tz>(?<=[\d\s])[A-Za-z]+|(?<=\.)Z)$', date_str, re.I)
+        offset = TIMEZONE_NAMES.get(m.group('tz').upper()) if m else None
+        timezone = dt.timedelta(hours=offset) if offset is not None else None
 
-    if timezone is None and default is not NO_DEFAULT:
+    if timezone is not None:
+        date_str = date_str[:m.start('tz')].rstrip()
+    elif default is not NO_DEFAULT:
         timezone = default or dt.timedelta()
 
     return timezone, date_str
-
 
 @partial_application
 def parse_iso8601(date_str, delimiter='T', timezone=None):
@@ -1279,33 +1274,49 @@ def unified_timestamp(date_str, day_first=True, tz_offset=0):
         return None
 
     date_str = re.sub(r'\s+', ' ', re.sub(
-        r'(?i)[,|]|(mon|tues?|wed(nes)?|thu(rs)?|fri|sat(ur)?|sun)(day)?', '', date_str))
+        r'(?i)[,|]|(mon|tues?|wed(nes)?|thu(rs)?|fri|sat(ur)?|sun)(day)?', '', date_str)).strip()
 
-    pm_delta = 12 if re.search(r'(?i)PM', date_str) else 0
-    timezone, date_str = extract_timezone(
-        date_str, default=dt.timedelta(hours=tz_offset) if tz_offset else None)
+    # Remove the meridiem before extracting the explicit timezone. Only a
+    # marker attached to a clock is meaningful, not a substring of a zone.
+    markers = list(re.finditer(r'(?i)\b\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?\s*(AM|PM)\b', date_str))
+    if len(markers) > 1:
+        return None
+    am_pm = None
+    if markers:
+        marker = markers[0]
+        am_pm = marker.group(1).lower()
+        date_str = (date_str[:marker.start(1)].rstrip() + date_str[marker.end(1):]).strip()
 
-    # Remove AM/PM + timezone
-    date_str = re.sub(r'(?i)\s*(?:AM|PM)(?:\s+[A-Z]+)?', '', date_str)
+    timezone, date_str = extract_timezone(date_str, default=dt.timedelta(hours=tz_offset or 0))
 
-    # Remove unrecognized timezones from ISO 8601 alike timestamps
-    m = re.search(r'\d{1,2}:\d{1,2}(?:\.\d+)?(?P<tz>\s*[A-Z]+)$', date_str)
-    if m:
-        date_str = date_str[:-len(m.group('tz'))]
+    # Preserve the historical fallback for unknown alphabetic timezones.
+    date_str = re.sub(r'(?i)(?<=\d)[ ]*[A-Za-z]+$|(?<=\.)Z$', '', date_str).rstrip()
+    if re.search(r'\d:\d{2}(?::\d{2}(?:\.\d+)?)?\s*[A-Za-z]+[\w]+$', date_str):
+        return None
 
     # Python only supports microseconds, so remove nanoseconds
     m = re.search(r'^([0-9]{4,}-[0-9]{1,2}-[0-9]{1,2}T[0-9]{1,2}:[0-9]{1,2}:[0-9]{1,2}\.[0-9]{6})[0-9]+$', date_str)
     if m:
         date_str = m.group(1)
 
+    def to_timestamp(parsed):
+        if am_pm:
+            if not 1 <= parsed.hour <= 12:
+                return None
+            parsed = parsed.replace(hour=parsed.hour % 12 + (12 if am_pm == 'pm' else 0))
+        return calendar.timegm((parsed - timezone).timetuple())
+
     for expression in date_formats(day_first):
-        with contextlib.suppress(ValueError):
-            dt_ = dt.datetime.strptime(date_str, expression) - timezone + dt.timedelta(hours=pm_delta)
-            return calendar.timegm(dt_.timetuple())
+        with contextlib.suppress(ValueError, OverflowError):
+            # %I without %p silently maps 12 to 0; retain the original hour.
+            if am_pm:
+                expression = expression.replace('%I', '%H')
+            return to_timestamp(dt.datetime.strptime(date_str, expression))
 
     timetuple = email.utils.parsedate_tz(date_str)
     if timetuple:
-        return calendar.timegm(timetuple) + pm_delta * 3600 - int(timezone.total_seconds())
+        with contextlib.suppress(ValueError, OverflowError):
+            return to_timestamp(dt.datetime(*timetuple[:6]))
 
 
 @partial_application

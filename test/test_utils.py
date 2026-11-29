@@ -493,7 +493,7 @@ class TestUtil(unittest.TestCase):
         self.assertEqual(unified_timestamp('28/01/2014 21:00:00 +0100'), 1390939200)
         self.assertEqual(
             unified_timestamp('11/26/2014 11:30:00 AM PST', day_first=False),
-            1417001400)
+            1417030200)
         self.assertEqual(
             unified_timestamp('2/2/2015 6:47:40 PM', day_first=False),
             1422902860)
@@ -508,7 +508,7 @@ class TestUtil(unittest.TestCase):
         self.assertEqual(unified_timestamp('December 15, 2017 at 7:49 am'), 1513324140)
         self.assertEqual(unified_timestamp('2018-03-14T08:32:43.1493874+00:00'), 1521016363)
         self.assertEqual(unified_timestamp('Sunday, 26 Nov 2006, 19:00'), 1164567600)
-        self.assertEqual(unified_timestamp('wed, aug 16, 2008, 12:00pm'), 1218931200)
+        self.assertEqual(unified_timestamp('wed, aug 16, 2008, 12:00pm'), 1218888000)
 
         self.assertEqual(unified_timestamp('December 31 1969 20:00:01 EDT'), 1)
         self.assertEqual(unified_timestamp('Wednesday 31 December 1969 18:01:26 MDT'), 86)
@@ -517,6 +517,30 @@ class TestUtil(unittest.TestCase):
         self.assertEqual(unified_timestamp('2026-01-01 00:00:00', tz_offset=0), 1767225600)
         self.assertEqual(unified_timestamp('2026-01-01 00:00:00', tz_offset=8), 1767196800)
         self.assertEqual(unified_timestamp('2026-01-01 00:00:00 +0800', tz_offset=-5), 1767196800)
+
+    def test_unified_timestamp_meridiem_and_timezone(self):
+        for source, expected, offset in (
+            ('2026-01-01 12:15 AM +0200', '2025-12-31T22:15:00', 0),
+            ('2026-01-01 12:15 PM +0200', '2026-01-01T10:15:00', 0),
+            ('Jan 1st 2026 12:15AM +0200', '2025-12-31T22:15:00', 0),
+            ('Jan 1st 2026 12:15PM +0200', '2026-01-01T10:15:00', 0),
+            (' 2026-01-01 12:00PM pst ', '2026-01-01T20:00:00', 0),
+            ('12:00 PM 01-Jan-2026 PST', '2026-01-01T20:00:00', 0),
+            ('2026-01-01T12:00:00Z', '2026-01-01T12:00:00', 2),
+            ('2026.01.01.Z', '2026-01-01T00:00:00', 2),
+            ('2024-02-29 12:00 AM +1030', '2024-02-28T13:30:00', 0),
+            ('2026-01-01 12:00 AM -03:30', '2026-01-01T03:30:00', 0),
+            ('2026-01-01 12:00 XYZ', '2026-01-01T10:00:00', 2),
+            ('2026-01-01 1:00 PMT', '2025-12-31T23:00:00', 2),
+        ):
+            with self.subTest(source=source):
+                oracle = dt.datetime.fromisoformat(expected).replace(tzinfo=dt.timezone.utc)
+                self.assertEqual(unified_timestamp(source, tz_offset=offset), int(oracle.timestamp()))
+
+        for invalid in ('2026-01-01 00:15 AM', '2026-01-01 13:15 PM',
+                        '2026-01-01 12:00 Z_', '2025-02-29 12:00 PM'):
+            with self.subTest(invalid=invalid):
+                self.assertIsNone(unified_timestamp(invalid))
 
     def test_determine_ext(self):
         self.assertEqual(determine_ext('http://example.com/foo/bar.mp4/?download'), 'mp4')
@@ -909,6 +933,9 @@ class TestUtil(unittest.TestCase):
         self.assertEqual(parse_iso8601('2014-03-23T23:04:26-07:00', timezone=dt.timedelta(hours=-10)), 1395641066)
         self.assertEqual(parse_iso8601('2014-03-23T22:04:26+0000'), 1395612266)
         self.assertEqual(parse_iso8601('2014-03-23T22:04:26Z'), 1395612266)
+        self.assertEqual(parse_iso8601('2014-03-23T22:04:26Z', timezone=NO_DEFAULT), 1395612266)
+        self.assertEqual(parse_iso8601('2014-03-23T22:04:26 UTC', timezone=dt.timedelta(hours=-7)), 1395612266)
+        self.assertIsNone(parse_iso8601('2014-03-23T22:04:26Z_'))
         self.assertEqual(parse_iso8601('2014-03-23T22:04:26.1234Z'), 1395612266)
         self.assertEqual(parse_iso8601('2015-09-29T08:27:31.727'), 1443515251)
         self.assertEqual(parse_iso8601('2015-09-29T08-27-31.727'), None)
