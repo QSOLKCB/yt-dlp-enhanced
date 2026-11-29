@@ -654,6 +654,21 @@ class TestUtil(unittest.TestCase):
         self.assertEqual(res_url, url)
         self.assertEqual(res_data, {'a': 'b', 'c': 'd'})
 
+    def test_smuggle_url_preserves_input_and_precedence(self):
+        url = 'https://example.com/video#original'
+        original = smuggle_url(url, {'shared': 'old', 'nested': [1]})
+        data = {'shared': 'new', 'extra': [2]}
+        expected = {'shared': 'old', 'nested': [1], 'extra': [2]}
+        for _ in range(2):
+            self.assertEqual(unsmuggle_url(smuggle_url(original, data)), (url, expected))
+            self.assertEqual(data, {'shared': 'new', 'extra': [2]})
+
+        self.assertEqual(unsmuggle_url(smuggle_url(url, data)), (url, data))
+        empty = {}
+        self.assertEqual(unsmuggle_url(smuggle_url(original, empty)),
+                         (url, {'shared': 'old', 'nested': [1]}))
+        self.assertEqual(empty, {})
+
     @unittest.mock.patch('ctypes.cdll.LoadLibrary')
     def test_setproctitle(self, load_library):
         for title in ('yt-dlp', 'café'):
