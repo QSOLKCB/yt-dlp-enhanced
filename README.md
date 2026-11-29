@@ -11,7 +11,7 @@
 </div>
 <!-- MANPAGE: END EXCLUDED SECTION -->
 
-yt-dlp-enhanced is a feature-rich command-line audio/video downloader with support for [thousands of sites](supportedsites.md). While it tracks the upstream yt-dlp project, it has additional features and fixes that yt-dlp maintainers unfortunately rejected for non-technical reasons, so this enhanced version should be faster and more reliable than the original.
+yt-dlp-enhanced is a feature-rich command-line audio/video downloader with support for [thousands of sites](supportedsites.md). While it tracks the upstream yt-dlp project, it has additional features and fixes that yt-dlp maintainers unfortunately rejected for non-technical reasons, so this enhanced version should be faster and more reliable than the original. **This project prioritizes technical excellence and aggressive improvement over everything else. We do not "leave PRs on read" for months because we respect the hard work of contributors.**
 
 <!-- MANPAGE: MOVE "USAGE AND OPTIONS" SECTION HERE -->
 

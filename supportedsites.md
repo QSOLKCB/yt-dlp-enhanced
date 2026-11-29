@@ -1669,6 +1669,8 @@ The only reliable way to check if a site is supported is to try it.
  - **wrestleuniverse:vod**: [*wrestleuniverse*](## "netrc machine")
  - **WSJ**: Wall Street Journal
  - **WSJArticle**
+ - **wtv:stream**: [*wtv*](## "netrc machine")
+ - **wtv:vod**: [*wtv*](## "netrc machine")
  - **WWE**
  - **wyborcza:video**
  - **WyborczaPodcast**
