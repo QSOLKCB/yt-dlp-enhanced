@@ -946,6 +946,34 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
         self.ie._remove_duplicate_formats(formats)
         self.assertEqual(len(formats), 1)
 
+    def test_remove_duplicate_formats_shadowed_native_headers(self):
+        from yt_dlp.utils.networking import HTTPHeaderDict
+
+        url = 'https://example.com/data'
+        base = {'url': url, 'fragments': [{'url': url}]}
+
+        def unexpected():
+            self.fail('public header callback invoked during deduplication')
+
+        for method in ('sensitive', 'items', 'keys', 'get', 'copy'):
+            with self.subTest(method=method):
+                headers = HTTPHeaderDict({'X-Edition': 'A'})
+                setattr(headers, method, unexpected)
+                a = {**base, 'http_headers': headers}
+                b = {**base, 'http_headers': HTTPHeaderDict({'X-Edition': 'A'})}
+                formats = [a, b, a.copy()]
+                self.ie._remove_duplicate_formats(formats)
+                self.assertEqual(len(formats), 3)
+                self.assertIs(formats[0], a)
+                self.assertIs(formats[1], b)
+
+        incomplete = HTTPHeaderDict({'X-Edition': 'A'})
+        del incomplete._HTTPHeaderDict__sensitive_map
+        a = {**base, 'http_headers': incomplete}
+        formats = [a, a.copy(), b]
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(len(formats), 3)
+
     def test_remove_duplicate_formats_header_spelling_hooks(self):
         from yt_dlp.utils.networking import HTTPHeaderDict
 
