@@ -85,8 +85,7 @@ class FranceTVIE(InfoExtractor):
         # france-3 live
         'url': 'francetv:SIM_France3',
         'only_matching': True,
-    },
-    {
+    }, {
         'url': 'https://www.franceinfo.fr/faits-divers/terrorisme/attaques-du-13-novembre-a-paris/document-franceinfo-la-nuit-du-13-novembre-racontee-par-les-appels-au-samu-jai-vu-un-mec-avec-une-kalachnikov-sortir-dune-voiture_4750613.html',
         'info_dict': {
             'id': 'k7bZhznaaDgn6uxakWe',
