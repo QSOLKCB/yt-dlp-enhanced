@@ -123,6 +123,7 @@ from .arte import (
     ArteTVIE,
     ArteTVPlaylistIE,
 )
+from .ashemaletube import AShemaleTubeIE
 from .asobichannel import (
     AsobiChannelIE,
     AsobiChannelTagURLIE,
@@ -231,6 +232,7 @@ from .bleacherreport import (
 from .blerp import BlerpIE
 from .blogger import BloggerIE
 from .bloomberg import BloombergIE
+from .bluebillywig import BlueBillywigIE
 from .bluesky import BlueskyIE
 from .bongacams import BongaCamsIE
 from .boosty import BoostyIE
@@ -278,6 +280,10 @@ from .canalalpha import CanalAlphaIE
 from .canalc2 import Canalc2IE
 from .canalplus import CanalplusIE
 from .canalsurmas import CanalsurmasIE
+from .canariasplay import (
+    CanariasPlayCategoryIE,
+    CanariasPlayIE,
+)
 from .caracoltv import CaracolTvPlayIE
 from .cbc import (
     CBCIE,
@@ -529,6 +535,14 @@ from .eroprofile import (
 from .err import (
     ERRArhiivIE,
     ERRJupiterIE,
+)
+from .ertecho import (
+    ERTEchoCategoryIE,
+    ERTEchoLiveIE,
+    ERTEchoOnDemandIE,
+    ERTEchoPodcastIE,
+    ERTEchoShowIE,
+    ERTEchoTagIE,
 )
 from .ertgr import (
     ERTFlixCodenameIE,
@@ -885,6 +899,11 @@ from .kika import (
     KikaPlaylistIE,
 )
 from .kinopoisk import KinoPoiskIE
+from .knowledgeca import (
+    KnowledgeCACollectionIE,
+    KnowledgeCAIE,
+    KnowledgeCAProgramIE,
+)
 from .kommunetv import KommunetvIE
 from .kompas import KompasVideoIE
 from .krasview import KrasViewIE
@@ -959,6 +978,7 @@ from .listennotes import ListenNotesIE
 from .litv import LiTVIE
 from .livejournal import LiveJournalIE
 from .livestreamfails import LivestreamfailsIE
+from .livid import LividIE
 from .lnk import LnkIE
 from .locipo import (
     LocipoIE,
@@ -1320,6 +1340,7 @@ from .omnyfm import (
     OmnyfmPlaylistIE,
     OmnyfmShowIE,
 )
+from .omroepflevoland import OmroepFlevolandIE
 from .on24 import On24IE
 from .ondemandkorea import (
     OnDemandKoreaIE,
@@ -1416,6 +1437,10 @@ from .pinterest import (
     PinterestCollectionIE,
     PinterestIE,
 )
+from .pixabay import (
+    PixabaySoundMusicIE,
+    PixabayVideosIE,
+)
 from .platzi import (
     PlatziCourseIE,
     PlatziIE,
@@ -1497,6 +1522,7 @@ from .r7 import (
     R7IE,
     R7ArticleIE,
 )
+from .racingtv import RacingTVIE
 from .radiko import (
     RadikoIE,
     RadikoRadioIE,
@@ -1504,6 +1530,8 @@ from .radiko import (
 from .radiocanada import (
     RadioCanadaAudioVideoIE,
     RadioCanadaIE,
+    RadioCanadaOhdioBaladosIE,
+    RadioCanadaOhdioLivresAudioIE,
 )
 from .radiode import RadioDeIE
 from .radiofrance import (
@@ -1844,6 +1872,7 @@ from .streamable import StreamableIE
 from .streamcz import StreamCZIE
 from .streetvoice import StreetVoiceIE
 from .stripchat import StripchatIE
+from .studyflix import StudyflixIE
 from .stv import STVPlayerIE
 from .subsplash import (
     SubsplashIE,
@@ -1939,6 +1968,7 @@ from .thechosen import (
     TheChosenGroupIE,
     TheChosenIE,
 )
+from .thegay import TheGayIE
 from .theguardian import (
     TheGuardianPodcastIE,
     TheGuardianPodcastPlaylistIE,

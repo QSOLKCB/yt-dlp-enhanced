@@ -10,6 +10,7 @@ import email.header
 import email.utils
 import enum
 import errno
+import fractions
 import functools
 import hashlib
 import hmac
@@ -199,16 +200,11 @@ def write_json_file(obj, fn):
     try:
         with tf:
             json.dump(obj, tf, ensure_ascii=False)
-        if sys.platform == 'win32':
-            # Need to remove existing file on Windows, else os.rename raises
-            # WindowsError or FileExistsError.
-            with contextlib.suppress(OSError):
-                os.unlink(fn)
         with contextlib.suppress(OSError):
             mask = os.umask(0)
             os.umask(mask)
             os.chmod(tf.name, 0o666 & ~mask)
-        os.rename(tf.name, fn)
+        os.replace(tf.name, fn)
     except Exception:
         with contextlib.suppress(OSError):
             os.remove(tf.name)
@@ -265,6 +261,7 @@ def xpath_element(node, xpath, name=None, fatal=False, default=NO_DEFAULT):
     if isinstance(xpath, str):
         n = _find_xpath(xpath)
     else:
+        n = None
         for xp in xpath:
             n = _find_xpath(xp)
             if n is not None:
@@ -546,7 +543,6 @@ def clean_html(html):
 
 
 class LenientJSONDecoder(json.JSONDecoder):
-    # TODO: Write tests
     def __init__(self, *args, transform_source=None, ignore_extra=False, close_objects=0, **kwargs):
         self.transform_source, self.ignore_extra = transform_source, ignore_extra
         self._close_attempts = 2 * close_objects
@@ -581,7 +577,8 @@ class LenientJSONDecoder(json.JSONDecoder):
                     s = self._close_object(e)
                     if s is not None:
                         continue
-                raise type(e)(f'{e.msg} in {s[e.pos - 10:e.pos + 10]!r}', s, e.pos)
+                raise type(e)(
+                    f'{e.msg} in {e.doc[max(e.pos - 10, 0):e.pos + 10]!r}', e.doc, e.pos)
         assert False, 'Too many attempts to decode JSON'
 
 
@@ -1348,7 +1345,7 @@ def datetime_from_str(date_str, precision='auto', format='%Y%m%d'):
         return today
     if date_str == 'yesterday':
         return today - dt.timedelta(days=1)
-    match = re.match(
+    match = re.fullmatch(
         r'(?P<start>.+)(?P<sign>[+-])(?P<time>\d+)(?P<unit>microsecond|second|minute|hour|day|week|month|year)s?',
         date_str)
     if match is not None:
@@ -1642,7 +1639,7 @@ class locked_file:
             os.O_RDONLY if not writable else os.O_RDWR if readable else os.O_WRONLY,
         ))
 
-        self.f = os.fdopen(os.open(filename, flags, 0o666), mode, encoding=encoding)
+        self.f = os.fdopen(os.open(filename, flags, 0o666), mode, encoding=encoding, buffering=1048576)
 
     def __enter__(self):
         exclusive = 'r' not in self.mode
@@ -1943,12 +1940,22 @@ def month_by_abbreviation(abbrev):
         return None
 
 
+_XML_OUT_OF_RANGE_RE = re.compile(r'&#(?:[xX]([0-9a-fA-F]{1,6})|([0-9]{1,7}));')
+
+
 def fix_xml_ampersands(xml_str):
     """Replace all the '&' by '&amp;' in XML"""
+    def _fix_out_of_range(m):
+        hex_val, dec_val = m.group(1), m.group(2)
+        val = int(hex_val, 16) if hex_val is not None else int(dec_val, 10)
+        return f'&amp;{m.group(0)[1:]}' if val > 0x10FFFF else m.group(0)
+
+    xml_str = _XML_OUT_OF_RANGE_RE.sub(_fix_out_of_range, xml_str)
     return re.sub(
-        r'&(?!amp;|lt;|gt;|apos;|quot;|#x[0-9a-fA-F]{,4};|#[0-9]{,4};)',
+        r'&(?!(?:amp|lt|gt|apos|quot);|#[xX][0-9a-fA-F]{1,6};|#[0-9]{1,7};)',
         '&amp;',
-        xml_str)
+        xml_str,
+    )
 
 
 def setproctitle(title):
@@ -2089,6 +2096,18 @@ def strftime_or_none(timestamp, date_format='%Y%m%d', default=None):
         return datetime_object.strftime(date_format)
     except (ValueError, TypeError, AttributeError, OverflowError, OSError):
         return default
+
+
+def fraction_or_none(s):
+    if s is None or isinstance(s, bool):
+        return None
+    try:
+        result = fractions.Fraction(s)
+    except (ValueError, TypeError, ZeroDivisionError, OverflowError):
+        return None
+    if result < 0:
+        return None
+    return result.numerator if result.denominator == 1 else float(result)
 
 
 def parse_duration(s):
@@ -2336,6 +2355,8 @@ class PagedList:
         return page_results
 
     def getslice(self, start=0, end=None):
+        if end is not None and start >= end:
+            return []
         return list(self._getslice(start, end))
 
     def _getslice(self, start, end):
@@ -2774,7 +2795,7 @@ def js_to_json(code, vars={}, *, strict=False):
     # vars is a dict of var, val pairs to substitute
     STRING_QUOTES = '\'"`'
     STRING_RE = '|'.join(rf'{q}(?:\\.|[^\\{q}])*{q}' for q in STRING_QUOTES)
-    COMMENT_RE = r'/\*(?:(?!\*/).)*?\*/|//[^\n]*\n'
+    COMMENT_RE = r'/\*(?:(?!\*/).)*?\*/|//[^\r\n\u2028\u2029]*(?:\r\n|[\r\n\u2028\u2029]|$)'
     SKIP_RE = fr'\s*(?:{COMMENT_RE})?\s*'
     INTEGER_TABLE = (
         (fr'(?s)^(0[xX][0-9a-fA-F]+){SKIP_RE}:?$', 16),
@@ -3492,7 +3513,7 @@ def _match_one(filter_part, dct, incomplete):
             # and process comparison value as a string (see
             # https://github.com/ytdl-org/youtube-dl/issues/11082)
             try:
-                numeric_comparison = int(comparison_value)
+                numeric_comparison = float(comparison_value)
             except ValueError:
                 numeric_comparison = parse_filesize(comparison_value)
                 if numeric_comparison is None:
@@ -4726,7 +4747,7 @@ def rot47(s):
 
 def parse_m3u8_attributes(attrib):
     info = {}
-    for (key, val) in re.findall(r'(?P<key>[A-Z0-9-]+)=(?P<val>"[^"]+"|[^",]+)(?:,|$)', attrib):
+    for (key, val) in re.findall(r'(?P<key>[A-Z0-9-]+)=(?P<val>"[^"]*"|[^",]+)(?:,|$)', attrib):
         if val.startswith('"'):
             val = val[1:-1]
         info[key] = val

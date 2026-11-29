@@ -65,13 +65,21 @@ def websocket_handler(websocket):
 def process_request(self, request):
     if request.path.startswith('/gen_'):
         status = http.HTTPStatus(int(request.path[5:]))
-        if 300 <= status.value <= 300:
+        if status.value in {300, 301, 302, 303, 307, 308}:
             return websockets.http11.Response(
-                status.value, status.phrase, websockets.datastructures.Headers([('Location', '/')]), b'')
+                status.value, status.phrase,
+                websockets.datastructures.Headers({'Location': '/', 'Content-Length': '0'}), b'')
         return self.protocol.reject(status.value, status.phrase)
     elif request.path.startswith('/get_cookie'):
         response = self.protocol.accept(request)
         response.headers['Set-Cookie'] = 'test=ytdlp'
+        return response
+    elif request.path.startswith('/multi_value_headers'):
+        response = self.protocol.accept(request)
+        response.headers['Set-Cookie'] = 'test=ytdlp'
+        response.headers['Set-Cookie'] = 'test2=ytdlp2'
+        response.headers['Test'] = 'test1'
+        response.headers['Test'] = 'test2'
         return response
     return self.protocol.accept(request)
 
@@ -236,7 +244,7 @@ class TestWebsSocketRequestHandlerConformance:
 
     # We are restricted to known HTTP status codes in http.HTTPStatus
     # Redirects are not supported for websockets
-    @pytest.mark.parametrize('status', (200, 204, 301, 302, 303, 400, 500, 511))
+    @pytest.mark.parametrize('status', (200, 204, 300, 301, 302, 303, 307, 308, 400, 500, 511))
     def test_raise_http_error(self, handler, status):
         with handler() as rh:
             with pytest.raises(HTTPError) as exc_info:
@@ -361,6 +369,13 @@ class TestWebsSocketRequestHandlerConformance:
             assert 'x-TeSt1' in headers
             assert 'x-TeSt2' in headers
 
+    def test_multi_value_headers(self, handler):
+        with handler() as rh:
+            ws = ws_validate_and_send(rh, Request(f'{self.ws_base_url}/multi_value_headers'))
+            assert ws.headers.get_all('Set-Cookie') == ['test=ytdlp', 'test2=ytdlp2']
+            assert ws.get_header('Test') == 'test1, test2'
+            ws.close()
+
     @pytest.mark.parametrize('client_cert', (
         {'client_certificate': os.path.join(MTLS_CERT_DIR, 'clientwithkey.crt')},
         {
@@ -426,13 +441,11 @@ class TestWebsSocketRequestHandlerConformance:
 
 
 def create_fake_ws_connection(raised):
-    import websockets.sync.client
-
-    class FakeWsConnection(websockets.sync.client.ClientConnection):
-        def __init__(self, *args, **kwargs):
+    class FakeWsConnection:
+        def __init__(self):
             class FakeResponse:
                 body = b''
-                headers = {}
+                headers = websockets.datastructures.Headers()
                 status_code = 101
                 reason_phrase = 'test'
 
@@ -484,6 +497,87 @@ class TestWebsocketsRequestHandler:
             with pytest.raises(expected) as exc_info:
                 rh.send(Request('ws://fake-url'))
             assert exc_info.type is expected
+
+    def test_connection_context(self, handler, monkeypatch):
+        import websockets.sync.client
+
+        import yt_dlp.networking._websockets
+
+        class FakeContext:
+            def __init__(self):
+                self.enters = self.exits = 0
+
+            def __enter__(self):
+                self.enters += 1
+                return create_fake_ws_connection(Exception)
+
+            def __exit__(self, *args):
+                self.exits += 1
+
+        context = FakeContext()
+        monkeypatch.setattr(yt_dlp.networking._websockets, 'create_connection', lambda *args, **kwargs: None)
+        monkeypatch.setattr(websockets.sync.client, 'connect', lambda *args, **kwargs: context)
+
+        with handler() as rh:
+            ws = rh.send(Request('ws://fake-url'))
+            assert (context.enters, context.exits) == (1, 0)
+            ws.close()
+            assert context.exits == 1
+            ws.close()
+            assert context.exits == 1
+
+    def test_connection_context_init_error(self, handler):
+        from yt_dlp.networking._websockets import WebsocketsResponseAdapter
+
+        class BrokenAdapter(WebsocketsResponseAdapter):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                raise RuntimeError
+
+        class FakeContext:
+            exited = False
+
+            def __enter__(self):
+                return create_fake_ws_connection(Exception)
+
+            def __exit__(self, *args):
+                self.exited = True
+
+        context = FakeContext()
+        with pytest.raises(RuntimeError):
+            BrokenAdapter.from_context(context, url='ws://fake-url')
+        assert context.exited
+
+    @pytest.mark.parametrize('explicit_cause', (False, True))
+    def test_redirect_error_mapping(self, handler, monkeypatch, explicit_cause):
+        import websockets.sync.client
+
+        import yt_dlp.networking._websockets
+
+        response = websockets.http11.Response(
+            302, 'Found', websockets.datastructures.Headers([('Location', '/')]), b'')
+        status_error = websockets.exceptions.InvalidStatus(response)
+
+        class FakeContext:
+            def __enter__(self):
+                try:
+                    raise status_error
+                except websockets.exceptions.InvalidStatus:
+                    if explicit_cause:
+                        raise ValueError('cannot follow redirect') from status_error
+                    raise ValueError('cannot follow redirect')
+
+            def __exit__(self, *args):
+                pass
+
+        monkeypatch.setattr(
+            yt_dlp.networking._websockets, 'create_connection', lambda *args, **kwargs: None)
+        monkeypatch.setattr(
+            websockets.sync.client, 'connect', lambda *args, **kwargs: FakeContext())
+
+        with handler() as rh, pytest.raises(HTTPError) as exc_info:
+            rh.send(Request('ws://fake-url'))
+        assert exc_info.value.status == 302
 
     @pytest.mark.parametrize('raised,expected,match', [
         # https://websockets.readthedocs.io/en/stable/reference/sync/client.html#websockets.sync.client.ClientConnection.send

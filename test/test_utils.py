@@ -31,6 +31,7 @@ from yt_dlp.utils import (
     ExtractorError,
     InAdvancePagedList,
     LazyList,
+    LenientJSONDecoder,
     NO_DEFAULT,
     OnDemandPagedList,
     Popen,
@@ -424,6 +425,10 @@ class TestUtil(unittest.TestCase):
         self.assertEqual(datetime_from_str('20210131+59day', precision='day'), datetime_from_str('20210131+2month', precision='auto'))
         self.assertEqual(datetime_from_str('now+1day', precision='hour'), datetime_from_str('now+24hours', precision='auto'))
         self.assertEqual(datetime_from_str('now+23hours', precision='hour'), datetime_from_str('now+23hours', precision='auto'))
+        self.assertEqual(datetime_from_str('20260101+1day+2hours'), dt.datetime(2026, 1, 2, 2, tzinfo=dt.UTC))
+        self.assertRaises(ValueError, datetime_from_str, '20260101+1day_')
+        self.assertRaises(ValueError, datetime_from_str, '20260101+1day_+2hours')
+        self.assertRaises(ValueError, datetime_from_str, '20260101+1day\n')
 
     def test_datetime_round(self):
         self.assertEqual(datetime_round(dt.datetime.strptime('1820-05-12T01:23:45Z', '%Y-%m-%dT%H:%M:%SZ')),
@@ -569,12 +574,16 @@ class TestUtil(unittest.TestCase):
         self.assertEqual(xpath_element(doc, ['div/bar', 'div/p']), p)
         self.assertEqual(xpath_element(doc, 'div/bar', default='default'), 'default')
         self.assertEqual(xpath_element(doc, ['div/bar'], default='default'), 'default')
+        self.assertEqual(xpath_element(doc, [], default='default'), 'default')
+        self.assertEqual(xpath_element(doc, [], fatal=True, default='default'), 'default')
         self.assertTrue(xpath_element(doc, 'div/bar') is None)
         self.assertTrue(xpath_element(doc, ['div/bar']) is None)
         self.assertTrue(xpath_element(doc, ['div/bar'], 'div/baz') is None)
+        self.assertTrue(xpath_element(doc, []) is None)
         self.assertRaises(ExtractorError, xpath_element, doc, 'div/bar', fatal=True)
         self.assertRaises(ExtractorError, xpath_element, doc, ['div/bar'], fatal=True)
         self.assertRaises(ExtractorError, xpath_element, doc, ['div/bar', 'div/baz'], fatal=True)
+        self.assertRaises(ExtractorError, xpath_element, doc, [], fatal=True)
 
     def test_xpath_text(self):
         testxml = '''<root>
@@ -779,7 +788,21 @@ class TestUtil(unittest.TestCase):
             '&amp;&apos;&gt;&lt;&quot;')
         self.assertEqual(
             fix_xml_ampersands('&#1234;&#x1abC;'), '&#1234;&#x1abC;')
+        self.assertEqual(
+            fix_xml_ampersands('&#128512;&#x1F600;'), '&#128512;&#x1F600;')
+        self.assertEqual(fix_xml_ampersands('&#;&#x;'), '&amp;#;&amp;#x;')
         self.assertEqual(fix_xml_ampersands('&#&#'), '&amp;#&amp;#')
+        # Out-of-range or malformed numeric character references should have '&' escaped
+        self.assertEqual(fix_xml_ampersands('&#x110000;'), '&amp;#x110000;')
+        self.assertEqual(fix_xml_ampersands('&#1114112;'), '&amp;#1114112;')
+        self.assertEqual(fix_xml_ampersands('&#' + '9' * 8 + ';'), '&amp;#' + '9' * 8 + ';')
+        self.assertEqual(fix_xml_ampersands('&#x' + 'f' * 7 + ';'), '&amp;#x' + 'f' * 7 + ';')
+        self.assertEqual(fix_xml_ampersands('&#1234'), '&amp;#1234')
+        self.assertEqual(fix_xml_ampersands('&#x1F600'), '&amp;#x1F600')
+        self.assertEqual(fix_xml_ampersands('&#12ab;'), '&amp;#12ab;')
+        self.assertEqual(fix_xml_ampersands('&#xZZZZ;'), '&amp;#xZZZZ;')
+        self.assertEqual(fix_xml_ampersands('&#;'), '&amp;#;')
+        self.assertEqual(fix_xml_ampersands('&#x;'), '&amp;#x;')
 
     def test_paged_list(self):
         def testPL(size, pagesize, sliceargs, expected):
@@ -803,6 +826,8 @@ class TestUtil(unittest.TestCase):
         testPL(5, 2, (0, 3), [0, 1, 2])
         testPL(5, 2, (1, 4), [1, 2, 3])
         testPL(5, 2, (2, 99), [2, 3, 4])
+        testPL(5, 2, (0, 0), [])
+        testPL(5, 2, (2, 1), [])
         testPL(5, 2, (20, 99), [])
 
     def test_read_batch_urls(self):
@@ -887,6 +912,25 @@ class TestUtil(unittest.TestCase):
         self.assertEqual(parse_iso8601('2014-03-23T22:04:26.1234Z'), 1395612266)
         self.assertEqual(parse_iso8601('2015-09-29T08:27:31.727'), 1443515251)
         self.assertEqual(parse_iso8601('2015-09-29T08-27-31.727'), None)
+
+    def test_LenientJSONDecoder(self):
+        self.assertEqual(LenientJSONDecoder().decode('{"a": 1}'), {'a': 1})
+        self.assertEqual(LenientJSONDecoder(close_objects=1).decode('{"a": 1'), {'a': 1})
+        self.assertEqual(LenientJSONDecoder(close_objects=2).decode('[{"a": 1'), [{'a': 1}])
+        self.assertEqual(LenientJSONDecoder(ignore_extra=True).decode('  {} trailing'), {})
+
+        for source, kwargs, doc, pos, context in (
+            ('{bad', {'close_objects': 1}, '{bad', 1, '{bad'),
+            ('{bad: "a long value"}', {}, '{bad: "a long value"}', 1, '{bad: "a lo'),
+            (' \n{bad', {'ignore_extra': True}, '{bad', 1, '{bad'),
+            ('[{"a": 1', {'close_objects': 1}, '[{"a": 1}', 9, '[{"a": 1}'),
+        ):
+            with self.subTest(source=source, kwargs=kwargs):
+                with self.assertRaises(json.JSONDecodeError) as cm:
+                    LenientJSONDecoder(**kwargs).decode(source)
+                self.assertEqual(cm.exception.doc, doc)
+                self.assertEqual(cm.exception.pos, pos)
+                self.assertTrue(cm.exception.msg.endswith(f' in {context!r}'))
 
     def test_strip_jsonp(self):
         stripped = strip_jsonp('cb ([ {"id":"532cb",\n\n\n"x":\n3}\n]\n);')
@@ -1057,6 +1101,8 @@ class TestUtil(unittest.TestCase):
         self.assertEqual(normalize_url('http://vimeo.com/56015672#at=0'), 'http://vimeo.com/56015672#at=0')
 
         self.assertEqual(normalize_url('http://www.example.com/../a/b/../c/./d.html'), 'http://www.example.com/a/c/d.html')
+        self.assertEqual(normalize_url('file:///..//dir/media/video.mp4'), 'file:///dir/media/video.mp4')
+        self.assertEqual(normalize_url('file:////server/share/dir/../video.mp4'), 'file:////server/share/video.mp4')
 
     def test_remove_dot_segments(self):
         self.assertEqual(remove_dot_segments('/a/b/c/./../../g'), '/a/g')
@@ -1064,6 +1110,8 @@ class TestUtil(unittest.TestCase):
         self.assertEqual(remove_dot_segments('/ad/../cd'), '/cd')
         self.assertEqual(remove_dot_segments('/ad/../cd/'), '/cd/')
         self.assertEqual(remove_dot_segments('/..'), '/')
+        self.assertEqual(remove_dot_segments('/../'), '/')
+        self.assertEqual(remove_dot_segments('/..//a'), '//a')
         self.assertEqual(remove_dot_segments('/./'), '/')
         self.assertEqual(remove_dot_segments('/./a'), '/a')
         self.assertEqual(remove_dot_segments('/abc/./.././d/././e/.././f/./../../ghi'), '/ghi')
@@ -1073,6 +1121,8 @@ class TestUtil(unittest.TestCase):
         self.assertEqual(remove_dot_segments(''), '')
         self.assertEqual(remove_dot_segments('/../a/b/c'), '/a/b/c')
         self.assertEqual(remove_dot_segments('../a'), 'a')
+        self.assertEqual(remove_dot_segments('a/..'), '/')
+        self.assertEqual(remove_dot_segments('a/../b'), '/b')
         self.assertEqual(remove_dot_segments('./a'), 'a')
         self.assertEqual(remove_dot_segments('.'), '')
         self.assertEqual(remove_dot_segments('////'), '////')
@@ -1244,6 +1294,11 @@ class TestUtil(unittest.TestCase):
 
         on = js_to_json('[//comment\n"abc" //comment\n,//comment\n"def",//comment\n]')
         self.assertEqual(json.loads(on), ['abc', 'def'])
+
+        self.assertEqual(json.loads(js_to_json('[1]//comment')), [1])
+        for newline in ('\n', '\r\n', '\r', '\u2028', '\u2029'):
+            with self.subTest(newline=newline):
+                self.assertEqual(json.loads(js_to_json(f'[1,//comment{newline}2,\n3]')), [1, 2, 3])
 
         on = js_to_json('{"abc": "def",}')
         self.assertEqual(json.loads(on), {'abc': 'def'})
@@ -1551,6 +1606,10 @@ ffmpeg version 2.4.4 Copyright (c) 2000-2014 the FFmpeg ...'''), '2.4.4')
         self.assertTrue(match_str('x>=1200 & x < 1300', {'x': 1200}))
         self.assertFalse(match_str('x>=1100 & x < 1200', {'x': 1200}))
         self.assertTrue(match_str('x > 1:0:0', {'x': 3700}))
+        self.assertTrue(match_str('x=1.78', {'x': 1.78}))
+        self.assertFalse(match_str('x=1.78', {'x': 2}))
+        self.assertTrue(match_str('x>1.76 & x<1.80', {'x': 1.78}))
+        self.assertFalse(match_str('x>1.5', {'x': 1.33}))
 
         # String
         self.assertFalse(match_str('y=a212', {'y': 'foobar42'}))
