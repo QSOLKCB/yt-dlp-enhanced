@@ -534,13 +534,57 @@ class TestUtil(unittest.TestCase):
             ('2026-01-01 1:00 PMT', '2025-12-31T23:00:00', 2),
         ):
             with self.subTest(source=source):
-                oracle = dt.datetime.fromisoformat(expected).replace(tzinfo=dt.timezone.utc)
+                oracle = dt.datetime.fromisoformat(expected).replace(tzinfo=dt.UTC)
                 self.assertEqual(unified_timestamp(source, tz_offset=offset), int(oracle.timestamp()))
 
         for invalid in ('2026-01-01 00:15 AM', '2026-01-01 13:15 PM',
                         '2026-01-01 12:00 Z_', '2025-02-29 12:00 PM'):
             with self.subTest(invalid=invalid):
                 self.assertIsNone(unified_timestamp(invalid))
+
+    def test_unified_timestamp_clock_forms(self):
+        for date in (dt.date(2024, 2, 29), dt.date(2026, 1, 1)):
+            for hour in range(24):
+                h = hour % 12 or 12
+                marker = 'PM' if hour >= 12 else 'AM'
+                for zone, minutes in (('Z', 0), ('pst', -480), ('+05:45', 345), ('-03:30', -210)):
+                    expected = dt.datetime(date.year, date.month, date.day, hour, 5,
+                                           tzinfo=dt.timezone(dt.timedelta(minutes=minutes)))
+                    for prefix in (f'{date} {h}:05', f'{date}T{h:02d}:05',
+                                   f'{date:%d.%m.%Y} {h:02d}.05', f'{date} {h}:5',
+                                   f'{date:%b} {date.day}{"st" if date.day == 1 else "th"} {date.year} {h}:05',
+                                   f'{date:%a, %d %b %Y} {h:02d}:05:00'):
+                        source = f'{prefix} {marker} {zone}'
+                        with self.subTest(source=source):
+                            self.assertEqual(unified_timestamp(source, tz_offset=2), int(expected.timestamp()))
+
+    def test_unified_timestamp_rejects_ambiguous_suffixes(self):
+        for source in (
+            '2026-01-01T00:00:00Z PST',
+            '2026-01-01 1:00 PM PST +0200',
+            '2026-01-01 1:00 PM AM',
+            '2026-01-01 1:00 PM PM',
+            '2026-01-01 trailing',
+            '2026-01-01PM',
+            '2026-01-01T13:15 PM',
+            '2026-01-01T00:00:00+02:60',
+            '2026-01-01T00:00:00+24:00',
+            '01 Jan 2026 01:00:00 +0x99',
+            '01 Jan 2026 01:00:00 +0200 junk',
+            '01 Jan 2026 01:00:00 Z_',
+        ):
+            with self.subTest(source=source):
+                self.assertIsNone(unified_timestamp(source))
+                self.assertIsNone(unified_strdate(source))
+
+        expected = dt.datetime(2025, 12, 31, 19, 30, tzinfo=dt.UTC)
+        self.assertEqual(unified_timestamp('Thu, 01 Jan 2026 01:00:00 +0530 (IST)', tz_offset=2),
+                         int(expected.timestamp()))
+        self.assertEqual(unified_strdate('Thu, 01 Jan 2026 01:00:00 +0530 (IST)'), '20260101')
+        self.assertEqual(unified_timestamp('Sat, 31 Dec 2016 23:59:60 +0000'), 1483228800)
+        for source in ('2026-01-01T00:00:00+02:60', '2026-01-01T00:00:00+24:00',
+                       '0001-01-01T00:00:00+01:00'):
+            self.assertIsNone(parse_iso8601(source))
 
     def test_determine_ext(self):
         self.assertEqual(determine_ext('http://example.com/foo/bar.mp4/?download'), 'mp4')
