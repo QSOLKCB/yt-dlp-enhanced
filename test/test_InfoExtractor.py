@@ -958,6 +958,24 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
         self.ie._remove_duplicate_formats(formats)
         self.assertEqual(formats, [bad, a, b, bad.copy()])
 
+    def test_remove_duplicate_formats_shared_sequence_work(self):
+        from unittest.mock import patch
+
+        from yt_dlp.utils import urljoin
+
+        url = 'https://example.com/'
+        for malformed in (False, True):
+            fragments = [{'path': f'{n}.m4s'} for n in range(64)]
+            if malformed:
+                fragments.append({'path': chr(0) + 'bad'})
+            formats = [{'url': url + 'manifest', 'protocol': 'http_dash_segments',
+                        'fragment_base_url': url, 'fragments': fragments, 'format_id': str(n)}
+                       for n in range(16)]
+            with patch('yt_dlp.extractor.common.urljoin', wraps=urljoin) as join:
+                self.ie._remove_duplicate_formats(formats)
+            self.assertEqual(len(formats), 16)
+            self.assertEqual(join.call_count, 64)
+
     def test_parse_m3u8_formats(self):
         _TEST_CASES = [
             (
