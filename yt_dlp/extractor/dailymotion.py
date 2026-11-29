@@ -113,7 +113,7 @@ class DailymotionIE(DailymotionBaseInfoExtractor):
                             player(?:/[\da-z]+)?\.html\?(?:video|(?P<is_playlist>playlist))=
                         )
                     )
-                    
+
                     (?P<id>[^/?_&#"\'\s<>]+)(?:[\w-]*\?playlist=(?P<playlist_id>x[0-9a-z]+))?
     '''
     IE_NAME = 'dailymotion'
