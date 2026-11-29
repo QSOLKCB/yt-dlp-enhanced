@@ -1229,29 +1229,40 @@ def extract_timezone(date_str, default=None):
 def parse_iso8601(date_str, delimiter='T', timezone=None):
     """ Return a UNIX timestamp from the given date """
 
-    if not isinstance(date_str, str):
+    if not isinstance(date_str, str) or not isinstance(delimiter, str):
         return None
 
-    explicit, date_str = extract_timezone(date_str, NO_DEFAULT)
-    if explicit is not None:
-        timezone = explicit
-    elif timezone is None:
+    # Capture the complete clock, optional seconds fraction and explicit zone
+    # together. General-purpose timezone heuristics must not see a fraction.
+    separator = r'\s+' if delimiter == ' ' else re.escape(delimiter)
+    m = re.fullmatch(
+        rf'(?P<clock>[0-9]{{4}}-[0-9]{{1,2}}-[0-9]{{1,2}}{separator}'
+        r'[0-9]{1,2}:[0-9]{1,2}:[0-9]{1,2})(?:\.[0-9]+)?'
+        r'(?:[ \t]*(?:(?P<sign>[+-])(?P<hours>[0-9]{2}):?(?P<minutes>[0-9]{2})|'
+        r'(?P<name>[A-Za-z]+)))?', date_str, re.IGNORECASE)
+    if not m:
+        return None
+
+    if m.group('sign'):
+        hours, minutes = int(m.group('hours')), int(m.group('minutes'))
+        if hours >= 24 or minutes >= 60:
+            return None
+        sign = 1 if m.group('sign') == '+' else -1
+        timezone = dt.timedelta(minutes=sign * (hours * 60 + minutes))
+    elif m.group('name'):
+        offset = TIMEZONE_NAMES.get(m.group('name').upper())
+        if offset is None:
+            return None
+        timezone = dt.timedelta(hours=offset)
+    elif timezone is None or ((type(timezone) is int or type(timezone) is float or type(timezone) is bool)
+                              and timezone == 0):
         timezone = dt.timedelta()
     if not isinstance(timezone, dt.timedelta) or not -dt.timedelta(days=1) < timezone < dt.timedelta(days=1):
         return None
 
-    # Only a fraction immediately after the seconds field is permitted.
-    # Extract the zone first so malformed suffixes cannot become valid dates.
-    separator = r'\s+' if delimiter == ' ' else re.escape(delimiter)
-    m = re.fullmatch(
-        rf'([0-9]{{4}}-[0-9]{{1,2}}-[0-9]{{1,2}}{separator}'
-        r'[0-9]{1,2}:[0-9]{1,2}:[0-9]{1,2})(?:\.[0-9]+)?', date_str)
-    if not m:
-        return None
-
     with contextlib.suppress(ValueError, TypeError, OverflowError):
         date_format = f'%Y-%m-%d{delimiter}%H:%M:%S'
-        dt_ = dt.datetime.strptime(m.group(1), date_format) - timezone
+        dt_ = dt.datetime.strptime(m.group('clock'), date_format) - timezone
         return calendar.timegm(dt_.timetuple())
 
 
@@ -1269,9 +1280,9 @@ def _unified_datetime(date_str, day_first, tz_offset):
     depth = 0
     escaped = False
     for i, char in enumerate(date_str):
-        if depth:
-            # Permit horizontal whitespace and CRLF folding only when followed
-            # by horizontal whitespace. Reject other raw controls in comments.
+        if depth or comment_start is not None:
+            # Apply the same folding and control rules inside and between
+            # trailing comments.
             if char == '\r':
                 if date_str[i + 1:i + 2] != '\n' or date_str[i + 2:i + 3] not in (' ', '\t'):
                     return None
@@ -1280,6 +1291,7 @@ def _unified_datetime(date_str, day_first, tz_offset):
                     return None
             elif (ord(char) < 32 and char != '\t') or ord(char) == 127:
                 return None
+        if depth:
             if escaped:
                 escaped = False
             elif char == '\\':
@@ -1292,7 +1304,7 @@ def _unified_datetime(date_str, day_first, tz_offset):
             if comment_start is None:
                 comment_start = i
             depth = 1
-        elif char == ')' or (comment_start is not None and not char.isspace()):
+        elif char == ')' or (comment_start is not None and char not in ' \t\r\n'):
             return None
     if depth:
         return None
@@ -1347,11 +1359,18 @@ def _unified_datetime(date_str, day_first, tz_offset):
         # A whole word made of multiple known tokens is not an unknown zone.
         # Reachability avoids exponential backtracking on ambiguous prefixes.
         known_tokens = (*TIMEZONE_NAMES, 'AM', 'PM')
-        reachable = {0}
+        # Bit zero denotes the current offset; other bits denote reachable
+        # offsets ahead. The window never exceeds the longest known token.
+        reachable = 1
         for i in range(len(token)):
-            if i in reachable:
-                reachable.update(i + len(part) for part in known_tokens if token.startswith(part, i))
-        if len(token) in reachable:
+            if reachable & 1:
+                for part in known_tokens:
+                    if token.startswith(part, i):
+                        reachable |= 1 << len(part)
+            reachable >>= 1
+            if not reachable:
+                break
+        if reachable & 1:
             return None
         date_str = date_str[:suffix.start(1)].rstrip()
 

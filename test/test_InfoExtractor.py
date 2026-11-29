@@ -876,9 +876,9 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
         try:
             before, _ = tracemalloc.get_traced_memory()
             for _ in range(4):
-                formats = [source]
+                formats = [source, {**source, 'format_id': 'other'}]
                 self.ie._remove_duplicate_formats(formats)
-                self.assertEqual(len(formats), 1)
+                self.assertEqual(len(formats), 2)
             after, _ = tracemalloc.get_traced_memory()
             # Allow interpreter/cache noise, but not multiple live intern tables.
             self.assertLess(after - before, 512 * 1024)

@@ -1104,6 +1104,38 @@ class TestUtil(unittest.TestCase):
             self.assertIsNone(parse_iso8601('2026-01-01T00:00:00', timezone=offset))
             self.assertEqual(parse_iso8601('2026-01-01T00:00:00Z', timezone=offset), 1767225600)
 
+    def test_parse_iso8601_fraction_width_and_delimiter_matrix(self):
+        for delimiter in ('T', 't'):
+            for width in range(10):
+                fraction = '.' + '1' * width if width else ''
+                for zone, minutes in (('Z', 0), ('UTC', 0), ('+05:30', 330),
+                                      ('+0000', 0), ('-03:30', -210)):
+                    expected = dt.datetime(2024, 3, 1, tzinfo=dt.timezone(dt.timedelta(minutes=minutes)))
+                    source = f'2024-03-01{delimiter}00:00:00{fraction}{zone}'
+                    with self.subTest(source=source):
+                        self.assertEqual(parse_iso8601(source, timezone=NO_DEFAULT), int(expected.timestamp()))
+        for timezone in (0, 0.0, False, -0.0):
+            self.assertEqual(parse_iso8601('2026-01-01T00:00:00', timezone=timezone), 1767225600)
+
+    def test_unified_trailing_comment_whitespace(self):
+        prefix = 'Thu, 01 Jan 2026 01:00:00 +0530'
+        for separator in ('\n', '\r', '\v', '\r\n', '\x00', '\u00a0'):
+            source = prefix + ' (one)' + separator + '(two)'
+            with self.subTest(source=source):
+                self.assertIsNone(unified_timestamp(source))
+                self.assertIsNone(unified_strdate(source))
+        for separator in (' ', '\t', '\r\n ', '\r\n\t'):
+            source = prefix + ' (one)' + separator + '(two)'
+            self.assertEqual(unified_timestamp(source), 1767209400)
+            self.assertEqual(unified_strdate(source), '20260101')
+
+    def test_unified_long_compound_timezone(self):
+        prefix = '2026-01-01 01:00'
+        for token in ('UT' * 32768, 'Z' * 65536):
+            self.assertIsNone(unified_timestamp(prefix + token))
+            self.assertIsNone(unified_strdate(prefix + token))
+        self.assertEqual(unified_timestamp(prefix + 'UT' * 128 + 'X'), 1767229200)
+
     def test_LenientJSONDecoder(self):
         self.assertEqual(LenientJSONDecoder().decode('{"a": 1}'), {'a': 1})
         self.assertEqual(LenientJSONDecoder(close_objects=1).decode('{"a": 1'), {'a': 1})
