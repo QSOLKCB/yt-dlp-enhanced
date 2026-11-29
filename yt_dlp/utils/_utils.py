@@ -1286,6 +1286,10 @@ def _unified_datetime(date_str, day_first, tz_offset):
             return None
         date_str = date_str[:suffix.start(1)].rstrip()
 
+    # A leftover signed offset is malformed or contradictory, not unzoned.
+    if re.search(rf'{clock}\s*[+-][^\s]+(?:\s|$)', date_str):
+        return None
+
     # Python only supports microseconds, so remove nanoseconds.
     m = re.search(r'^([0-9]{4,}-[0-9]{1,2}-[0-9]{1,2}T[0-9]{1,2}:[0-9]{1,2}:[0-9]{1,2}\.[0-9]{6})[0-9]+$', date_str)
     if m:
@@ -1751,7 +1755,8 @@ def smuggle_url(url, data):
     """
 
     url, idata = unsmuggle_url(url, {})
-    data = {**data, **idata}
+    data = dict(data)
+    data.update(idata)
     sdata = urllib.parse.urlencode(
         {'__youtubedl_smuggle': json.dumps(data)})
     return url + '#' + sdata

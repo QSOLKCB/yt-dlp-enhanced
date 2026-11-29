@@ -1982,10 +1982,12 @@ class InfoExtractor:
             raise ValueError('Unsupported fragment metadata')
 
         def valid_url(url):
-            if not isinstance(url, str) or not url:
+            if type(url) is not str or not url or any(ch.isspace() for ch in url):
                 return False
             parts = urllib.parse.urlsplit(url)
-            return parts.scheme in ('http', 'https') and bool(parts.hostname)
+            # Accessing port also validates malformed explicit ports.
+            return parts.scheme in ('http', 'https') and bool(parts.hostname) and (
+                parts.port is None or 0 < parts.port <= 65535)
 
         def fragment_identity(f, fragments):
             # Compare all format fields, including unknown downloader options.
@@ -2006,8 +2008,10 @@ class InfoExtractor:
                 if not valid_url(url):
                     raise ValueError('Invalid fragment URL')
                 byte_range = fragment.get('byte_range')
-                if byte_range is not None and byte_range != {}:
-                    if type(byte_range) is not dict or byte_range.keys() != {'start', 'end'}:
+                if byte_range is not None and type(byte_range) is not dict:
+                    raise ValueError('Invalid byte range')
+                if byte_range:
+                    if byte_range.keys() != {'start', 'end'}:
                         raise ValueError('Invalid byte range')
                     start, end = byte_range['start'], byte_range['end']
                     if type(start) is not int or type(end) is not int or not 0 <= start < end:

@@ -18,6 +18,7 @@ from yt_dlp.extractor import YoutubeIE, get_info_extractor
 from yt_dlp.extractor.common import InfoExtractor
 from yt_dlp.utils import (
     ExtractorError,
+    LazyList,
     RegexNotFoundError,
     encode_data_uri,
     strip_jsonp,
@@ -708,12 +709,10 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
         self.assertEqual(len(formats), 2)
 
     def test_remove_duplicate_formats_uncertain_identity(self):
-        from yt_dlp.utils import LazyList
-
         url = 'https://example.com/data'
         def broken():
-            raise AssertionError('lazy fragment source was evaluated')
-            yield
+            self.fail('lazy fragment source was evaluated')
+            yield None
 
         for fragments in (LazyList(broken()), {}, '', 0, [{'url': 'not a URL'}],
                           [{'path': 'x'}], [{'path': url}]):

@@ -713,6 +713,13 @@ class TestUtil(unittest.TestCase):
                          (url, {'shared': 'old', 'nested': [1]}))
         self.assertEqual(empty, {})
 
+    def test_smuggle_url_legacy_pairs(self):
+        url = 'https://example.com/video'
+        legacy = url + '#__youtubedl_smuggle=%5B%5B%22a%22%2C1%5D%5D'
+        data = {'a': 2}
+        self.assertEqual(unsmuggle_url(smuggle_url(legacy, data)), (url, {'a': 1}))
+        self.assertEqual(data, {'a': 2})
+
     @unittest.mock.patch('ctypes.cdll.LoadLibrary')
     def test_setproctitle(self, load_library):
         for title in ('yt-dlp', 'café'):
