@@ -1224,6 +1224,7 @@ def extract_timezone(date_str, default=None):
 
     return timezone, date_str
 
+
 @partial_application
 def parse_iso8601(date_str, delimiter='T', timezone=None):
     """ Return a UNIX timestamp from the given date """

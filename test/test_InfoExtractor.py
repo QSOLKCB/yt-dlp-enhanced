@@ -663,6 +663,7 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
     def test_remove_duplicate_formats_ordered_fragments(self):
         base = 'https://example.com/'
         a, b = {'url': base + 'a'}, {'url': base + 'b'}
+
         def fmt(fragments, **kwargs):
             return {'url': base + 'manifest', 'fragments': fragments, **kwargs}
 
@@ -710,6 +711,7 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
 
     def test_remove_duplicate_formats_uncertain_identity(self):
         url = 'https://example.com/data'
+
         def broken():
             self.fail('lazy fragment source was evaluated')
             yield None
