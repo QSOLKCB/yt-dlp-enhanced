@@ -586,6 +586,37 @@ class TestUtil(unittest.TestCase):
                        '0001-01-01T00:00:00+01:00'):
             self.assertIsNone(parse_iso8601(source))
 
+    def test_unified_rejects_compound_tokens_and_misplaced_weekdays(self):
+        zones = ('UT', 'UTC', 'GMT', 'Z', 'AST', 'ADT', 'EST', 'EDT',
+                 'CST', 'CDT', 'MST', 'MDT', 'PST', 'PDT')
+        markers = ('AM', 'PM')
+        compounds = [a + b for a in zones for b in (*zones, *markers)]
+        compounds.extend(a + b for a in markers for b in markers)
+        compounds.extend(('PMUTCUTC', 'PMPSTUTC'))
+        for token in compounds:
+            for separator in ('', ' '):
+                source = f'2026-01-01 01:00{separator}{token}'
+                with self.subTest(source=source):
+                    self.assertIsNone(unified_timestamp(source))
+                    self.assertIsNone(unified_strdate(source))
+
+        for source in ('01 Jan 2026 01:00:00 Thu Thu Z', 'Thu Thu 01 Jan 2026 01:00:00 Z',
+                       '01 Jan 2026 01:00:00 Thu'):
+            self.assertIsNone(unified_timestamp(source))
+            self.assertIsNone(unified_strdate(source))
+        for token in ('PMT', 'XYZ'):
+            self.assertEqual(unified_timestamp(f'2026-01-01 01:00 {token}'), 1767229200)
+
+    def test_unified_rfc_comment_controls(self):
+        prefix = 'Thu, 01 Jan 2026 01:00:00 +0530'
+        for comment in ('(a\x00b)', '(a\nb)', '(a\rb)', '(a\r\nb)', '(a\x7fb)'):
+            with self.subTest(comment=comment):
+                self.assertIsNone(unified_timestamp(prefix + comment))
+                self.assertIsNone(unified_strdate(prefix + comment))
+        for comment in ('(a\r\n b)', '(a\tb)', r'(escaped \) marker)'):
+            self.assertEqual(unified_timestamp(prefix + comment), 1767209400)
+            self.assertEqual(unified_strdate(prefix + comment), '20260101')
+
     def test_unified_compact_calendar_dates(self):
         for year in (2024, 2025):
             date = dt.date(year, 1, 1)
@@ -1059,6 +1090,19 @@ class TestUtil(unittest.TestCase):
         self.assertEqual(parse_iso8601('2014-03-23T22:04:26.1234Z'), 1395612266)
         self.assertEqual(parse_iso8601('2015-09-29T08:27:31.727'), 1443515251)
         self.assertEqual(parse_iso8601('2015-09-29T08-27-31.727'), None)
+
+    def test_parse_iso8601_fraction_and_default_bounds(self):
+        for source in ('1994-11-06T08:49:37Z.1', '2026-01-01T12.5:00:00Z',
+                       '2026-01-01T00:00:00+05:30.1', '2026-01-01T00:00:00.1Z.2'):
+            with self.subTest(source=source):
+                self.assertIsNone(parse_iso8601(source, timezone=NO_DEFAULT))
+                self.assertIsNone(parse_iso8601(source))
+
+        self.assertEqual(parse_iso8601('1994-11-06T08:49:37.123456789Z', timezone=NO_DEFAULT), 784111777)
+        self.assertEqual(parse_iso8601('2026-01-01 00:00:00.125+00:00', delimiter=' '), 1767225600)
+        for offset in (dt.timedelta(days=1), dt.timedelta(days=-1), dt.timedelta(days=2)):
+            self.assertIsNone(parse_iso8601('2026-01-01T00:00:00', timezone=offset))
+            self.assertEqual(parse_iso8601('2026-01-01T00:00:00Z', timezone=offset), 1767225600)
 
     def test_LenientJSONDecoder(self):
         self.assertEqual(LenientJSONDecoder().decode('{"a": 1}'), {'a': 1})

@@ -1229,16 +1229,29 @@ def extract_timezone(date_str, default=None):
 def parse_iso8601(date_str, delimiter='T', timezone=None):
     """ Return a UNIX timestamp from the given date """
 
-    if date_str is None:
+    if not isinstance(date_str, str):
         return None
 
-    date_str = re.sub(r'\.[0-9]+', '', date_str)
+    explicit, date_str = extract_timezone(date_str, NO_DEFAULT)
+    if explicit is not None:
+        timezone = explicit
+    elif timezone is None:
+        timezone = dt.timedelta()
+    if not isinstance(timezone, dt.timedelta) or not -dt.timedelta(days=1) < timezone < dt.timedelta(days=1):
+        return None
 
-    timezone, date_str = extract_timezone(date_str, timezone)
+    # Only a fraction immediately after the seconds field is permitted.
+    # Extract the zone first so malformed suffixes cannot become valid dates.
+    separator = r'\s+' if delimiter == ' ' else re.escape(delimiter)
+    m = re.fullmatch(
+        rf'([0-9]{{4}}-[0-9]{{1,2}}-[0-9]{{1,2}}{separator}'
+        r'[0-9]{1,2}:[0-9]{1,2}:[0-9]{1,2})(?:\.[0-9]+)?', date_str)
+    if not m:
+        return None
 
     with contextlib.suppress(ValueError, TypeError, OverflowError):
         date_format = f'%Y-%m-%d{delimiter}%H:%M:%S'
-        dt_ = dt.datetime.strptime(date_str, date_format) - timezone
+        dt_ = dt.datetime.strptime(m.group(1), date_format) - timezone
         return calendar.timegm(dt_.timetuple())
 
 
@@ -1257,6 +1270,16 @@ def _unified_datetime(date_str, day_first, tz_offset):
     escaped = False
     for i, char in enumerate(date_str):
         if depth:
+            # Permit horizontal whitespace and CRLF folding only when followed
+            # by horizontal whitespace. Reject other raw controls in comments.
+            if char == '\r':
+                if date_str[i + 1:i + 2] != '\n' or date_str[i + 2:i + 3] not in (' ', '\t'):
+                    return None
+            elif char == '\n':
+                if i == 0 or date_str[i - 1] != '\r':
+                    return None
+            elif (ord(char) < 32 and char != '\t') or ord(char) == 127:
+                return None
             if escaped:
                 escaped = False
             elif char == '\\':
@@ -1276,9 +1299,13 @@ def _unified_datetime(date_str, day_first, tz_offset):
     if comment_start is not None:
         date_str = date_str[:comment_start]
 
-    date_str = re.sub(r'\s+', ' ', re.sub(
-        r'(?i)\b(?:mon|tues?|wed(?:nes)?|thu(?:rs)?|fri|sat(?:ur)?|sun)(?:day)?\b', '',
-        re.sub(r'[,|]', ' ', date_str))).strip()
+    date_str = re.sub(r'\s+', ' ', re.sub(r'[,|]', ' ', date_str)).strip()
+    weekday = r'(?i)\b(?:mon|tues?|wed(?:nes)?|thu(?:rs)?|fri|sat(?:ur)?|sun)(?:day)?\b'
+    leading_weekday = re.match(weekday, date_str)
+    if leading_weekday:
+        date_str = date_str[leading_weekday.end():].lstrip()
+    if re.search(weekday, date_str):
+        return None
     clock = r'(?<![\d.])\d{1,2}[:.]\d{1,2}(?::\d{1,2}(?:[.:]\d+)?)?'
     zones = '|'.join(TIMEZONE_NAMES)
     # Accept a compact meridiem followed by a complete known timezone.
@@ -1314,7 +1341,17 @@ def _unified_datetime(date_str, day_first, tz_offset):
     # a compound of known semantic tokens or an additional explicit zone.
     suffix = re.search(rf'(?i){clock}\s*([A-Za-z]+)$', date_str)
     if suffix:
-        if explicit_zone or suffix.group(1).upper() in TIMEZONE_NAMES:
+        token = suffix.group(1).upper()
+        if explicit_zone or token in TIMEZONE_NAMES:
+            return None
+        # A whole word made of multiple known tokens is not an unknown zone.
+        # Reachability avoids exponential backtracking on ambiguous prefixes.
+        known_tokens = (*TIMEZONE_NAMES, 'AM', 'PM')
+        reachable = {0}
+        for i in range(len(token)):
+            if i in reachable:
+                reachable.update(i + len(part) for part in known_tokens if token.startswith(part, i))
+        if len(token) in reachable:
             return None
         date_str = date_str[:suffix.start(1)].rstrip()
 
