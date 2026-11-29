@@ -54,7 +54,7 @@ class HTTPHeaderDict(dict):
         # Request construction can use instance-level public methods. Raw
         # storage equality is insufficient when such behavior is shadowed.
         state = vars(self)
-        if any(type(k) is not str for k in state) or any(
+        if type(state) is not dict or any(type(k) is not str for k in state) or any(
                 k not in ('_HTTPHeaderDict__sensitive_map', '_identity_items') for k in state):
             raise ValueError('Unsupported header instance state')
         spellings = state.get('_HTTPHeaderDict__sensitive_map')
