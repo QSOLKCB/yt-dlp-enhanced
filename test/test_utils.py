@@ -586,6 +586,60 @@ class TestUtil(unittest.TestCase):
                        '0001-01-01T00:00:00+01:00'):
             self.assertIsNone(parse_iso8601(source))
 
+    def test_unified_compact_calendar_dates(self):
+        for year in (2024, 2025):
+            date = dt.date(year, 1, 1)
+            while date.year == year:
+                expected = dt.datetime.combine(date, dt.time(), tzinfo=dt.UTC)
+                source = date.strftime('%Y%m%d')
+                with self.subTest(source=source):
+                    self.assertEqual(unified_strdate(source), source)
+                    self.assertEqual(unified_timestamp(source), int(expected.timestamp()))
+                date += dt.timedelta(days=1)
+
+        for source in ('Dec 31,2025', '2025,12,31'):
+            self.assertEqual(unified_strdate(source), '20251231')
+        self.assertEqual(unified_timestamp('202512312359'), 1767225540)
+        self.assertEqual(unified_timestamp('20251231235959'), 1767225599)
+        self.assertIsNone(unified_timestamp('20250230'))
+
+    def test_unified_compact_meridiem_and_rfc_comments(self):
+        for date in (dt.date(2024, 2, 29), dt.date(2026, 1, 1)):
+            for hour in range(24):
+                marker = 'PM' if hour >= 12 else 'AM'
+                for zone, minutes in (('Z', 0), ('UTC', 0), ('PST', -480), ('+05:45', 345)):
+                    expected = dt.datetime(date.year, date.month, date.day, hour, 5,
+                                           tzinfo=dt.timezone(dt.timedelta(minutes=minutes)))
+                    source = f'{date} {hour % 12 or 12}:05{marker}{zone}'
+                    with self.subTest(source=source):
+                        self.assertEqual(unified_timestamp(source, tz_offset=2), int(expected.timestamp()))
+                        self.assertEqual(unified_strdate(source), date.strftime('%Y%m%d'))
+
+        for comment in ('(AM)', '(local (zone))', '(IST) (India)', r'(escaped \) marker)'):
+            source = 'Thu, 01 Jan 2026 01:00:00 +0530' + comment
+            with self.subTest(source=source):
+                self.assertEqual(unified_timestamp(source, tz_offset=2), 1767209400)
+                self.assertEqual(unified_strdate(source), '20260101')
+
+    def test_unified_rfc_layouts_and_invalid_default_offset(self):
+        for hour in range(24):
+            expected = dt.datetime(2026, 1, 1, hour, 5, 12, tzinfo=dt.UTC)
+            source = expected.ctime()
+            self.assertEqual(unified_timestamp(source), int(expected.timestamp()))
+            self.assertEqual(unified_strdate(source), '20260101')
+
+        for source in ('01 Jan 2026 01:00:00 PST GMT 03:00', '01 Jan 2026 01:00:00 03:00',
+                       '01 Jan 2026 01:00:00 +0200 03:00', '01 Jan 2026 01:00:00 +0530 (AM',
+                       '01 Jan 2026 01:00:00 +0530 (AM) junk'):
+            with self.subTest(source=source):
+                self.assertIsNone(unified_timestamp(source))
+                self.assertIsNone(unified_strdate(source))
+
+        for offset in (24, -24, 99, -99, float('inf'), float('nan'), '2'):
+            with self.subTest(offset=offset):
+                self.assertIsNone(unified_timestamp('2026-01-01 00:00', tz_offset=offset))
+                self.assertEqual(unified_timestamp('2026-01-01T00:00:00Z', tz_offset=offset), 1767225600)
+
     def test_determine_ext(self):
         self.assertEqual(determine_ext('http://example.com/foo/bar.mp4/?download'), 'mp4')
         self.assertEqual(determine_ext('http://example.com/foo/bar/?download', None), None)

@@ -1250,48 +1250,77 @@ def _unified_datetime(date_str, day_first, tz_offset):
     if not isinstance(date_str, str):
         return None
 
+    # Remove complete trailing RFC comments before inspecting semantic tokens.
+    # Scan forward once, respecting quoted-pairs and nested comments.
+    comment_start = None
+    depth = 0
+    escaped = False
+    for i, char in enumerate(date_str):
+        if depth:
+            if escaped:
+                escaped = False
+            elif char == '\\':
+                escaped = True
+            elif char == '(':
+                depth += 1
+            elif char == ')':
+                depth -= 1
+        elif char == '(':
+            if comment_start is None:
+                comment_start = i
+            depth = 1
+        elif char == ')' or (comment_start is not None and not char.isspace()):
+            return None
+    if depth:
+        return None
+    if comment_start is not None:
+        date_str = date_str[:comment_start]
+
     date_str = re.sub(r'\s+', ' ', re.sub(
-        r'(?i)[,|]|(mon|tues?|wed(nes)?|thu(rs)?|fri|sat(ur)?|sun)(day)?', '', date_str)).strip()
+        r'(?i)\b(?:mon|tues?|wed(?:nes)?|thu(?:rs)?|fri|sat(?:ur)?|sun)(?:day)?\b', '',
+        re.sub(r'[,|]', ' ', date_str))).strip()
     clock = r'(?<![\d.])\d{1,2}[:.]\d{1,2}(?::\d{1,2}(?:[.:]\d+)?)?'
-    markers = list(re.finditer(rf'(?i){clock}\s*(AM|PM)(?![\w])', date_str))
+    zones = '|'.join(TIMEZONE_NAMES)
+    # Accept a compact meridiem followed by a complete known timezone.
+    # Do not interpret arbitrary alphabetic suffixes (e.g. PMT) as AM/PM.
+    markers = list(re.finditer(rf'(?i){clock}\s*(AM|PM)(?=(?:{zones})$|[+-]|[^\w]|$)', date_str))
     if len(markers) > 1:
         return None
     am_pm = None
     if markers:
         marker = markers[0]
         am_pm = marker.group(1).lower()
-        date_str = (date_str[:marker.start(1)].rstrip() + date_str[marker.end(1):]).strip()
-    # Do not interpret a second or unattached meridiem as an unknown zone.
+        date_str = (date_str[:marker.start(1)].rstrip() + ' ' + date_str[marker.end(1):].lstrip()).strip()
     if re.search(r'(?i)(?<![A-Za-z])(?:AM|PM)(?![\w])', date_str):
         return None
 
-    # RFC-style comments after an explicit timezone do not replace that zone.
-    without_comment = re.sub(r'\s+\([^()]*\)$', '', date_str)
-    timezone, body = extract_timezone(without_comment, NO_DEFAULT)
-    if timezone is not None:
+    timezone, body = extract_timezone(date_str, NO_DEFAULT)
+    explicit_zone = timezone is not None
+    if explicit_zone:
         date_str = body
-        # A second suffix must not be ignored by strptime or the RFC fallback.
         second_zone, _ = extract_timezone(date_str, NO_DEFAULT)
         if second_zone is not None:
             return None
     else:
-        if without_comment != date_str:
+        if comment_start is not None:
             return None
-        timezone = dt.timedelta(hours=tz_offset or 0)
+        if tz_offset is None:
+            tz_offset = 0
+        if type(tz_offset) not in (int, float) or not -24 < tz_offset < 24:
+            return None
+        timezone = dt.timedelta(hours=tz_offset)
 
-    # Only a complete unknown alphabetic suffix following a clock is tolerated.
-    # Known zones left after another explicit zone are contradictory.
+    # Preserve the legacy unknown alphabetic zone fallback, but never strip
+    # a compound of known semantic tokens or an additional explicit zone.
     suffix = re.search(rf'(?i){clock}\s*([A-Za-z]+)$', date_str)
     if suffix:
-        if suffix.group(1).upper() in TIMEZONE_NAMES or body != without_comment:
+        if explicit_zone or suffix.group(1).upper() in TIMEZONE_NAMES:
             return None
         date_str = date_str[:suffix.start(1)].rstrip()
 
-    # A leftover signed offset is malformed or contradictory, not unzoned.
     if re.search(rf'{clock}\s*[+-][^\s]+(?:\s|$)', date_str):
         return None
 
-    # Python only supports microseconds, so remove nanoseconds.
     m = re.search(r'^([0-9]{4,}-[0-9]{1,2}-[0-9]{1,2}T[0-9]{1,2}:[0-9]{1,2}:[0-9]{1,2}\.[0-9]{6})[0-9]+$', date_str)
     if m:
         date_str = m.group(1)
@@ -1303,17 +1332,32 @@ def _unified_datetime(date_str, day_first, tz_offset):
             parsed = parsed.replace(hour=parsed.hour % 12 + (12 if am_pm == 'pm' else 0))
         return parsed, timezone, leap_second
 
+    # strptime permits variable-width fields even in separator-free formats.
+    # Dispatch by exact width before attempting any more permissive grammar.
+    if re.fullmatch(r'[0-9]+', date_str):
+        expression = {8: '%Y%m%d', 12: '%Y%m%d%H%M', 14: '%Y%m%d%H%M%S'}.get(len(date_str))
+        if expression is not None and not am_pm:
+            with contextlib.suppress(ValueError):
+                return result(dt.datetime.strptime(date_str, expression))
+        return None
+
     for expression in date_formats(day_first):
+        if expression in ('%Y%m%d', '%Y%m%d%H%M', '%Y%m%d%H%M%S'):
+            continue
         with contextlib.suppress(ValueError):
-            # %I without %p silently maps 12 to 0.
             if am_pm:
                 expression = expression.replace('%I', '%H')
             return result(dt.datetime.strptime(date_str, expression))
 
-    # The stdlib's RFC parser may silently ignore trailing tokens. Only pass
-    # a complete unzoned date/clock to it; explicit zones were handled above.
-    if not re.search(rf'{clock}$', date_str) and (
-            re.search(clock, date_str) or not re.search(r'\b\d{4}$', date_str)):
+    # Only complete RFC/asctime layouts reach the permissive stdlib fallback.
+    # It supports leap seconds and the historical two-digit year convention.
+    month = r'[A-Za-z]{3,9}'
+    year = r'(?:[0-9]{2}|[0-9]{4})'
+    day = r'[0-9]{1,2}'
+    time = r'[0-9]{1,2}:[0-9]{1,2}(?::[0-9]{1,2})?'
+    if not re.fullmatch(
+            rf'(?:{day} {month} {year}(?: {time})?|{month} {day} {year}(?: {time})?|'
+            rf'{month} {day} {time} {year})', date_str):
         return None
     timetuple = email.utils.parsedate_tz(date_str)
     if timetuple:
