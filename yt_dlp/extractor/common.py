@@ -2040,7 +2040,7 @@ class InfoExtractor:
             if headers is None:
                 return freeze(None)
             if type(headers) is HTTPHeaderDict:
-                pairs = headers._identity_items()
+                pairs = HTTPHeaderDict._identity_items(headers)
             elif type(headers) is dict:
                 pairs = headers.items()
             else:
@@ -2128,14 +2128,18 @@ class InfoExtractor:
                 if type(f) is not dict or any(type(k) is not str for k in f):
                     unique_formats.append(f)
                     continue
+                # Preselected inputs can have fragments only in their children,
+                # or lack an outer URL entirely (e.g. a merged format selector).
+                if 'requested_formats' in f:
+                    unique_formats.append(f)
+                    continue
                 fragments = f.get('fragments')
                 if fragments is not None and type(fragments) is not list and type(fragments) is not tuple:
                     unique_formats.append(f)
                     continue
                 if fragments is not None:
-                    if not fragments or 'requested_formats' in f:
-                        # Preselected inputs have downloader-specific semantics,
-                        # including nested FFmpeg headers. Do not guess equality.
+                    if not fragments:
+                        # Empty explicit descriptors have uncertain semantics.
                         unique_formats.append(f)
                         continue
                     node_checkpoint, memo_checkpoint = len(nodes), len(memo)

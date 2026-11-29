@@ -224,12 +224,14 @@ class TestFFmpegFD(unittest.TestCase):
             url = f'{server.uri}/track.wav'
             pairs = [('X-Audio', 'A'), ('x-audio', 'B')]
 
-            def formats():
+            def formats(outer, child_fragmented):
                 return [
                     {'url': url, 'id': 'x', 'ext': 'mkv', 'protocol': 'http_dash_segments',
-                     'fragments': [{'url': url}], 'acodec': 'pcm_s16le', 'vcodec': 'none',
+                     **outer, 'acodec': 'pcm_s16le', 'vcodec': 'none',
                      'requested_formats': [
-                         {'url': url, 'id': 'x', 'format_id': 'audio', 'ext': 'wav', 'protocol': 'http',
+                         {'url': url, 'id': 'x', 'format_id': 'audio', 'ext': 'wav',
+                          **({'protocol': 'http_dash_segments', 'fragments': [{'url': url}]}
+                             if child_fragmented else {'protocol': 'http'}),
                           'http_headers': dict(headers), 'acodec': 'pcm_s16le', 'vcodec': 'none'}]}
                     for headers in (pairs, pairs[::-1])]
 
@@ -244,12 +246,20 @@ class TestFFmpegFD(unittest.TestCase):
                 return subprocess.run(['ffmpeg', '-v', 'error', '-i', str(path), '-f', 's16le', '-'],
                                       capture_output=True, check=True, timeout=30).stdout
 
-            reference = download(formats(), 'reference')
-            rows = formats()
-            InfoExtractor._remove_duplicate_formats(rows)
-            self.assertEqual(len(rows), 2)
-            self.assertEqual(len(reference), 1600)
-            self.assertEqual(download(rows, 'deduplicated'), reference)
+            for name, outer, child_fragmented in (
+                ('original', {'fragments': [{'url': url}]}, False),
+                ('populated', {'fragments': [{'url': url}]}, True),
+                ('omitted', {}, True),
+                ('null', {'fragments': None}, True),
+                ('empty', {'fragments': []}, True),
+            ):
+                with self.subTest(layout=name):
+                    reference = download(formats(outer, child_fragmented), f'{name}-reference')
+                    rows = formats(outer, child_fragmented)
+                    InfoExtractor._remove_duplicate_formats(rows)
+                    self.assertEqual(len(rows), 2)
+                    self.assertEqual(reference, (200).to_bytes(2, 'little') * 800)
+                    self.assertEqual(download(rows, f'{name}-deduplicated'), reference)
 
     def test_make_cmd(self):
         with FakeYDL() as ydl:

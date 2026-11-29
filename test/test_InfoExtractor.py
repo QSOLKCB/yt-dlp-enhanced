@@ -898,6 +898,47 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
         self.ie._remove_duplicate_formats(formats)
         self.assertEqual(formats, expected)
 
+    def test_remove_duplicate_formats_preselected_child_only(self):
+        url = 'https://example.com/manifest'
+        child = {'url': url, 'protocol': 'http_dash_segments', 'fragments': [{'url': url}]}
+        for outer in ({}, {'fragments': None}, {'fragments': []},
+                      {'fragments': [{'url': url}]}):
+            with self.subTest(outer=outer):
+                formats = [{'url': url, **outer, 'requested_formats': [
+                    {**child, 'http_headers': {'X-Audio': value}}]} for value in ('A', 'B')]
+                expected = formats.copy()
+                self.ie._remove_duplicate_formats(formats)
+                self.assertEqual(formats, expected)
+
+        # The merged selector shape need not contain a top-level URL.
+        merged = {'requested_formats': [child, {'url': url, 'vcodec': 'none'}]}
+        formats = [merged, merged.copy()]
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(len(formats), 2)
+
+    def test_remove_duplicate_formats_inconsistent_native_headers(self):
+        from yt_dlp.utils.networking import HTTPHeaderDict
+
+        url = 'https://example.com/data'
+        base = {'url': url, 'fragments': [{'url': url}]}
+        headers = HTTPHeaderDict({'X-Control': 'B'})
+        headers._HTTPHeaderDict__sensitive_map['X-Control'] = 'X-Audio'
+        a, b = ({**base, 'http_headers': h} for h in (headers, {'X-Audio': 'B'}))
+        formats = [a, b]
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(len(formats), 2)
+
+        headers = HTTPHeaderDict({'X-Control': 'B'})
+
+        def unexpected():
+            self.fail('instance checker invoked')
+
+        headers._identity_items = unexpected
+        a = {**base, 'http_headers': headers}
+        formats = [a, a.copy()]
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(len(formats), 1)
+
     def test_remove_duplicate_formats_header_spelling_hooks(self):
         from yt_dlp.utils.networking import HTTPHeaderDict
 

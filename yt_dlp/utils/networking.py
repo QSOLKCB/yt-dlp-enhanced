@@ -57,7 +57,8 @@ class HTTPHeaderDict(dict):
             raise ValueError('Unsupported header spelling')
         if any(type(k) is not str or type(v) is not str for k, v in dict.items(self)):
             raise ValueError('Unsupported header value')
-        if spellings.keys() != dict.keys(self):
+        if spellings.keys() != dict.keys(self) or any(
+                spelling.title() != key for key, spelling in spellings.items()):
             raise ValueError('Inconsistent header spelling')
         return tuple((spellings[k], v) for k, v in dict.items(self))
 
