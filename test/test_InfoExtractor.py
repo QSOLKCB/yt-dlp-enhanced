@@ -861,6 +861,32 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
         self.ie._remove_duplicate_formats(formats)
         self.assertEqual(formats, [bad, good, bad.copy(), different])
 
+    @unittest.skipUnless(sys.implementation.name == 'cpython', 'CPython allocation tracing required')
+    def test_remove_duplicate_formats_releases_intern_tables(self):
+        import gc
+        import tracemalloc
+
+        if tracemalloc.is_tracing():
+            self.skipTest('Independent allocation trace required')
+        source = {'url': 'https://example.com/manifest',
+                  'fragments': [{'url': f'https://example.com/{i}'} for i in range(3000)]}
+        gc_enabled = gc.isenabled()
+        gc.disable()
+        tracemalloc.start()
+        try:
+            before, _ = tracemalloc.get_traced_memory()
+            for _ in range(4):
+                formats = [source]
+                self.ie._remove_duplicate_formats(formats)
+                self.assertEqual(len(formats), 1)
+            after, _ = tracemalloc.get_traced_memory()
+            # Allow interpreter/cache noise, but not multiple live intern tables.
+            self.assertLess(after - before, 512 * 1024)
+        finally:
+            tracemalloc.stop()
+            if gc_enabled:
+                gc.enable()
+
     def test_parse_m3u8_formats(self):
         _TEST_CASES = [
             (
