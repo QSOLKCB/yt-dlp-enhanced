@@ -1117,6 +1117,50 @@ class TestUtil(unittest.TestCase):
         for timezone in (0, 0.0, False, -0.0):
             self.assertEqual(parse_iso8601('2026-01-01T00:00:00', timezone=timezone), 1767225600)
 
+    def test_unified_iso_fraction_publication_matrix(self):
+        for date in (dt.date(2024, 3, 1), dt.date(2025, 12, 31)):
+            for delimiter in ('T', 't', ' '):
+                for width in range(10):
+                    fraction = '.' + '1' * width if width else ''
+                    for zone, minutes in (('Z', 0), ('UTC', 0), ('+05:30', 330),
+                                          ('+0000', 0), ('-03:30', -210), ('', 0)):
+                        source = f'{date}{delimiter}00:00:00{fraction}{zone}'
+                        expected = dt.datetime.combine(
+                            date, dt.time(), tzinfo=dt.timezone(dt.timedelta(minutes=minutes)))
+                        with self.subTest(source=source):
+                            self.assertEqual(unified_timestamp(source), int(expected.timestamp()))
+                            self.assertEqual(unified_strdate(source), date.strftime('%Y%m%d'))
+
+        source = '2024-03-01T00:00:00.12+05:30'
+        self.assertEqual(unified_timestamp(source), 1709231400)
+        self.assertEqual(unified_strdate(source), '20240301')
+
+    def test_unified_main_body_whitespace_and_zero_defaults(self):
+        for separator in ('\n', '\r', '\v', '\f', '\r\n', '\x00', '\x85', '\u00a0'):
+            for source in (f'2026-01-01{separator}00:02:03',
+                           f'Thu, 01 Jan 2026 01:00:00 +0530{separator}(foo)'):
+                with self.subTest(source=source):
+                    self.assertIsNone(unified_timestamp(source))
+                    self.assertIsNone(unified_strdate(source))
+        for separator in (' ', '\t', '\r\n ', '\r\n\t'):
+            self.assertEqual(unified_timestamp(f'2026-01-01{separator}00:02:03'), 1767225723)
+            self.assertEqual(unified_timestamp(f'Thu, 01 Jan 2026 01:00:00 +0530{separator}(foo)'),
+                             1767209400)
+
+        for offset in (0, 0.0, -0.0, False, None):
+            for source in ('2026-01-01 00:00:00', '2026-01-01 00:00'):
+                self.assertEqual(unified_timestamp(source, tz_offset=offset), 1767225600)
+
+    def test_parse_iso8601_literal_and_horizontal_delimiters(self):
+        for separator in ('\n', '\r', '\r\n', '\v', '\u00a0'):
+            self.assertIsNone(parse_iso8601(f'2024-03-01{separator}00:00:00+01:30', delimiter=' '))
+        for separator in (' ', '\t', ' \t'):
+            self.assertEqual(parse_iso8601(f'2024-03-01{separator}00:00:00+01:30', delimiter=' '),
+                             1709245800)
+        for delimiter in ('%Y', '%H'):
+            self.assertEqual(parse_iso8601(f'2026-01-01{delimiter}00:00:00Z', delimiter=delimiter),
+                             1767225600)
+
     def test_unified_trailing_comment_whitespace(self):
         prefix = 'Thu, 01 Jan 2026 01:00:00 +0530'
         for separator in ('\n', '\r', '\v', '\r\n', '\x00', '\u00a0'):

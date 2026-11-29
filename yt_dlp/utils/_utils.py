@@ -1225,16 +1225,11 @@ def extract_timezone(date_str, default=None):
     return timezone, date_str
 
 
-@partial_application
-def parse_iso8601(date_str, delimiter='T', timezone=None):
-    """ Return a UNIX timestamp from the given date """
-
-    if not isinstance(date_str, str) or not isinstance(delimiter, str):
-        return None
-
-    # Capture the complete clock, optional seconds fraction and explicit zone
-    # together. General-purpose timezone heuristics must not see a fraction.
-    separator = r'\s+' if delimiter == ' ' else re.escape(delimiter)
+def _parse_iso8601_datetime(date_str, delimiter):
+    """Return a source-local clock and its explicit offset, if present."""
+    # Capture the full clock, fraction and zone together. General-purpose
+    # timezone heuristics must not see a seconds fraction.
+    separator = r'[ \t]+' if delimiter == ' ' else re.escape(delimiter)
     m = re.fullmatch(
         rf'(?P<clock>[0-9]{{4}}-[0-9]{{1,2}}-[0-9]{{1,2}}{separator}'
         r'[0-9]{1,2}:[0-9]{1,2}:[0-9]{1,2})(?:\.[0-9]+)?'
@@ -1243,6 +1238,7 @@ def parse_iso8601(date_str, delimiter='T', timezone=None):
     if not m:
         return None
 
+    timezone = None
     if m.group('sign'):
         hours, minutes = int(m.group('hours')), int(m.group('minutes'))
         if hours >= 24 or minutes >= 60:
@@ -1254,6 +1250,25 @@ def parse_iso8601(date_str, delimiter='T', timezone=None):
         if offset is None:
             return None
         timezone = dt.timedelta(hours=offset)
+
+    with contextlib.suppress(ValueError, TypeError, OverflowError):
+        literal_delimiter = delimiter.replace('%', '%%')
+        date_format = f'%Y-%m-%d{literal_delimiter}%H:%M:%S'
+        return dt.datetime.strptime(m.group('clock'), date_format), timezone
+
+
+@partial_application
+def parse_iso8601(date_str, delimiter='T', timezone=None):
+    """ Return a UNIX timestamp from the given date """
+
+    if not isinstance(date_str, str) or not isinstance(delimiter, str):
+        return None
+    parsed = _parse_iso8601_datetime(date_str, delimiter)
+    if parsed is None:
+        return None
+    date, explicit = parsed
+    if explicit is not None:
+        timezone = explicit
     elif timezone is None or ((type(timezone) is int or type(timezone) is float or type(timezone) is bool)
                               and timezone == 0):
         timezone = dt.timedelta()
@@ -1261,9 +1276,7 @@ def parse_iso8601(date_str, delimiter='T', timezone=None):
         return None
 
     with contextlib.suppress(ValueError, TypeError, OverflowError):
-        date_format = f'%Y-%m-%d{delimiter}%H:%M:%S'
-        dt_ = dt.datetime.strptime(m.group('clock'), date_format) - timezone
-        return calendar.timegm(dt_.timetuple())
+        return calendar.timegm((date - timezone).timetuple())
 
 
 def date_formats(day_first=True):
@@ -1280,17 +1293,17 @@ def _unified_datetime(date_str, day_first, tz_offset):
     depth = 0
     escaped = False
     for i, char in enumerate(date_str):
-        if depth or comment_start is not None:
-            # Apply the same folding and control rules inside and between
-            # trailing comments.
-            if char == '\r':
-                if date_str[i + 1:i + 2] != '\n' or date_str[i + 2:i + 3] not in (' ', '\t'):
-                    return None
-            elif char == '\n':
-                if i == 0 or date_str[i - 1] != '\r':
-                    return None
-            elif (ord(char) < 32 and char != '\t') or ord(char) == 127:
+        # Validate folding and controls throughout, before generic whitespace
+        # normalization can erase malformed separators.
+        if char == '\r':
+            if date_str[i + 1:i + 2] != '\n' or date_str[i + 2:i + 3] not in (' ', '\t'):
                 return None
+        elif char == '\n':
+            if i == 0 or date_str[i - 1] != '\r':
+                return None
+        elif ((ord(char) < 32 or 127 <= ord(char) <= 159 or char.isspace())
+              and char not in ' \t'):
+            return None
         if depth:
             if escaped:
                 escaped = False
@@ -1318,6 +1331,27 @@ def _unified_datetime(date_str, day_first, tz_offset):
         date_str = date_str[leading_weekday.end():].lstrip()
     if re.search(weekday, date_str):
         return None
+
+    def default_timezone():
+        # Retain built-in zero-like defaults, not arbitrary numeric objects.
+        offset = 0 if tz_offset is None or tz_offset is False else tz_offset
+        if (type(offset) is int or type(offset) is float) and -24 < offset < 24:
+            return dt.timedelta(hours=offset)
+
+    # Share full ISO recognition without converting the source-local date
+    # through UTC. In particular, offset subtraction can cross midnight.
+    for delimiter in ('T', ' '):
+        iso = _parse_iso8601_datetime(date_str, delimiter)
+        if iso is None:
+            continue
+        date, explicit = iso
+        if explicit is None and comment_start is not None:
+            return None
+        timezone = explicit if explicit is not None else default_timezone()
+        if timezone is None:
+            return None
+        return date, timezone, False
+
     clock = r'(?<![\d.])\d{1,2}[:.]\d{1,2}(?::\d{1,2}(?:[.:]\d+)?)?'
     zones = '|'.join(TIMEZONE_NAMES)
     # Accept a compact meridiem followed by a complete known timezone.
@@ -1343,11 +1377,9 @@ def _unified_datetime(date_str, day_first, tz_offset):
     else:
         if comment_start is not None:
             return None
-        if tz_offset is None:
-            tz_offset = 0
-        if type(tz_offset) not in (int, float) or not -24 < tz_offset < 24:
+        timezone = default_timezone()
+        if timezone is None:
             return None
-        timezone = dt.timedelta(hours=tz_offset)
 
     # Preserve the legacy unknown alphabetic zone fallback, but never strip
     # a compound of known semantic tokens or an additional explicit zone.
