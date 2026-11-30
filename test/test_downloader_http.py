@@ -139,6 +139,13 @@ class DASHRangeHandler(http.server.BaseHTTPRequestHandler):
         if self.path == '/versioned':
             version = self.server.versions.pop(0)
             tag, source = version
+        if self.path == '/suffix' and self.headers.get('Range') == 'bytes=-3':
+            self.send_response(206)
+            self.send_header('Content-Range', 'bytes 7-9/10')
+            self.send_header('Content-Length', '3')
+            self.end_headers()
+            self.wfile.write(source[-3:])
+            return
         requested = re.fullmatch(r'bytes=([0-9]+)-([0-9]+)', self.headers.get('Range', ''))
         if self.path == '/ignore' or not requested:
             self.send_response(200)
@@ -207,6 +214,27 @@ class TestDASHByteRanges(unittest.TestCase):
             fd = get_suitable_downloader(info, params)
             self.assertIs(fd, DashSegmentsFD)
             return fd(ydl, params).download(str(path), info)[0]
+
+    def test_explicit_http_selection(self):
+        for selection, endpoint, expected in (
+                ('bytes=2-5', 'data', b'CDEF'), ('bytes=-3', 'suffix', b'HIJ'),
+                ('bytes=2-5', 'ignore', None), ('bytes=-3', 'ignore', None), ('bytes=7-', 'ignore', None)):
+            for existing in (b'', b'H'):
+                with self.subTest(selection=selection, endpoint=endpoint, existing=existing):
+                    path = self.root / f'selection-{len(self.server.requests)}'
+                    path.with_suffix('.part').write_bytes(existing)
+                    info = {'url': f'{self.url}/{endpoint}', 'http_headers': {'Range': selection}}
+                    params = {**self.params, 'http_chunk_size': 1}
+                    with YoutubeDL(params, auto_init=False) as ydl:
+                        downloader = HttpFD(ydl, params)
+                        if expected is None:
+                            with self.assertRaises(DownloadError):
+                                downloader.real_download(str(path), info)
+                            self.assertFalse(path.exists())
+                        else:
+                            self.assertTrue(downloader.real_download(str(path), info))
+                            self.assertEqual(path.read_bytes(), expected)
+                    self.assertEqual(self.server.requests[-1], ('/' + endpoint, selection))
 
     def test_manifest_to_actual_bytes(self):
         doc = xml.etree.ElementTree.fromstring(
