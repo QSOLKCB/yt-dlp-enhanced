@@ -9,7 +9,7 @@ import warnings
 
 from ..dependencies import brotli, requests, urllib3
 from ..utils import bug_reports_message, has_empty_query, int_or_none
-from ..utils.networking import normalize_url, select_proxy
+from ..utils.networking import normalize_url, resolve_url_reference, select_proxy
 
 if requests is None:
     raise ImportError('requests module is not installed')
@@ -211,6 +211,8 @@ class RequestsSession(requests.sessions.Session):
 
     def get_redirect_target(self, response):
         target = super().get_redirect_target(response)
+        if target:
+            target = resolve_url_reference(response.url, target)
         if target and has_empty_query(target):
             error = RequestError('Requests cannot preserve an empty query in a redirect')
             close_http_resource(response, error)

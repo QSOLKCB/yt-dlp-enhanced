@@ -157,6 +157,13 @@ class HTTPTestRequestHandler(http.server.BaseHTTPRequestHandler):
             self.send_header('Content-Length', str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
+        elif self.path in ('/dir/old', '/dir//old'):
+            self.send_response(302)
+            self.send_header('Location', 'level//clip?sig=%2F' if self.path == '/dir/old' else 'clip?sig=%2F')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+        elif self.path.endswith('clip?sig=%2F'):
+            self._method('GET', self.path.encode())
         elif self.path == '/vid.mp4':
             payload = b'\x00\x00\x00\x00\x20\x66\x74[video]'
             self.send_response(200)
@@ -462,6 +469,13 @@ class TestHTTPRequestHandler(TestRequestHandlerBase):
             else:
                 with validate_and_send(rh, req) as response:
                     assert response.read() == b'empty query'
+
+    @pytest.mark.parametrize('path,expected', [
+        ('/dir/old', '/dir/level//clip?sig=%2F'), ('/dir//old', '/dir//clip?sig=%2F'),
+    ])
+    def test_relative_redirect_empty_path_segments(self, handler, path, expected):
+        with handler() as rh, validate_and_send(rh, Request(f'http://127.0.0.1:{self.http_port}{path}')) as res:
+            assert res.read() == expected.encode()
 
     def test_raise_http_error(self, handler):
         with handler() as rh:

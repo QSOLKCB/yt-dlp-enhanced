@@ -98,8 +98,8 @@ from ..utils import (
     xpath_with_ns,
 )
 from ..utils._utils import _request_dump_filename
-from ..utils.networking import resolve_url_reference
 from ..utils.jslib import devalue
+from ..utils.networking import resolve_url_reference
 
 
 class InfoExtractor:

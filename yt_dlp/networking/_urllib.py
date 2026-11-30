@@ -6,6 +6,7 @@ import io
 import os
 import ssl
 import stat
+import string
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -42,7 +43,7 @@ from .exceptions import (
 from ..dependencies import brotli
 from ..socks import ProxyError as SocksProxyError
 from ..utils import preserve_empty_query, update_url_query
-from ..utils.networking import normalize_url, select_proxy
+from ..utils.networking import normalize_url, resolve_url_reference, select_proxy
 
 SUPPORTED_ENCODINGS = ['gzip', 'deflate']
 CONTENT_DECODE_ERRORS = [zlib.error, OSError]
@@ -209,9 +210,15 @@ class RedirectHandler(urllib.request.HTTPRedirectHandler):
         if code not in (301, 302, 303, 307, 308):
             raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
 
-        # CPython has already validated and quoted the redirect, but its
-        # URL round trip can erase a defined empty query from Location.
-        location = headers.get('Location') or headers.get('URI') or ''
+        # CPython has validated the redirect and quoted its header bytes. Its
+        # urljoin can discard empty segments when merging a relative path.
+        # Restore just the path, keeping the authority chosen by urllib.
+        location = headers.get('Location', headers.get('URI', ''))
+        ref = urllib.parse.urlsplit(location)
+        if ref.path and not ref.scheme and not ref.netloc and not ref.path.startswith('/'):
+            path = urllib.parse.urlsplit(resolve_url_reference(req.full_url, location)).path
+            path = urllib.parse.quote(path, safe=string.punctuation, encoding='iso-8859-1')
+            newurl = urllib.parse.urlsplit(newurl)._replace(path=path).geturl()
         newurl = preserve_empty_query(newurl, location, req.full_url)
         new_data = req.data
 
