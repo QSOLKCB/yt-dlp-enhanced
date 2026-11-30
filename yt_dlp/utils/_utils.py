@@ -2627,13 +2627,43 @@ def urlencode_postdata(*args, **kargs):
     return urllib.parse.urlencode(*args, **kargs).encode('ascii')
 
 
+def _merge_url_query(query, update):
+    # Decode only field names for comparison. Unchanged fields may be signed,
+    # interleaved, bare, or empty, so retain their literal spelling and order.
+    def field_name(field):
+        return urllib.parse.unquote_plus(field.partition('=')[0], errors='surrogateescape')
+
+    if isinstance(update, str):
+        # The caller supplied a query component. Keep its fields together and
+        # protect delimiters outside the query grammar, particularly '#'.
+        extra = urllib.parse.quote(update, safe="!$&'()*+,;=:@/?%")
+        replacements = dict.fromkeys(field_name(field) for field in extra.split('&') if field)
+    else:
+        extra = None
+        replacements = {key: urllib.parse.urlencode({key: value}, doseq=True) for key, value in update.items()}
+
+    fields = []
+    for field in query.split('&') if query else ():
+        if field and (key := field_name(field)) in replacements:
+            if replacements[key]:
+                fields.append(replacements[key])
+                replacements[key] = None
+        else:
+            fields.append(field)
+    fields.extend(filter(None, replacements.values()))
+    if extra:
+        fields.append(extra)
+    return '&'.join(fields)
+
+
 @partial_application
 def update_url(url, *, query_update=None, **kwargs):
     """Replace URL components specified by kwargs
        @param url           str or parse url tuple
-       @param query_update  update query
+       @param query_update  mapping of replacement values, or an encoded query string to append, replacing matching keys
        @returns             str
     """
+    original_url = url
     if isinstance(url, str):
         if not kwargs and not query_update:
             return url
@@ -2645,11 +2675,11 @@ def update_url(url, *, query_update=None, **kwargs):
             url = urllib.parse.urlsplit(url)
     if query_update:
         assert 'query' not in kwargs, 'query_update and query cannot be specified at the same time'
-        kwargs['query'] = urllib.parse.urlencode({
-            **urllib.parse.parse_qs(url.query),
-            **query_update,
-        }, True)
-    return url._replace(**kwargs).geturl()
+        kwargs['query'] = _merge_url_query(url.query, query_update)
+    result = url._replace(**kwargs).geturl()
+    if query_update and not kwargs['query'] and isinstance(original_url, str):
+        return preserve_empty_query(result, original_url)
+    return result
 
 
 @partial_application

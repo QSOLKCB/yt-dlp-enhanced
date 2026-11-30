@@ -2129,6 +2129,11 @@ class TestRequest:
         req.update(url='http://example.com', query={'v': 'xyz'})
         assert req.url == 'http://example.com?v=xyz'
 
+        req = Request('http://example.com/clip;?edition=&a=1&sig=%2F%2B&a=2', query={'lang': 'en'})
+        assert req.url == 'http://example.com/clip;?edition=&a=1&sig=%2F%2B&a=2&lang=en'
+        req.update(query={'edition': 'live', 'a': []})
+        assert req.url == 'http://example.com/clip;?edition=live&sig=%2F%2B&lang=en'
+
         req = Request('http://example.com/clip;', query={'v': '1'})
         assert req.url == 'http://example.com/clip;?v=1'
         req.update(query={'v': '2'})

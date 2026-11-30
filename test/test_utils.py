@@ -872,6 +872,17 @@ class TestUtil(unittest.TestCase):
             'http://example.com/path', {'test': '第二行тест'})),
             parse_qs('http://example.com/path?test=%E7%AC%AC%E4%BA%8C%E8%A1%8C%D1%82%D0%B5%D1%81%D1%82'))
 
+    def test_update_encoded_query(self):
+        url = 'http://example.com/a;?k=1&&b=%2f+%20&k=2&bare&empty=#id'
+        self.assertEqual(update_url_query(url, 'c=&c&d=%2B'),
+                         'http://example.com/a;?k=1&&b=%2f+%20&k=2&bare&empty=&c=&c&d=%2B#id')
+        self.assertEqual(update_url_query(url, '%6B=&b=a%26b&k'),
+                         'http://example.com/a;?&bare&empty=&%6B=&b=a%26b&k#id')
+        self.assertEqual(update_url_query(url, {'k': ['3', '4'], 'empty': []}),
+                         'http://example.com/a;?k=3&k=4&&b=%2f+%20&bare#id')
+        self.assertEqual(update_url_query('http://example.com/a?#f', {'gone': []}), 'http://example.com/a?#f')
+        self.assertEqual(update_url_query('http://example.com/a#f', 'v=1#2'), 'http://example.com/a?v=1%232#f')
+
     def test_multipart_encode(self):
         self.assertEqual(
             multipart_encode({b'field': b'value'}, boundary='AAAAAA')[0],

@@ -3,7 +3,6 @@ import json
 import sys
 import threading
 import time
-import urllib.parse
 
 from . import get_suitable_downloader, requires_native_dash
 from .fragment import FragmentFD
@@ -86,10 +85,7 @@ class DashSegmentsFD(FragmentFD):
                 'dash_range_lock': threading.Lock(),
             }
 
-            extra_query = None
-            extra_param_to_segment_url = info_dict.get('extra_param_to_segment_url')
-            if extra_param_to_segment_url:
-                extra_query = urllib.parse.parse_qs(extra_param_to_segment_url)
+            extra_query = info_dict.get('extra_param_to_segment_url')
 
             resolved = None
             if ctx['dash_resume_guard'] and isinstance(fmt['fragments'], (list, tuple)):

@@ -178,6 +178,8 @@ class DASHRangeHandler(http.server.BaseHTTPRequestHandler):
             return
         tag = self.server.etag
         source = b'' if self.path == '/empty' else self.data
+        if self.path.startswith('/edition;?'):
+            source = (b'Y' if 'edition=' in self.path.split('?', 1)[1].split('&') else b'X') * len(self.data)
         if self.path == '/versioned':
             version = self.server.versions.pop(0)
             tag, source = version
@@ -274,6 +276,23 @@ class TestDASHByteRanges(unittest.TestCase):
         self.assertTrue(self.download(info, 'parameter'))
         self.assertEqual(self.server.requests, [('/data;?lang=en', 'bytes=0-0')])
         self.assertEqual((self.root / 'parameter').read_bytes(), b'A')
+
+    def test_fragment_query_selector_before_resume_commitment(self):
+        info = self.info([
+            {'path': 'edition;', 'byte_range': {'start': 0, 'end': 1}},
+            {'path': 'edition;', 'byte_range': {'start': 1, 'end': 11}},
+        ])
+        info['extra_param_to_segment_url'] = 'tag=one'
+        with self.assertRaises(DownloadError):
+            self.download(info, 'edition')
+        self.assertEqual((self.root / 'edition.part').read_bytes(), b'X')
+        self.server.requests.clear()
+        info['extra_param_to_segment_url'] = 'tag=one&edition='
+        info['fragments'][1]['byte_range']['end'] = 2
+        self.assertTrue(self.download(info, 'edition'))
+        self.assertEqual((self.root / 'edition').read_bytes(), b'YY')
+        self.assertEqual(self.server.requests, [('/edition;?tag=one&edition=', f'bytes={i}-{i}') for i in (0, 1)])
+        self.assertEqual(self.server.head_requests, [])
 
     def test_guarded_file_requires_staging(self):
         fragments = [{'path': 'data', 'byte_range': {'start': 0, 'end': 1}}, {'path': 'missing'}]

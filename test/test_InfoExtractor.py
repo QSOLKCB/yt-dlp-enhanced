@@ -1110,6 +1110,22 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
                 formats, _ = self.ie._parse_mpd_formats_and_subtitles(mpd_doc, mpd_url='https://example.com/manifest.mpd')
                 self.assertEqual([fragment['path'] for fragment in formats[0]['fragments']], expected)
 
+    def test_generic_fragment_query(self):
+        for option, expected in (
+                ('mode=left?right&cap=', 'mode=left?right&cap='),
+                ('mode=left%3Fright', 'mode=left%3Fright'),
+                ('https://example.com/p=a?mode=left?right', 'mode=left?right'),
+                ('?mode=left?right', 'mode=left?right'), ('file.mpd?k=v', 'k=v'),
+                ('./clip;edition=1?lang=en', 'lang=en'), ('../clip;edition=1?lang=en', 'lang=en'),
+                ('/clip;edition=1?lang=en', 'lang=en'), ('/clip&x?lang=en', 'lang=en'),
+                ('clip;edition=1?lang=en', 'clip;edition=1?lang=en'),
+                ('', 'manifest=1'), ('?', None)):
+            with self.subTest(option=option):
+                ie = get_info_extractor('Generic')(FakeYDL({'extractor_args': {'generic': {'fragment_query': [option]}}}))
+                info = {'formats': []}
+                ie._extra_manifest_info(info, 'https://example.com/show.mpd?manifest=1')
+                self.assertEqual(info['extra_param_to_segment_url'], expected)
+
     def test_mpd_segment_list_byte_ranges(self):
         for timeline in ('', '<SegmentTimeline><S d="2" r="1"/></SegmentTimeline>'):
             with self.subTest(timeline=timeline):
