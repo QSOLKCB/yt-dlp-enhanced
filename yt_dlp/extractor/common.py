@@ -3007,6 +3007,10 @@ class InfoExtractor:
             raise ExtractorError('Incomplete or ambiguous DASH period connectivity', expected=True)
         return list(formats.values()), subtitles
 
+    # Keep a single generated representation within the existing 100k-media limit.
+    # The manifest-wide allowance includes initialization and inherited list copies.
+    _MPD_GENERATED_DESCRIPTOR_LIMIT = 131_072
+
     def _parse_mpd_periods(self, mpd_doc, mpd_id=None, mpd_base_url='', mpd_url=None):
         """
         Parse formats from MPD manifest.
@@ -3028,6 +3032,14 @@ class InfoExtractor:
             return element.find(_add_ns('ContentProtection')) is not None
 
         max_fragments = 100_000
+        remaining_generated = self._MPD_GENERATED_DESCRIPTOR_LIMIT
+        materialized_lists = set()
+
+        def reserve_descriptors(count):
+            nonlocal remaining_generated
+            if count > remaining_generated:
+                raise ExtractorError('DASH manifest exceeds the generated fragment budget', expected=True)
+            remaining_generated -= count
 
         def extract_multisegment_info(element, ms_parent_info):
             ms_info = ms_parent_info.copy()
@@ -3084,6 +3096,13 @@ class InfoExtractor:
                     ms_info['presentation_offset'] = int(presentation_offset)
                 segment_duration = source.get('duration')
                 if segment_duration is not None:
+                    # XML Schema permits surrounding whitespace, plus signs and
+                    # leading zeroes for integral values. Bound lexical work first.
+                    if len(segment_duration) > 4096:
+                        raise ValueError('DASH segment duration exceeds supported precision')
+                    segment_duration = segment_duration.strip(' \t\r\n').removeprefix('+')
+                    if re.fullmatch(r'[0-9]+', segment_duration):
+                        segment_duration = segment_duration.lstrip('0') or '0'
                     if not re.fullmatch(r'[0-9]{1,19}(?:\.[0-9]{1,19})?', segment_duration):
                         raise ValueError('Invalid DASH segment duration')
                     ms_info['segment_duration'] = Fraction(segment_duration)
@@ -3103,6 +3122,7 @@ class InfoExtractor:
                     extract_Initialization(segment_list)
                     segment_urls_e = segment_list.findall(_add_ns('SegmentURL'))
                     if segment_urls_e:
+                        ms_info['list_source'] = segment_list
                         ms_info['segment_urls'] = [
                             (segment.get('media'), segment.get('mediaRange')) for segment in segment_urls_e]
                 else:
@@ -3329,8 +3349,6 @@ class InfoExtractor:
                         return 'url' if re.match(r'https?://', location) else 'path'
 
                     def parse_byte_range(value):
-                        if value is None:
-                            return None
                         if not re.fullmatch(r'[0-9]+-[0-9]+', value):
                             raise ValueError('Invalid DASH byte range')
                         start, end = map(int, value.split('-'))
@@ -3339,12 +3357,23 @@ class InfoExtractor:
                         # MPD bounds are inclusive; fragment bounds are exclusive.
                         return {'start': start, 'end': end + 1}
 
+                    # The first expansion of explicit SegmentURL entries is linear
+                    # in the XML input. Inheriting the list into further renditions
+                    # multiplies it, so charge every additional materialization.
+                    initialization_count = int('initialization_url' in representation_ms_info)
+                    if 'segment_urls' in representation_ms_info:
+                        source = representation_ms_info['list_source']
+                        copies = len(representation_ms_info['segment_urls']) if source in materialized_lists else 0
+                        reserve_descriptors(copies + initialization_count)
+                        materialized_lists.add(source)
                     try:
                         implicit_url = base_url if explicit_base else mpd_url or base_url
                         segment_urls = [
-                            ((url or '').strip() or implicit_url, parse_byte_range(byte_range))
+                            ((url or '').strip() or implicit_url, parse_byte_range(byte_range) if byte_range is not None else None)
                             for url, byte_range in representation_ms_info.get('segment_urls', [])]
-                        initialization_range = parse_byte_range(representation_ms_info.get('initialization_range'))
+                        initialization_range = representation_ms_info.get('initialization_range')
+                        if initialization_range is not None:
+                            initialization_range = parse_byte_range(initialization_range)
                         if any(not url for url, _ in segment_urls) or (
                                 'initialization_url' in representation_ms_info
                                 and not (representation_ms_info['initialization_url'] or implicit_url)):
@@ -3397,8 +3426,9 @@ class InfoExtractor:
                                 representation_ms_info['total_number'] = math.ceil(
                                     exact_period * representation_ms_info['timescale'] / representation_ms_info['segment_duration'])
                             if not 0 < representation_ms_info.get('total_number', 0) <= max_fragments:
-                                self.report_warning(f'Ignoring DASH representation {format_id} with invalid template duration')
+                                self.report_warning(f'Ignoring DASH representation {format_id} with invalid or over-budget segment count')
                                 continue
+                            reserve_descriptors(representation_ms_info['total_number'] + initialization_count)
                             representation_ms_info['fragments'] = [{
                                 **make_fragment(media_template % {
                                     'Number': segment_number,
@@ -3413,37 +3443,36 @@ class InfoExtractor:
                             # Example $Number*$: http://www.svtplay.se/klipp/9023742/stopptid-om-bjorn-borg
                             representation_ms_info['fragments'] = []
                             segment_time = 0
-                            segment_d = None
                             segment_number = representation_ms_info['start_number']
-
-                            def add_segment_url():
-                                segment_url = media_template % {
-                                    'Time': segment_time,
-                                    'Bandwidth': bandwidth,
-                                    'Number': segment_number,
-                                }
-                                representation_ms_info['fragments'].append({
-                                    **make_fragment(segment_url, None),
-                                    'duration': float_or_none(segment_d, representation_ms_info['timescale']),
-                                })
-
                             timeline = representation_ms_info.get('s') or []
-                            invalid_timeline = not timeline
+                            runs = []
+                            total = 0
                             for idx, s in enumerate(timeline):
                                 if s['t'] is not None:
                                     segment_time = s['t']
-                                segment_d = s['d']
                                 count = timeline_count(timeline, idx, segment_time)
-                                if not 0 < count <= max_fragments - len(representation_ms_info['fragments']):
-                                    invalid_timeline = True
+                                if not 0 < count <= max_fragments - total:
                                     break
-                                for _ in range(count):
-                                    add_segment_url()
-                                    segment_number += 1
-                                    segment_time += segment_d
-                            if invalid_timeline:
+                                runs.append((segment_time, s['d'], count))
+                                total += count
+                                segment_time += count * s['d']
+                            if not runs or len(runs) != len(timeline):
                                 self.report_warning(f'Ignoring DASH representation {format_id} with unbounded or invalid timeline')
                                 continue
+                            reserve_descriptors(total + initialization_count)
+                            for start_time, step, count in runs:
+                                fragment_duration = float_or_none(step, representation_ms_info['timescale'])
+                                for segment_time in range(start_time, start_time + count * step, step):
+                                    segment_url = media_template % {
+                                        'Time': segment_time,
+                                        'Bandwidth': bandwidth,
+                                        'Number': segment_number,
+                                    }
+                                    representation_ms_info['fragments'].append({
+                                        **make_fragment(segment_url, None),
+                                        'duration': fragment_duration,
+                                    })
+                                    segment_number += 1
                     elif 'segment_urls' in representation_ms_info and 's' in representation_ms_info:
                         # No media template,
                         # e.g. https://www.youtube.com/watch?v=iXZV5uAYMJI

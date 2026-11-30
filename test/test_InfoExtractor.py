@@ -1150,6 +1150,47 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
             self.assertEqual([fragment['byte_range'] for fragment in f['fragments']],
                              [{'start': start, 'end': start + 1} for start in starts])
 
+    def test_mpd_generated_descriptor_budget(self):
+        self.ie._MPD_GENERATED_DESCRIPTOR_LIMIT = 8
+
+        def parse(adaptation):
+            return self.ie._parse_mpd_formats(xml.etree.ElementTree.fromstring(
+                '<MPD><Period duration="PT1S"><AdaptationSet mimeType="video/mp4">'
+                + adaptation + '</AdaptationSet></Period></MPD>'))
+
+        for final_size in (2, 3, 4):
+            for timeline in (False, True):
+                def representation(i, count):
+                    if timeline:
+                        template = (f'<SegmentTemplate initialization="i" media="p-$Time$"><SegmentTimeline>'
+                                    f'<S d="1" r="{count - 1}"/></SegmentTimeline></SegmentTemplate>')
+                    else:
+                        template = f'<SegmentTemplate initialization="i" media="p-$Number$" duration="1" timescale="{count}"/>'
+                    return f'<Representation id="{i}">{template}</Representation>'
+
+                with self.subTest(size=final_size, timeline=timeline):
+                    reps = representation('a', 3) + representation('b', final_size)
+                    if final_size == 4:
+                        with self.assertRaisesRegex(ExtractorError, 'generated fragment budget'):
+                            parse(reps)
+                    else:
+                        self.assertEqual(sum(len(f['fragments']) for f in parse(reps)), 5 + final_size)
+
+        explicit = '<SegmentList>' + '<SegmentURL media="p"/>' * 9 + '</SegmentList>'
+        self.assertEqual(len(parse(f'<Representation id="v">{explicit}</Representation>')[0]['fragments']), 9)
+        with self.assertRaisesRegex(ExtractorError, 'generated fragment budget'):
+            parse(explicit + '<Representation id="a"/><Representation id="b"/>')
+
+    def test_mpd_duration_lexical_forms(self):
+        for duration in ('2', ' 2 ', '+2', '000000000000000000002'):
+            with self.subTest(duration=duration):
+                doc = xml.etree.ElementTree.fromstring(
+                    '<MPD><Period duration="PT1S"><AdaptationSet mimeType="video/mp4"><Representation id="v">'
+                    f'<SegmentTemplate media="s-$Number$" timescale="10" duration="{duration}"/>'
+                    '</Representation></AdaptationSet></Period></MPD>')
+                self.assertEqual([f['path'] for f in self.ie._parse_mpd_formats(doc)[0]['fragments']],
+                                 ['s-1', 's-2', 's-3', 's-4', 's-5'])
+
     def test_mpd_complete_connected_representation(self):
         def period(index, *, source=None, exclude=False, good=False, bandwidth=100):
             connection = (f'<SupplementalProperty schemeIdUri="urn:mpeg:dash:period-connectivity:2015" '
