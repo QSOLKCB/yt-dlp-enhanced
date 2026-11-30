@@ -255,6 +255,17 @@ class TestDASHByteRanges(unittest.TestCase):
             self.assertIs(fd, DashSegmentsFD)
             return fd(ydl, params).download(str(path), info)[0]
 
+    def test_explicit_range_in_test_mode(self):
+        params = {**self.params, 'test': True}
+        for strict, expected in ((False, b'CD'), (True, b'CDEF')):
+            with self.subTest(strict=strict), YoutubeDL(params, auto_init=False) as ydl:
+                downloader = HttpFD(ydl, params)
+                downloader._TEST_FILE_SIZE = 2
+                info = {'url': f'{self.url}/data', 'http_headers': {'Range': 'bytes=2-5'}, '_strict_byte_range': strict}
+                path = self.root / f'sample-{strict}'
+                self.assertTrue(downloader.real_download(str(path), info))
+                self.assertEqual(path.read_bytes(), expected)
+
     def test_empty_guarded_fragment(self):
         info = self.info([{'path': 'empty'}, {'path': 'data', 'byte_range': {'start': 1, 'end': 3}}])
         self.assertTrue(self.download(info, 'empty-fragment'))

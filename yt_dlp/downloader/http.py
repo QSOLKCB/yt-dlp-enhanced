@@ -362,10 +362,11 @@ class HttpFD(FileDownloader):
             # However, for a test we still would like to download just a piece of a file.
             # To achieve this we limit data_len to _TEST_FILE_SIZE and manually control
             # block size when downloading a file.
-            sample = is_test and validators is None and not single_range
+            sample = (is_test and not strict_range and validators is None
+                      and (not single_range or ctx.data_len > self._TEST_FILE_SIZE))
             if single_range or validators is not None:
                 data_len = ctx.data_len
-            elif sample and (data_len is None or int(data_len) > self._TEST_FILE_SIZE):
+            if sample and (data_len is None or int(data_len) > self._TEST_FILE_SIZE):
                 data_len = self._TEST_FILE_SIZE
             if data_len is not None:
                 data_len = int(data_len) + ctx.resume_len
