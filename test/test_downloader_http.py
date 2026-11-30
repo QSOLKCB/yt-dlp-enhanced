@@ -443,6 +443,8 @@ class TestHttpFD(unittest.TestCase):
                     path, other = root / 'out', root / 'other'
                     stage = path.with_suffix('.part')
                     other.write_bytes(b'OTHER-JOB')
+                    foreign_stat = other.stat()
+                    handoff_completed = False
                     responses = []
                     for body in (b'FG' if boundary == 'retry-open' else b'FGHIJ', b'FGHIJ'):
                         headers = email.message.Message()
@@ -453,8 +455,13 @@ class TestHttpFD(unittest.TestCase):
                         responses.append(response)
 
                     def handoff():
+                        nonlocal handoff_completed
+                        # Windows does not allow renaming the normally opened foreign file.
+                        if os.name == 'nt':
+                            owner.close()
                         stage.rename(root / 'original')
                         other.rename(stage)
+                        handoff_completed = True
 
                     options = {'logger': FakeLogger(), 'retries': 1, 'ignoreerrors': ignoreerrors}
                     events = []
@@ -480,8 +487,11 @@ class TestHttpFD(unittest.TestCase):
                             with self.assertRaises(DownloadError):
                                 fd.download(str(path), info)
                         self.assertEqual(ydl._download_retcode, int(ignoreerrors))
-                        self.assertEqual(owner.read(), b'OTHER-JOB')
+                        if not owner.closed:
+                            self.assertEqual(owner.read(), b'OTHER-JOB')
+                    self.assertTrue(handoff_completed)
                     self.assertFalse(path.exists())
+                    self.assertTrue(os.path.samestat(foreign_stat, stage.stat()))
                     self.assertEqual(stage.read_bytes(), b'OTHER-JOB')
                     self.assertNotIn('finished', events)
                     self.assertEqual(ydl.urlopen.call_count, 2 if boundary == 'retry-open' else 1)
@@ -593,14 +603,20 @@ class TestHttpFD(unittest.TestCase):
                     else:
                         blocks = iter((b'A', b'BC'))
 
+                    def handoff():
+                        stage.rename(original)
+                        stage.write_bytes(b'PRESERVE')
+
                     def read(_):
                         block = next(blocks)
-                        if mode == 'changed' and block == b'BC':
-                            stage.rename(original)
-                            stage.write_bytes(b'PRESERVE')
+                        if mode == 'changed' and block == b'BC' and os.name != 'nt':
+                            handoff()
                         return block
 
                     response.read.side_effect = read
+                    if mode == 'changed' and os.name == 'nt':
+                        # Substitute after the stream closes, but before overflow cleanup.
+                        response.close.side_effect = handoff
                     options = {'logger': FakeLogger(), 'ignoreerrors': ignoreerrors, 'retries': 0}
                     with YoutubeDL(options, auto_init=False) as ydl:
                         ydl.urlopen = Mock(return_value=response)
@@ -794,17 +810,17 @@ class TestNativeDASHActivation(unittest.TestCase):
     def test_nested_lazy_and_sectioned_ranges_cannot_escape_native_dispatch(self):
         ranged = self.info([{'path': 'data', 'byte_range': {'start': 0, 'end': 1}}])
         cases = [
-            {**ranged, 'section_start': 1},
-            {**ranged, 'fragments': 'needs re-extraction'},
-            {
+            ('sectioned', {**ranged, 'section_start': 1}),
+            ('lazy', {**ranged, 'fragments': 'needs re-extraction'}),
+            ('nested', {
                 'url': ranged['url'],
                 'protocol': 'http_dash_segments',
                 'requested_formats': [ranged],
                 'fragments': [],
-            },
+            }),
         ]
-        for info in cases:
-            with self.subTest(info=info):
+        for case, info in cases:
+            with self.subTest(case=case):
                 self.assertIs(get_suitable_downloader(
                     info, {'external_downloader': 'ffmpeg'}), DashSegmentsFD)
 
