@@ -1130,6 +1130,38 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
                     {'url': 'https://example.com/other.mp4', 'byte_range': {'start': 3, 'end': 6}, 'duration': 2.0},
                 ])
 
+    def test_mpd_ranged_alternatives_and_open_repeat(self):
+        doc = xml.etree.ElementTree.fromstring(
+            '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" mediaPresentationDuration="PT2S">'
+            '<BaseURL>/season/</BaseURL><Period><AdaptationSet mimeType="audio/mp4" codecs="mp4a.40.2">'
+            '<Representation id="a"><BaseURL>/files/b.mp4</BaseURL><SegmentList>'
+            '<Initialization range="0-0"/><SegmentTimeline><S d="1" r="-1"/></SegmentTimeline>'
+            '<SegmentURL mediaRange="2-2"/><SegmentURL mediaRange="4-4"/>'
+            '</SegmentList></Representation>'
+            '<Representation id="b"><BaseURL>/files/b.mp4</BaseURL><SegmentList>'
+            '<Initialization range="0-0"/><SegmentTimeline><S d="1" r="-1"/></SegmentTimeline>'
+            '<SegmentURL mediaRange="4-4"/><SegmentURL mediaRange="2-2"/>'
+            '</SegmentList></Representation></AdaptationSet></Period></MPD>')
+        formats, _ = self.ie._parse_mpd_formats_and_subtitles(
+            doc, mpd_url='https://example.com/manifest.mpd', mpd_base_url='https://example.com/')
+        self.assertEqual([f['format_id'] for f in formats], ['a', 'b'])
+        for f, starts in zip(formats, ([0, 2, 4], [0, 4, 2]), strict=True):
+            self.assertEqual([fragment['url'] for fragment in f['fragments']], ['https://example.com/files/b.mp4'] * 3)
+            self.assertEqual([fragment['byte_range'] for fragment in f['fragments']],
+                             [{'start': start, 'end': start + 1} for start in starts])
+
+    def test_mpd_inconsistent_timeline_preserves_sibling(self):
+        doc = xml.etree.ElementTree.fromstring(
+            '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011"><Period>'
+            '<AdaptationSet mimeType="audio/mp4" codecs="mp4a.40.2">'
+            '<Representation id="bad"><SegmentList><SegmentTimeline><S d="1" r="2"/></SegmentTimeline>'
+            '<SegmentURL media="bad.mp4" mediaRange="0-0"/></SegmentList></Representation>'
+            '<Representation id="good"><SegmentList><SegmentURL media="good.mp4" mediaRange="1-1"/>'
+            '</SegmentList></Representation></AdaptationSet></Period></MPD>')
+        formats, _ = self.ie._parse_mpd_formats_and_subtitles(
+            doc, mpd_url='https://example.com/manifest.mpd', mpd_base_url='https://example.com/')
+        self.assertEqual([f['format_id'] for f in formats], ['good'])
+
     def test_mpd_segment_list_range_validation(self):
         for value in ('', '3-2', '-1-3', '1-', '1 - 3', '1-3,5-6'):
             with self.subTest(value=value):

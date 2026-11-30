@@ -2868,15 +2868,35 @@ class InfoExtractor:
         """
         formats, subtitles = {}, {}
         for period in periods:
+            # Equal metadata within one period denotes alternatives, not
+            # successive pieces of a single stream. Use representation IDs
+            # for ambiguous groups rather than combining their fragments.
+            groups = collections.defaultdict(list)
             for f in period['formats']:
                 assert 'is_dash_periods' not in f, 'format already processed'
                 f['is_dash_periods'] = True
                 format_key = tuple(v for k, v in f.items() if k not in (
                     ('format_id', 'fragments', 'manifest_stream_number')))
-                if format_key not in formats:
-                    formats[format_key] = f
-                elif 'fragments' in f:
-                    formats[format_key].setdefault('fragments', []).extend(f['fragments'])
+                groups[format_key].append(f)
+            for format_key, group in groups.items():
+                if len(group) == 1:
+                    f = group[0]
+                    key = (format_key, None)
+                    if key not in formats:
+                        formats[key] = f
+                    elif 'fragments' in f:
+                        formats[key].setdefault('fragments', []).extend(f['fragments'])
+                    continue
+                occurrences = collections.Counter()
+                for f in group:
+                    format_id = f.get('format_id')
+                    occurrence = occurrences[format_id]
+                    occurrences[format_id] += 1
+                    key = (format_key, (format_id, occurrence))
+                    if key not in formats:
+                        formats[key] = f
+                    elif 'fragments' in f:
+                        formats[key].setdefault('fragments', []).extend(f['fragments'])
 
             if subtitles and period['subtitles']:
                 self.report_warning(bug_reports_message(
@@ -3016,19 +3036,14 @@ class InfoExtractor:
                             self.report_warning(f'Unknown MIME type {mime_type} in DASH manifest')
                             continue
 
-                    base_url = ''
-                    for element in (representation, adaptation_set, period, mpd_doc):
+                    # Resolve hierarchical BaseURL elements as URI references.
+                    # An absolute path or URL replaces, rather than appends to,
+                    # its parent's path.
+                    base_url = f'{mpd_base_url.rstrip("/")}/' if mpd_base_url else ''
+                    for element in (mpd_doc, period, adaptation_set, representation):
                         base_url_e = element.find(_add_ns('BaseURL'))
-                        if try_call(lambda: base_url_e.text) is not None:
-                            base_url = base_url_e.text + base_url
-                            if re.match(r'https?://', base_url):
-                                break
-                    if mpd_base_url and base_url.startswith('/'):
-                        base_url = urllib.parse.urljoin(mpd_base_url, base_url)
-                    elif mpd_base_url and not re.match(r'https?://', base_url):
-                        if not mpd_base_url.endswith('/'):
-                            mpd_base_url += '/'
-                        base_url = mpd_base_url + base_url
+                        if base_url_e is not None and base_url_e.text is not None:
+                            base_url = urllib.parse.urljoin(base_url, base_url_e.text)
                     representation_id = representation_attrib.get('id')
                     lang = representation_attrib.get('lang')
                     url_el = representation.find(_add_ns('BaseURL'))
@@ -3198,15 +3213,39 @@ class InfoExtractor:
                         fragments = []
                         segment_index = 0
                         timescale = representation_ms_info['timescale']
-                        for s in representation_ms_info['s']:
+                        timeline = representation_ms_info['s']
+                        segment_time = 0
+                        invalid_timeline = False
+                        for idx, s in enumerate(timeline):
+                            segment_time = s.get('t') or segment_time
                             duration = float_or_none(s['d'], timescale)
-                            for _ in range(s.get('r', 0) + 1):
+                            repeat = s.get('r', 0)
+                            remaining = len(segment_urls) - segment_index
+                            if repeat == -1 and s['d'] > 0:
+                                if idx + 1 < len(timeline):
+                                    boundary = timeline[idx + 1].get('t')
+                                    count = math.ceil((boundary - segment_time) / s['d']) if boundary else -1
+                                elif period_duration is not None and timescale:
+                                    count = math.ceil((period_duration * timescale - segment_time) / s['d'])
+                                else:
+                                    # The finite SegmentURL list bounds a final open repeat.
+                                    count = remaining
+                            else:
+                                count = repeat + 1
+                            if not 0 < count <= remaining or s['d'] <= 0:
+                                invalid_timeline = True
+                                break
+                            for _ in range(count):
                                 segment_uri, byte_range = segment_urls[segment_index]
                                 fragments.append({
                                     **make_fragment(segment_uri, byte_range),
                                     'duration': duration,
                                 })
                                 segment_index += 1
+                            segment_time += count * s['d']
+                        if invalid_timeline or segment_index != len(segment_urls):
+                            self.report_warning(f'Ignoring DASH representation {format_id} with inconsistent SegmentTimeline')
+                            continue
                         representation_ms_info['fragments'] = fragments
                     elif 'segment_urls' in representation_ms_info:
                         # Segment URLs with no SegmentTimeline
