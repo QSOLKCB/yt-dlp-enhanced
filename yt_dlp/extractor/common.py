@@ -21,6 +21,8 @@ import urllib.request
 import xml.etree.ElementTree
 from fractions import Fraction
 
+from yt_dlp.utils.networking import resolve_url_reference
+
 from ..compat import compat_expanduser, urllib_req_to_req
 from ..cookies import LenientSimpleCookie
 from ..downloader.f4m import get_base_url, remove_encrypted_media
@@ -99,7 +101,6 @@ from ..utils import (
 )
 from ..utils._utils import _request_dump_filename
 from ..utils.jslib import devalue
-from ..utils.networking import resolve_url_reference
 
 
 class InfoExtractor:
