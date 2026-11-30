@@ -1108,6 +1108,25 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
         self.ie._remove_duplicate_formats(formats)
         self.assertEqual(formats, [bad[0], good, *bad[1:], bad[0].copy()])
 
+    def test_remove_duplicate_formats_unchanged_and_filtered_order(self):
+        url = 'https://example.com/'
+        first = {'url': url + 'first'}
+        second = {'url': url + 'second'}
+        preselected = {'requested_formats': [first]}
+        fragmented = {'url': url + 'manifest', 'fragments': [{'url': url + 'segment'}]}
+        expected = [first, preselected, fragmented, second]
+        formats = expected.copy()
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(len(formats), len(expected))
+        for actual, original in zip(formats, expected, strict=True):
+            self.assertIs(actual, original)
+
+        formats.extend((first.copy(), fragmented.copy(), second.copy()))
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(len(formats), len(expected))
+        for actual, original in zip(formats, expected, strict=True):
+            self.assertIs(actual, original)
+
     def test_remove_duplicate_formats_distinct_discriminators(self):
         from unittest.mock import patch
 

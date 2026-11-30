@@ -1998,7 +1998,8 @@ class InfoExtractor:
         candidates = [(index, f) for index, f, key in fragmented if counts[key] > 1]
         if candidates:
             InfoExtractor._remove_duplicate_fragment_formats(candidates, keep)
-        formats[:] = [f for index, f in enumerate(formats) if keep[index]]
+        if not all(keep):
+            formats[:] = [f for index, f in enumerate(formats) if keep[index]]
 
     @staticmethod
     def _remove_duplicate_fragment_formats(candidates, keep):
