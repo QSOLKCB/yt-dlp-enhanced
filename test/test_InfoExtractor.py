@@ -1289,6 +1289,87 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
                 if compatible:
                     self.assertEqual([frag['path'] for frag in formats[0]['fragments']], ['p0', 'p1'])
 
+    def test_mpd_adaptation_id_lexical_space(self):
+        canonical = self.ie._mpd_adaptation_id
+        for value, expected in (
+                ('0', 0), ('-00', 0), (' +0001\t', 1), ('0' * 6000 + '1', 1),
+                ('4294967295', 4294967295), ('+04294967295', 4294967295)):
+            with self.subTest(value=value):
+                self.assertEqual(canonical(value), expected)
+        self.assertEqual(len({canonical(v) for v in (
+            None, '', 'video', '1x', '１', '1', '1.0', '1e0', '-1', '4294967296', '\xa01')}), 11)
+
+    def test_mpd_scoped_rendition_plans(self):
+        def period(pid, aid, reps, *, source=None, asset='show'):
+            link = (f'<SupplementalProperty schemeIdUri="urn:mpeg:dash:period-connectivity:2015" value="{source}"/>'
+                    if source is not None else '')
+            adaptation = f' id="{aid}"' if aid is not None else ''
+            body = ''.join(
+                f'<Representation id="{rid}" bandwidth="{bandwidth}" sar="{sar}">'
+                + (f'<SegmentList><SegmentURL media="{marker}" mediaRange="0-0"/></SegmentList>' if marker else
+                   '<SegmentTemplate media="bad-$Number$" duration="1" timescale="100001"/>')
+                + '</Representation>' for rid, marker, bandwidth, sar in reps)
+            return (f'<Period id="{pid}" duration="PT1S"><AssetIdentifier schemeIdUri="fixture" value="{asset}"/>'
+                    f'<AdaptationSet{adaptation} mimeType="video/mp4">{link}{body}</AdaptationSet></Period>')
+
+        def plans(*periods):
+            mpd = xml.etree.ElementTree.fromstring('<MPD>' + ''.join(periods) + '</MPD>')
+            return [''.join(frag['path'] for frag in fmt['fragments']) for fmt in self.ie._parse_mpd_formats(mpd)]
+
+        first = [('red', 'A', 1, '1:1'), ('blue', 'X', 2, '1:1')]
+        second = [('blue', 'Y', 1, '1:1'), ('red', 'B', 2, '1:1')]
+        for source in (None, '1'):
+            with self.subTest(source=source):
+                self.assertEqual(plans(period('1', '1', first), period('01', ' +01 ', second, source=source)), ['AB', 'XY'])
+        # A change shared by every rendition does not distinguish cameras.
+        # A transfer shape that distinguishes competing cameras remains a
+        # barrier when the rendition switches to the competing shape.
+        whole = period('2', '1', second).replace(' mediaRange="0-0"', '')
+        self.assertEqual(plans(period('1', '1', first), whole), ['AB', 'XY'])
+        mixed_first = period('1', '1', first).replace('media="X" mediaRange="0-0"', 'media="X"')
+        mixed_second = whole.replace('media="Y"', 'media="Y" mediaRange="0-0"')
+        self.assertEqual(plans(mixed_first, mixed_second), ['A', 'X', 'Y', 'B'])
+        # A stable independent configuration distinguishes the otherwise
+        # ambiguous cameras even when both rate and addressing exchange places.
+        self.assertEqual(plans(*(document.replace('id="blue" bandwidth=', 'id="blue" width="1920" bandwidth=')
+                                 for document in (mixed_first, mixed_second))), ['AB', 'XY'])
+        self.assertEqual(plans(period('1', '1', first), period('2', '1', [second[0], ('red', 'B', 2, '2:1')])), ['XY'])
+
+        def single(marker):
+            return [('red', marker, 1, '1:1')]
+
+        self.assertEqual(plans(period('p0', None, [*single(None), ('other', 'X', 1, '1:1')]),
+                               period('p1', None, single('B'))), ['X', 'B'])
+        self.assertEqual(plans(period('p0', None, first), period('p1', None, single('B'))), ['AB', 'X'])
+        for asset in ('show', 'other'):
+            with self.subTest(asset=asset):
+                self.assertEqual(plans(period('p0', '1', single('A')), period('p1', '1', single('B'), source='p0'),
+                                       period('p2', '1', single('X'), asset=asset),
+                                       period('p3', '1', single('Y'), source='p2', asset=asset)), ['AB', 'XY'])
+        rejected = period('1', '1', [*single(None), ('blue', 'X', 2, '1:1')]).replace(' mediaRange="0-0"', '')
+        self.assertEqual(plans(*(document.replace('id="blue" bandwidth=', 'id="blue" width="1920" bandwidth=')
+                                 for document in (rejected, mixed_second))), ['XY'])
+        # Even within one asset, a bad forward reference in a different
+        # explicitly bounded component does not invalidate a healthy pair.
+        self.assertEqual(plans(period('p0', '1', single('A')), period('p1', '1', single('B'), source='p0'),
+                               period('p2', '1', single('X')), period('p3', '1', single('Y'), source='p4'),
+                               period('p4', '1', single('Z'), source='p2')), ['AB'])
+        self.assertEqual(plans(period('duplicate', '1', single('A')), period('p1', '1', single('B'), source='duplicate'),
+                               period('duplicate', '1', single('X')), period('p3', '1', single('Y'), source='duplicate'),
+                               period('p4', '1', single('U')), period('p5', '1', single('V'), source='p4')), ['UV'])
+        self.assertEqual(plans(period('p0', '1', single('A')), period('p1', '1', single('B'), source='missing'),
+                               period('p2', '1', single('U')), period('p3', '1', single('V'), source='p2')), ['UV'])
+        # Unresolved identity cannot publish the predecessor alone.
+        for bad_id, source in (('2', '1'), ('1x', '1'), ('4294967296', '1'), ('1', '01')):
+            with self.subTest(aid=bad_id, source=source), self.assertRaises(ExtractorError):
+                plans(period('1', '1', single('A')), period('2', bad_id, single('B'), source=source))
+        # A duplicate in the source period remains a duplicate after typing.
+        duplicate = period('1', '01', single('A')).replace('</Period>', (
+            '<AdaptationSet id="1" mimeType="video/mp4"><Representation id="blue">'
+            '<SegmentList><SegmentURL media="X"/></SegmentList></Representation></AdaptationSet></Period>'))
+        with self.assertRaises(ExtractorError):
+            plans(duplicate, period('2', '1', single('B'), source='1'))
+
     def test_mpd_asset_association(self):
         def period(idx, *, asset='show', invalid=False):
             address = (f'<SegmentTemplate media="s{idx}-$Number$" duration="1" timescale="100001"/>' if invalid
