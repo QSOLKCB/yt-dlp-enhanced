@@ -324,6 +324,20 @@ class CurlCFFIRH(ImpersonateRequestHandler, InstanceStoreMixin):
 
         # curl doesn't support per protocol proxies, so we select the one that matches the request protocol
         proxy = select_proxy(request.url, proxies=proxies)
+        literal_target = None
+        if curl_cffi_version >= (0, 17):
+            parts = urllib.parse.urlsplit(request.url)
+            if re.search(r'%(?:[a-f][0-9a-fA-F]|[0-9A-F][a-f])', parts.path):
+                if proxy:
+                    raise RequestError('curl_cffi cannot preserve a literal request target through a proxy')
+                # 0.17 can uppercase escaped path octets on the wire even when
+                # the effective URL reports their original spelling.
+                literal_target = parts.path
+                if parts.query or has_empty_query(request.url):
+                    literal_target += f'?{parts.query}'
+                session.curl.setopt(CurlOpt.PROXY, '')
+            session.curl.setopt(CurlOpt.REQUEST_TARGET, literal_target or curl_cffi.ffi.NULL)
+
         if proxy:
             session.curl.setopt(CurlOpt.PROXY, proxy)
             scheme = urllib.parse.urlparse(request.url).scheme.lower()
@@ -369,6 +383,7 @@ class CurlCFFIRH(ImpersonateRequestHandler, InstanceStoreMixin):
                 headers=headers,
                 data=request.data,
                 verify=self.verify,
+                allow_redirects=literal_target is None,
                 max_redirects=5,
                 timeout=(timeout, timeout),
                 impersonate=self._SUPPORTED_IMPERSONATE_TARGET_MAP.get(
@@ -399,6 +414,8 @@ class CurlCFFIRH(ImpersonateRequestHandler, InstanceStoreMixin):
         response = CurlCFFIResponseAdapter(curl_response)
 
         try:
+            if literal_target and 300 <= response.status < 400 and 'Location' in response.headers:
+                raise RequestError('curl_cffi cannot preserve a literal request target across redirects')
             check_redirect_targets(curl_response, request.url)
         except BaseException as err:
             close_http_resource(response, err)

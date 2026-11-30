@@ -150,6 +150,11 @@ class HTTPTestRequestHandler(http.server.BaseHTTPRequestHandler):
             self.send_header('Location', 'empty_query?')
             self.send_header('Content-Length', '0')
             self.end_headers()
+        elif self.path == '/path-params/redirect%2ftarget':
+            self.send_response(307)
+            self.send_header('Location', '/path-params/after')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
         elif self.path == '/path-params/redirect':
             self.send_response(302)
             self.send_header('Location', 'dir//clip;?sig=%2F')
@@ -517,6 +522,13 @@ class TestHTTPRequestHandler(TestRequestHandlerBase):
     def test_path_parameters(self, handler, path, expected):
         with handler() as rh, validate_and_send(rh, Request(f'http://127.0.0.1:{self.http_port}/path-params/{path}')) as res:
             assert res.read() == f'/path-params/{expected}'.encode()
+
+    def test_direct_path_preserves_literal_escape(self, handler):
+        with handler() as rh:
+            for path in ('a%2fb?sig=q%2f', 'ordinary'):
+                url = f'http://127.0.0.1:{self.http_port}/path-params/{path}#local'
+                with validate_and_send(rh, Request(url)) as response:
+                    assert response.read() == f'/path-params/{path}'.encode()
 
     def test_redirect_preserves_literal_percent_escapes(self, handler):
         with handler() as rh:
@@ -1216,6 +1228,18 @@ class TestRequestsRequestHandler(TestRequestHandlerBase):
 @pytest.mark.parametrize('handler', ['CurlCFFI'], indirect=True)
 @pytest.mark.handler_flaky('CurlCFFI', reason='segfaults')
 class TestCurlCFFIRequestHandler(TestRequestHandlerBase):
+
+    def test_literal_request_target_limitations(self, handler):
+        from yt_dlp.networking._curlcffi import curl_cffi_version
+
+        if curl_cffi_version < (0, 17):
+            pytest.skip('binding preserves direct path spelling')
+        url = f'http://127.0.0.1:{self.http_port}/path-params/redirect%2ftarget'
+        with handler() as rh:
+            with pytest.raises(RequestError, match='literal request target across redirects'):
+                validate_and_send(rh, Request(url))
+            with pytest.raises(RequestError, match='literal request target through a proxy'):
+                validate_and_send(rh, Request(url, proxies={'all': 'http://127.0.0.1:1'}))
 
     @pytest.mark.parametrize('params,extensions', [
         ({'impersonate': ImpersonateTarget('chrome', '110')}, {}),
