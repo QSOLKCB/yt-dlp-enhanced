@@ -268,6 +268,13 @@ class TestDASHByteRanges(unittest.TestCase):
                 self.assertTrue(downloader.real_download(str(path), info))
                 self.assertEqual(path.read_bytes(), expected)
 
+    def test_fragment_query_preserves_path_parameter(self):
+        info = self.info([{'path': 'data;', 'byte_range': {'start': 0, 'end': 1}}])
+        info['extra_param_to_segment_url'] = 'lang=en'
+        self.assertTrue(self.download(info, 'parameter'))
+        self.assertEqual(self.server.requests, [('/data;?lang=en', 'bytes=0-0')])
+        self.assertEqual((self.root / 'parameter').read_bytes(), b'A')
+
     def test_guarded_file_requires_staging(self):
         fragments = [{'path': 'data', 'byte_range': {'start': 0, 'end': 1}}, {'path': 'missing'}]
         for plan in (fragments, lambda ctx: iter(fragments)):

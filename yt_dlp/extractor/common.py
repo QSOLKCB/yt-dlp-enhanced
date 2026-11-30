@@ -3597,9 +3597,10 @@ class InfoExtractor:
                     # passed the aggregate budget, so bind the representation's bases.
                     def make_fragment(location, byte_range, implicit_url=implicit_url, base_url=base_url):
                         location = location.strip() or implicit_url
+                        path = urllib.parse.urlsplit(location).path
                         if location.startswith(('?', '#')):
                             location = resolve_url_reference(implicit_url, location)
-                        elif (location.startswith('//') or '//' in urllib.parse.urlsplit(location).path
+                        elif (location.startswith('//') or ';' in path or '//' in path
                               or '//' in urllib.parse.urlsplit(base_url).path):
                             location = resolve_url_reference(base_url, location)
                         fragment = {location_key(location): location}

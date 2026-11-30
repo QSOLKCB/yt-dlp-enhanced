@@ -5,6 +5,7 @@ import http.client
 import logging
 import operator
 import re
+import urllib.parse
 import warnings
 
 from ..dependencies import brotli, requests, urllib3
@@ -219,6 +220,11 @@ class RequestsSession(requests.sessions.Session):
             error = RequestError('Invalid HTTP redirect target', cause=cause)
         else:
             if not has_empty_query(target):
+                # Requests reserializes the redirect with urlparse, losing an empty
+                # final path parameter. Keep the resolved path through that step.
+                path = urllib.parse.urlsplit(target).path
+                if path.endswith(';'):
+                    response._redirect_path = requests.utils.requote_uri(path)
                 return target
             error = RequestError('Requests cannot preserve an empty query in a redirect')
         close_http_resource(response, error)
@@ -236,6 +242,8 @@ class RequestsSession(requests.sessions.Session):
 
         # Requests fails to resolve dot segments on absolute redirect locations
         # See: https://github.com/yt-dlp/yt-dlp/issues/9020
+        if path := getattr(response, '_redirect_path', None):
+            prepared_request.url = urllib.parse.urlsplit(prepared_request.url)._replace(path=path).geturl()
         prepared_request.url = normalize_url(prepared_request.url)
 
     def rebuild_auth(self, prepared_request, response):

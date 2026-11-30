@@ -8,6 +8,7 @@ import urllib.parse
 from . import get_suitable_downloader, requires_native_dash
 from .fragment import FragmentFD
 from ..utils import DownloadError, ReExtractInfo, update_url_query, urljoin
+from ..utils.networking import resolve_url_reference
 
 
 class DashSegmentsFD(FragmentFD):
@@ -176,7 +177,12 @@ class DashSegmentsFD(FragmentFD):
                 continue
             fragment_url = fragment.get('url')
             if not fragment_url:
-                fragment_url = urljoin(fragment_base_url, fragment.get('path'))
+                path = fragment.get('path')
+                if (isinstance(path, str) and path and isinstance(fragment_base_url, str)
+                        and fragment_base_url.startswith(('http://', 'https://'))):
+                    fragment_url = resolve_url_reference(fragment_base_url, path)
+                else:
+                    fragment_url = urljoin(fragment_base_url, path)
             if not fragment_url:
                 raise DownloadError('DASH fragment has no resolvable locator')
             if extra_query:

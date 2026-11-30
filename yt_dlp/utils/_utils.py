@@ -2637,15 +2637,19 @@ def update_url(url, *, query_update=None, **kwargs):
     if isinstance(url, str):
         if not kwargs and not query_update:
             return url
-        else:
+        # Keep the final path parameter when replacing other components. A path
+        # or params override uses the legacy separate params field.
+        if 'path' in kwargs or 'params' in kwargs:
             url = urllib.parse.urlparse(url)
+        else:
+            url = urllib.parse.urlsplit(url)
     if query_update:
         assert 'query' not in kwargs, 'query_update and query cannot be specified at the same time'
         kwargs['query'] = urllib.parse.urlencode({
             **urllib.parse.parse_qs(url.query),
             **query_update,
         }, True)
-    return urllib.parse.urlunparse(url._replace(**kwargs))
+    return url._replace(**kwargs).geturl()
 
 
 @partial_application

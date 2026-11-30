@@ -150,6 +150,13 @@ class HTTPTestRequestHandler(http.server.BaseHTTPRequestHandler):
             self.send_header('Location', 'empty_query?')
             self.send_header('Content-Length', '0')
             self.end_headers()
+        elif self.path == '/path-params/redirect':
+            self.send_response(302)
+            self.send_header('Location', 'dir//clip;?sig=%2F')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+        elif self.path.startswith('/path-params/'):
+            self._method('GET', self.path.encode())
         elif self.path.startswith('/location-ows/next'):
             self._method('GET', self.path.encode())
         elif self.path.startswith('/location-ows/'):
@@ -503,6 +510,13 @@ class TestHTTPRequestHandler(TestRequestHandlerBase):
             else:
                 with validate_and_send(rh, Request(url)) as response:
                     assert response.read() == expected.encode()
+
+    @pytest.mark.parametrize('path,expected', [
+        ('dir//clip;', 'dir//clip;'), ('..;row=2', '..;row=2'), ('redirect', 'dir//clip;?sig=%2F'),
+    ])
+    def test_path_parameters(self, handler, path, expected):
+        with handler() as rh, validate_and_send(rh, Request(f'http://127.0.0.1:{self.http_port}/path-params/{path}')) as res:
+            assert res.read() == f'/path-params/{expected}'.encode()
 
     def test_redirect_preserves_literal_percent_escapes(self, handler):
         with handler() as rh:
@@ -2090,6 +2104,11 @@ class TestRequest:
         assert req.url == 'http://example.com?q=something&v=123'
         req.update(url='http://example.com', query={'v': 'xyz'})
         assert req.url == 'http://example.com?v=xyz'
+
+        req = Request('http://example.com/clip;', query={'v': '1'})
+        assert req.url == 'http://example.com/clip;?v=1'
+        req.update(query={'v': '2'})
+        assert req.url == 'http://example.com/clip;?v=2'
 
     def test_method(self):
         req = Request('http://example.com')

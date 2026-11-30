@@ -1101,6 +1101,12 @@ class TestUtil(unittest.TestCase):
         self.assertEqual(normalize_url('file:///..//dir/media/video.mp4'), 'file:///dir/media/video.mp4')
         self.assertEqual(normalize_url('file:////server/share/dir/../video.mp4'), 'file:////server/share/video.mp4')
 
+    def test_normalize_url_path_parameters(self):
+        for path in ('clip;', 'clip;;', 'clip;row=2', 'clip%3B', '..;row=2', '.;row=2',
+                     '..;', '.;', 'dir;p//clip;?', 'clip;?sig=%2F#part'):
+            with self.subTest(path=path):
+                self.assertEqual(normalize_url(f'https://example.org/b/./tmp/../{path}'), f'https://example.org/b/{path}')
+
     def test_resolve_url_reference(self):
         base = 'https://example.org/d//index?sig=a%2Fb'
         for ref, expected in (
