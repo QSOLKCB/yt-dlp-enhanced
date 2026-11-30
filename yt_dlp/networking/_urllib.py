@@ -6,6 +6,7 @@ import io
 import os
 import ssl
 import stat
+import string
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -41,8 +42,8 @@ from .exceptions import (
 )
 from ..dependencies import brotli
 from ..socks import ProxyError as SocksProxyError
-from ..utils import update_url_query
-from ..utils.networking import normalize_url, select_proxy
+from ..utils import preserve_empty_query, update_url_query
+from ..utils.networking import normalize_url, resolve_url_reference, select_proxy
 
 SUPPORTED_ENCODINGS = ['gzip', 'deflate']
 CONTENT_DECODE_ERRORS = [zlib.error, OSError]
@@ -203,12 +204,33 @@ class RedirectHandler(urllib.request.HTTPRedirectHandler):
     3. https://github.com/python/cpython/issues/91306
     """
 
-    http_error_301 = http_error_303 = http_error_307 = http_error_308 = urllib.request.HTTPRedirectHandler.http_error_302
+    def http_error_302(self, req, fp, code, msg, headers):
+        # CPython quotes spaces before redirect_request. Remove HTTP field
+        # padding before the Location is parsed, validated or quoted as a URI.
+        for field in ('Location', 'URI'):
+            if field in headers:
+                headers.replace_header(field, headers[field].strip(' \t'))
+                break
+        return super().http_error_302(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if code not in (301, 302, 303, 307, 308):
             raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
 
+        # CPython has validated the redirect and quoted its header bytes. Its
+        # urljoin can discard empty segments when merging a relative path.
+        # Restore just the path, keeping the authority chosen by urllib.
+        location = headers.get('Location', headers.get('URI', ''))
+        try:
+            target = resolve_url_reference(req.full_url, location)
+        except ValueError as err:
+            raise urllib.error.HTTPError(req.full_url, code, 'Invalid HTTP redirect target', headers, fp) from err
+        path = urllib.parse.urlsplit(target).path
+        path = urllib.parse.quote(path, safe=string.punctuation, encoding='iso-8859-1')
+        newurl = urllib.parse.urlsplit(newurl)._replace(path=path).geturl()
+        newurl = preserve_empty_query(newurl, location, req.full_url)
         new_data = req.data
 
         # Technically the Cookie header should be in unredirected_hdrs,

@@ -98,6 +98,7 @@ from ..utils import (
 )
 from ..utils._utils import _request_dump_filename
 from ..utils.jslib import devalue
+from ..utils.networking import resolve_url_reference
 
 
 class InfoExtractor:
@@ -2845,11 +2846,8 @@ class InfoExtractor:
         if mpd_doc is None:
             return []
 
-        # We could have been redirected to a new url when we retrieved our mpd file.
-        mpd_url = urlh.url
-        mpd_base_url = base_url(mpd_url)
-
-        return self._parse_mpd_periods(mpd_doc, mpd_id, mpd_base_url, mpd_url)
+        # Resolve references against the effective document URL after redirects.
+        return self._parse_mpd_periods(mpd_doc, mpd_id, mpd_url=urlh.url)
 
     def _parse_mpd_formats(self, *args, **kwargs):
         fmts, subs = self._parse_mpd_formats_and_subtitles(*args, **kwargs)
@@ -2908,6 +2906,12 @@ class InfoExtractor:
 
         def is_drm_protected(element):
             return element.find(_add_ns('ContentProtection')) is not None
+
+        if mpd_base_url:
+            if not mpd_base_url.endswith('/'):
+                mpd_base_url += '/'
+        elif mpd_url:
+            mpd_base_url = resolve_url_reference(mpd_url, '.')
 
         def extract_multisegment_info(element, ms_parent_info):
             ms_info = ms_parent_info.copy()
@@ -3012,19 +3016,16 @@ class InfoExtractor:
                             self.report_warning(f'Unknown MIME type {mime_type} in DASH manifest')
                             continue
 
-                    base_url = ''
-                    for element in (representation, adaptation_set, period, mpd_doc):
-                        base_url_e = element.find(_add_ns('BaseURL'))
-                        if try_call(lambda: base_url_e.text) is not None:
-                            base_url = base_url_e.text + base_url
-                            if re.match(r'https?://', base_url):
-                                break
-                    if mpd_base_url and base_url.startswith('/'):
-                        base_url = urllib.parse.urljoin(mpd_base_url, base_url)
-                    elif mpd_base_url and not re.match(r'https?://', base_url):
-                        if not mpd_base_url.endswith('/'):
-                            mpd_base_url += '/'
-                        base_url = mpd_base_url + base_url
+                    base_url = mpd_base_url
+                    explicit_base = False
+                    for element in (mpd_doc, period, adaptation_set, representation):
+                        reference = (element.findtext(_add_ns('BaseURL')) or '').strip()
+                        if not reference:
+                            continue
+                        if not explicit_base and reference.startswith(('?', '#')) and mpd_url:
+                            base_url = mpd_url
+                        base_url = resolve_url_reference(base_url, reference)
+                        explicit_base = True
                     representation_id = representation_attrib.get('id')
                     lang = representation_attrib.get('lang')
                     url_el = representation.find(_add_ns('BaseURL'))

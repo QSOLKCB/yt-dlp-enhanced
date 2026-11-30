@@ -13,6 +13,7 @@ import threading
 import xml.etree.ElementTree
 
 from test.helper import FakeYDL, expect_dict, expect_value, http_server_port
+from yt_dlp.downloader.dash import DashSegmentsFD
 from yt_dlp.extractor import YoutubeIE, get_info_extractor
 from yt_dlp.extractor.common import InfoExtractor
 from yt_dlp.utils import (
@@ -1109,6 +1110,39 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
                 mpd_doc = xml.etree.ElementTree.fromstring(mpd.format(media=media, initialization=initialization))
                 formats, _ = self.ie._parse_mpd_formats_and_subtitles(mpd_doc, mpd_url='https://example.com/manifest.mpd')
                 self.assertEqual([fragment['path'] for fragment in formats[0]['fragments']], expected)
+
+    def test_generic_fragment_query(self):
+        for option, expected in (
+                ('mode=left?right&cap=', 'mode=left?right&cap='),
+                ('mode=left%3Fright', 'mode=left%3Fright'),
+                ('https://example.com/p=a?mode=left?right', 'mode=left?right'),
+                ('?mode=left?right', 'mode=left?right'), ('file.mpd?k=v', 'k=v'),
+                ('./clip;edition=1?lang=en', 'lang=en'), ('../clip;edition=1?lang=en', 'lang=en'),
+                ('/clip;edition=1?lang=en', 'lang=en'), ('/clip&x?lang=en', 'lang=en'),
+                ('clip;edition=1?lang=en', 'clip;edition=1?lang=en'),
+                ('', 'manifest=1'), ('?', None)):
+            with self.subTest(option=option):
+                ie = get_info_extractor('Generic')(
+                    FakeYDL({'extractor_args': {'generic': {'fragment_query': [option]}}}))
+                info = {'formats': []}
+                ie._extra_manifest_info(info, 'https://example.com/show.mpd?manifest=1')
+                self.assertEqual(info['extra_param_to_segment_url'], expected)
+
+    def test_mpd_document_directory_preserves_empty_segments(self):
+        doc = xml.etree.ElementTree.fromstring(
+            '<MPD><Period><AdaptationSet mimeType="video/mp4"><Representation id="v">'
+            '<SegmentList><SegmentURL media="clip.bin"/></SegmentList>'
+            '</Representation></AdaptationSet></Period></MPD>')
+        for directory in ('https://example.com/d//', 'https://example.com/d///'):
+            for supplied_base in (None, directory):
+                with self.subTest(directory=directory, supplied_base=supplied_base):
+                    fmt, = self.ie._parse_mpd_formats(
+                        doc, mpd_url=directory + 'index.mpd', mpd_base_url=supplied_base)
+                    self.assertEqual(fmt['fragments'], [{'path': 'clip.bin'}])
+                    fd = object.__new__(DashSegmentsFD)
+                    fd.params = {}
+                    fragments = list(fd._get_fragments(fmt, {'fragment_index': 0}, None))
+                    self.assertEqual(fragments[0]['url'], directory + 'clip.bin')
 
     def test_parse_mpd_formats(self):
         _TEST_CASES = [

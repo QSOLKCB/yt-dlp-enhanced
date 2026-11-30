@@ -1,9 +1,9 @@
 import time
-import urllib.parse
 
 from . import get_suitable_downloader
 from .fragment import FragmentFD
-from ..utils import ReExtractInfo, update_url_query, urljoin
+from ..utils import DownloadError, ReExtractInfo, update_url_query, urljoin
+from ..utils.networking import resolve_url_reference
 
 
 class DashSegmentsFD(FragmentFD):
@@ -49,10 +49,7 @@ class DashSegmentsFD(FragmentFD):
                 self._prepare_and_start_frag_download(ctx, fmt)
             ctx['start'] = real_start
 
-            extra_query = None
-            extra_param_to_segment_url = info_dict.get('extra_param_to_segment_url')
-            if extra_param_to_segment_url:
-                extra_query = urllib.parse.parse_qs(extra_param_to_segment_url)
+            extra_query = info_dict.get('extra_param_to_segment_url')
 
             fragments_to_download = self._get_fragments(fmt, ctx, extra_query)
 
@@ -82,8 +79,14 @@ class DashSegmentsFD(FragmentFD):
                 continue
             fragment_url = fragment.get('url')
             if not fragment_url:
-                assert fragment_base_url
-                fragment_url = urljoin(fragment_base_url, fragment['path'])
+                path = fragment.get('path')
+                if (isinstance(path, str) and path and isinstance(fragment_base_url, str)
+                        and fragment_base_url.startswith(('http://', 'https://'))):
+                    fragment_url = resolve_url_reference(fragment_base_url, path)
+                else:
+                    fragment_url = urljoin(fragment_base_url, path)
+            if not fragment_url:
+                raise DownloadError('DASH fragment has no resolvable locator')
             if extra_query:
                 fragment_url = update_url_query(fragment_url, extra_query)
 

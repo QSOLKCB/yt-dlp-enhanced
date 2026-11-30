@@ -36,7 +36,6 @@ from ..utils import (
     unescapeHTML,
     unified_timestamp,
     unsmuggle_url,
-    update_url,
     update_url_query,
     url_or_none,
     urlhandle_detect_ext,
@@ -583,9 +582,13 @@ class GenericIE(InfoExtractor):
     def _extra_manifest_info(self, info, manifest_url):
         fragment_query = self._configuration_arg('fragment_query', [None], casesense=True)[0]
         if fragment_query is not None:
-            info['extra_param_to_segment_url'] = (
-                urllib.parse.urlparse(fragment_query).query or fragment_query
-                or urllib.parse.urlparse(manifest_url).query or None)
+            if not fragment_query:
+                fragment_query = urllib.parse.urlsplit(manifest_url).query
+            elif (url_or_none(fragment_query) or re.match(r'[^?=&]*\?', fragment_query)
+                    or ('?' in fragment_query and fragment_query.startswith(('/', './', '../')))):
+                # A URL or ?query shorthand. A '?' inside an assigned value is query data.
+                fragment_query = urllib.parse.urlsplit(fragment_query).query
+            info['extra_param_to_segment_url'] = fragment_query or None
 
         key_query = self._configuration_arg('key_query', [None], casesense=True)[0]
         if key_query is not None:
@@ -945,10 +948,7 @@ class GenericIE(InfoExtractor):
                     video_id)
             elif re.match(r'(?i)^(?:{[^}]+})?MPD$', doc.tag):
                 info_dict['formats'], info_dict['subtitles'] = self._parse_mpd_formats_and_subtitles(
-                    doc,
-                    # Do not use yt_dlp.utils.base_url here since it will raise on file:// URLs
-                    mpd_base_url=update_url(new_url, query=None, fragment=None).rpartition('/')[0],
-                    mpd_url=url)
+                    doc, mpd_url=new_url)
                 info_dict['live_status'] = 'is_live' if doc.get('type') == 'dynamic' else None
                 self._extra_manifest_info(info_dict, url)
                 self.report_detected('DASH manifest')
