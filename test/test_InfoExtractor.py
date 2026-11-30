@@ -1238,6 +1238,21 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
         result = formats([period(0), period(1, source='p0', bandwidth=200)])
         self.assertEqual([[fragment['path'] for fragment in f['fragments']] for f in result], [['p0-1', 'p1-1']])
 
+    def test_mpd_missing_connected_alternative(self):
+        def period(idx, representations, link=''):
+            reps = ''.join(
+                f'<Representation id="{rid}"><SegmentList><SegmentURL media="{rid}{idx}"/></SegmentList></Representation>'
+                for rid in representations)
+            return (f'<Period id="p{idx}"><AdaptationSet id="1" mimeType="video/mp4">'
+                    + link + reps + '</AdaptationSet></Period>')
+
+        link = '<SupplementalProperty schemeIdUri="urn:mpeg:dash:period-connectivity:2015" value="p0"/>'
+        doc = xml.etree.ElementTree.fromstring('<MPD>' + period(0, ['a', 'b']) + period(1, ['a', 'c'], link) + '</MPD>')
+        self.assertEqual([[g['path'] for g in f['fragments']] for f in self.ie._parse_mpd_formats(doc)], [['a0', 'a1']])
+        empty = xml.etree.ElementTree.fromstring('<MPD>' + period(0, ['a']) + period(1, [], link) + '</MPD>')
+        with self.assertRaises(ExtractorError):
+            self.ie._parse_mpd_formats(empty)
+
     def test_mpd_ranged_period_continuity(self):
         def representation(rep_id, bounds, base):
             return (f'<Representation id="{rep_id}"><BaseURL>{base}</BaseURL><SegmentList>'

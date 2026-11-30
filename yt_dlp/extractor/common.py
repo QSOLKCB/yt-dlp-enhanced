@@ -2874,6 +2874,7 @@ class InfoExtractor:
         simultaneous = set()
         records = collections.defaultdict(list)
         explicit = set()
+        declared = collections.defaultdict(set)
         period_ids = collections.Counter(period.get('id') for period in periods)
 
         for idx, period in enumerate(periods):
@@ -2896,6 +2897,7 @@ class InfoExtractor:
             for lane, rep_id, sources, f in itertools.chain(available, period.get('excluded_representations', ())):
                 track = (lane[0], rep_id)
                 records[track].append((idx, lane, sources, f))
+                declared[idx, track[0]].add(track)
                 if sources:
                     explicit.add(track)
 
@@ -2904,11 +2906,18 @@ class InfoExtractor:
         unidentified = {aid for aid, _ in explicit if (aid, None) in records or (aid, '') in records}
         excluded = set()
         connected = {}
-        declared = collections.defaultdict(set)
-        for track, entries in records.items():
-            for idx, _, _, _ in entries:
-                declared[(idx, track[0])].add(track)
         period_indices = {period.get('id'): idx for idx, period in enumerate(periods)}
+        for idx, period in enumerate(periods):
+            for aid, sources in period.get('adaptation_links', ()):
+                for source in sources:
+                    prior = period_indices.get(source)
+                    if (not source or prior is None or prior >= idx or period_ids[source] != 1
+                            or period['adaptation_counts'][aid] != 1 or periods[prior]['adaptation_counts'][aid] != 1):
+                        unidentified.add(aid)
+                    else:
+                        # A source-only rendition cannot serve as a complete
+                        # alternative when this linked adaptation omits it.
+                        excluded.update(declared[prior, aid] - declared[idx, aid])
         for track in explicit:
             seen = set()
             previous = None
@@ -2923,11 +2932,6 @@ class InfoExtractor:
                 source_ids = set(sources)
                 if source_ids - seen:
                     valid = False
-                    for source in source_ids - seen:
-                        if source in period_indices and period_ids[source] == 1:
-                            alternatives = declared[period_indices[source], track[0]]
-                            if track not in alternatives:
-                                excluded.update(alternatives)
                 if f:
                     group, ranged, base = facts[id(f)]
                     config = (lane, tuple((k, v) for k, v in group[1] if k not in ('tbr', 'filesize', 'url')))
@@ -3199,6 +3203,8 @@ class InfoExtractor:
                 'subtitles': collections.defaultdict(list),
                 'representation_lanes': {},
                 'excluded_representations': [],
+                'adaptation_counts': collections.Counter(),
+                'adaptation_links': [],
             }
             start = exact_duration(period.get('start'))
             if start is None:
@@ -3231,6 +3237,9 @@ class InfoExtractor:
                     node.get('value') for node in adaptation_set.findall(_add_ns('SupplementalProperty'))
                     if node.get('schemeIdUri') in ('urn:mpeg:dash:period-connectivity:2015',
                                                    'urn:mpeg:dash:period-continuity:2015'))
+                period_entry['adaptation_counts'][lane[0]] += 1
+                if connections:
+                    period_entry['adaptation_links'].append((lane[0], connections))
                 for representation in adaptation_set.findall(_add_ns('Representation')):
                     representation_attrib = adaptation_set.attrib.copy()
                     representation_attrib.update(representation.attrib)
