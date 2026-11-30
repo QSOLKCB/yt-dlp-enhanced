@@ -19,6 +19,9 @@ import types
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree
+from fractions import Fraction
+
+from yt_dlp.utils.networking import resolve_url_reference
 
 from ..compat import compat_expanduser, urllib_req_to_req
 from ..cookies import LenientSimpleCookie
@@ -98,7 +101,6 @@ from ..utils import (
 )
 from ..utils._utils import _request_dump_filename
 from ..utils.jslib import devalue
-from ..utils.networking import resolve_url_reference
 
 
 class InfoExtractor:
@@ -2846,7 +2848,7 @@ class InfoExtractor:
         if mpd_doc is None:
             return []
 
-        # Resolve references against the effective document URL after redirects.
+        # We could have been redirected to a new url when we retrieved our mpd file.
         return self._parse_mpd_periods(mpd_doc, mpd_id, mpd_url=urlh.url)
 
     def _parse_mpd_formats(self, *args, **kwargs):
@@ -2859,22 +2861,282 @@ class InfoExtractor:
         periods = self._parse_mpd_periods(*args, **kwargs)
         return self._merge_mpd_periods(periods)
 
+    # Transport activation is a separate contribution. Tests may opt in to
+    # inspect the complete planner contract without exposing ranged formats to
+    # a downloader that cannot yet validate and stage them safely.
+    _allow_native_dash_ranges = False
+
+    @staticmethod
+    def _mpd_adaptation_id(value):
+        # AdaptationSet@id is xs:unsignedInt. Keep legacy nonnumeric names
+        # opaque; never normalize the string-valued Period and Representation IDs.
+        if value is None:
+            return None
+        lexical = value.strip(' \t\r\n')
+        if not re.fullmatch(r'[+-]?[0-9]+', lexical):
+            return value
+        digits = lexical.lstrip('+-').lstrip('0') or '0'
+        if ((lexical.startswith('-') and digits != '0') or len(digits) > 10
+                or (len(digits) == 10 and digits > '4294967295')):
+            return ('out-of-range', value)
+        return int(digits)
+
+    @staticmethod
+    def _plan_mpd_formats(periods):
+        # The period-local adaptation namespace resolves edges. The scope
+        # includes view and asset facts, which may distinguish reused IDs.
+        scopes = collections.defaultdict(list)
+        endpoints = {}
+        period_ids = collections.defaultdict(list)
+        uncertain_views = {}
+        unlocated = {}
+        for idx, period in enumerate(periods):
+            period_ids[period['id']].append(idx)
+            for scope, sources, reps in period['adaptations']:
+                members = []
+                uncertain_asset = (scope[1] is None and scope[0] not in (None, '') and not isinstance(scope[0], tuple)
+                                   and scope[2] and all(scheme and value for scheme, value in scope[2]))
+                unresolved_rids = unlocated.setdefault((idx, scope), set()) if uncertain_asset else None
+                for rid, config, f in reps:
+                    if unresolved_rids is not None and rid:
+                        unresolved_rids.add(rid)
+                        uncertain_views[scope[0], scope[2], rid] = idx
+                    address = None
+                    if f is not None:
+                        ranged = any('byte_range' in frag for frag in f.get('fragments', ()))
+                        base = None if ranged else f.get('fragment_base_url')
+                        address = ranged, base, f.get('url') if 'fragments' not in f else None
+                    members.append((rid, (config, address), f))
+                scopes[scope].append((idx, sources, members))
+                endpoint = idx, scope[0]
+                # Keep duplicates ambiguous even when their scoped facts are identical.
+                endpoints[endpoint] = NO_DEFAULT if endpoint in endpoints else scope
+
+        # Mark actual endpoints, including the source of an unresolvable
+        # relationship. A mismatched adaptation ID cannot make its plausible
+        # predecessor safe to publish on its own.
+        invalid = set()
+        invalid_endpoints = set()
+        ambiguous_sources = collections.defaultdict(set)
+        unresolved = collections.defaultdict(set)
+        edges = collections.defaultdict(lambda: collections.defaultdict(set))
+        for scope, rows in scopes.items():
+            aid = scope[0]
+            for n, (idx, sources, reps) in enumerate(rows):
+                for source in set(sources):
+                    neighbors = edges[scope][idx]
+                    prior = period_ids.get(source, ())
+                    if source and len(prior) == 1:
+                        source_idx, = prior
+                        candidate = endpoints.get((source_idx, aid))
+                        if candidate == scope:
+                            neighbors.add(source_idx)
+                            edges[scope][source_idx].add(idx)
+                        if (source_idx < idx and aid not in (None, '') and not isinstance(aid, tuple)
+                                and endpoints[idx, aid] == scope and candidate not in (None, NO_DEFAULT)
+                                and periods[idx]['id'] and len(period_ids[periods[idx]['id']]) == 1):
+                            # A named pair in the same asset locates an uncertain member.
+                            # Quarantine that component while retaining disjoint signalled tracks.
+                            if candidate[2] == scope[2] and (scope[1] is None or candidate[1] is None):
+                                unlocated.pop((idx, scope), None)
+                                unlocated.pop((source_idx, candidate), None)
+                                if candidate != scope:
+                                    invalid_endpoints.add((source_idx, aid))
+                                    invalid.add((idx, scope))
+                                    continue
+                            if candidate == scope:
+                                continue
+                        if candidate is None:
+                            unresolved[source_idx, scope[1:]].update(rid for rid, _, _ in reps)
+                        else:
+                            invalid_endpoints.add((source_idx, aid))
+                    elif source and prior:
+                        ambiguous_sources[scope].add(source)
+                    if endpoints[idx, aid] is NO_DEFAULT:
+                        invalid_endpoints.add((idx, aid))
+                    invalid.add((idx, scope))
+                    if n:
+                        # A broken edge can sever the immediately preceding
+                        # run. Do not publish that run as a complete prefix.
+                        previous_idx = rows[n - 1][0]
+                        neighbors.add(previous_idx)
+                        edges[scope][previous_idx].add(idx)
+
+        unlinked_uncertain_tracks = {(scope[0], scope[2], rid) for (_, scope), rids in unlocated.items() for rid in rids}
+        for scope, rows in scopes.items():
+            for idx, _, reps in rows:
+                if uncertain_views:
+                    for rid, _, _ in reps:
+                        track = scope[0], scope[2], rid
+                        if uncertain_views.get(track, idx) != idx:
+                            # Another period may belong to this unprovable view.
+                            uncertain_views[track] = NO_DEFAULT
+                possible = unresolved.get((idx, scope[1:]))
+                if ((idx, scope[0]) in invalid_endpoints or periods[idx]['id'] in ambiguous_sources.get(scope, ())
+                        or (possible and any(rid in possible for rid, _, _ in reps))):
+                    invalid.add((idx, scope))
+                    edges[scope].setdefault(idx, set())
+
+        keys = {}
+        rejected = bool(invalid)
+        for scope, rows in scopes.items():
+            # Collect the connected components of the declared edges before
+            # attaching any unsignalled continuations. Separate signalled
+            # components can reuse the same local identifiers.
+            graph = edges.get(scope, {})
+            owner = {}
+            for start in graph:
+                if start in owner:
+                    continue
+                stack = [start]
+                owner[start] = start
+                while stack:
+                    for neighbor in graph[stack.pop()]:
+                        if neighbor not in owner:
+                            owner[neighbor] = start
+                            stack.append(neighbor)
+            # Unlinked declarations may continue one adjacent component.
+            # A gap with no edge or asset evidence cannot extend it.
+            by_period = {idx: reps for idx, _, reps in rows}
+            identified = bool(scope[0] not in (None, '') and not isinstance(scope[0], tuple) and scope[2]
+                              and all(scheme and value for scheme, value in scope[2]))
+            roots = set(owner.values())
+            if len(roots) == 1:
+                root, = roots
+                uncertain = any((idx, scope) in invalid for idx in owner)
+
+                def descriptors(i):
+                    return {(rid, facts) for rid, facts, _ in by_period[i]}
+
+                for idx in tuple(owner):
+                    for step in (-1, 1):
+                        adjacent = idx + step
+                        while adjacent in by_period and adjacent not in owner:
+                            if not (identified or uncertain) and descriptors(adjacent) != descriptors(adjacent - step):
+                                break
+                            owner[adjacent] = root
+                            adjacent += step
+            components = collections.defaultdict(list)
+            for row in rows:
+                components[owner.get(row[0])].append(row)
+            # An excluded, unlinked member of a known asset can recur across
+            # an interlude. Its surviving same-rendition peers cannot claim
+            # completeness on either side of that unresolved membership.
+            exclusions = {rid for idx, _, reps in rows for rid, _, f in reps
+                          if identified and rid and f is None and (len(roots) <= 1 or idx not in owner)}
+            for root, component in components.items():
+                if any((idx, scope) in invalid for idx, _, _ in component):
+                    continue
+                explicit = root is not None
+                namespace_unique = scope[1] is not None and all(endpoints[idx, scope[0]] == scope for idx, _, _ in component)
+                # Addressing can distinguish competing otherwise compatible
+                # representations. A shared change of transport does not.
+                competing_addresses = set()
+                renditions = collections.defaultdict(list)
+                for idx, sources, reps in component:
+                    addresses = {}
+                    unclassified = any(media is None for _, (media, _), _ in reps)
+                    for rid, facts, f in reps:
+                        media, address = facts
+                        if unclassified or address is None or addresses.setdefault(media, address) != address:
+                            competing_addresses.add(media)
+                        renditions[rid].append((idx, sources, f, facts))
+
+                if explicit and (not namespace_unique or None in renditions or '' in renditions):
+                    rejected = True
+                    continue
+                for rid, members in renditions.items():
+                    # Every declaration participates, even if planning could
+                    # not materialize its fragments. Bitrate never identifies
+                    # a rendition. Exact media and addressing facts constrain
+                    # fallback when the declaration cannot prove continuity.
+                    unique = len({idx for idx, *_ in members}) == len(members)
+                    available = [row for row in members if row[2] is not None]
+                    associated = identified and namespace_unique and unique and bool(rid)
+                    consecutive = all(row[0] == members[0][0] + n for n, row in enumerate(members))
+                    track = scope[0], scope[2], rid
+                    possible_omission = (uncertain_views.get(track) is NO_DEFAULT
+                                         and (not explicit or track in unlinked_uncertain_tracks))
+                    if possible_omission or (associated and rid in exclusions):
+                        rejected = True
+                        continue
+                    if explicit or associated:
+                        if (len(available) != len(members)
+                                or ((explicit or consecutive) and len({facts[0] for _, _, _, facts in available}) > 1)):
+                            rejected = True
+                            continue
+                    fragmented = all(f.get('protocol') == 'http_dash_segments' for _, _, f, _ in available)
+                    if explicit:
+                        if not unique or not fragmented or len(members) != len(component):
+                            rejected = True
+                            continue
+                        # Each root named by this component must represent the
+                        # same prior run. Multiple disconnected roots cannot
+                        # become one presentation through a later reference.
+                        if any(not periods[idx]['id'] or len(period_ids[periods[idx]['id']]) != 1
+                               or (n and not sources and (idx != available[n - 1][0] + 1 or facts != available[n - 1][3]))
+                               for n, (idx, sources, _, facts) in enumerate(available)):
+                            rejected = True
+                            continue
+                    elif associated and len(members) > 1 and not fragmented and any(
+                            'fragments' not in f for _, _, f, _ in available):
+                        # A whole resource has no ordered fragment plan. Its period
+                        # still belongs to the rendition, so withhold the entire lane.
+                        rejected = True
+                        continue
+                    if explicit or (associated and consecutive and fragmented and len(members) > 1
+                                    and available[0][3][0] not in competing_addresses):
+                        for _, _, f, _ in available:
+                            keys[id(f)] = id(available[0][2])
+                        continue
+                    previous = None
+                    for idx, _, f, facts in available:
+                        if (not unique or not namespace_unique or not rid or isinstance(scope[0], tuple)
+                                or previous != (idx - 1, facts)):
+                            key = id(f)
+                        keys[id(f)] = key
+                        previous = idx, facts
+        return keys, rejected
+
     def _merge_mpd_periods(self, periods):
-        """
-        Combine all formats and subtitles from an MPD manifest into a single list,
-        by concatenate streams with similar formats.
-        """
+        """Combine compatible complete DASH rendition plans in document order."""
+        periods = list(periods)
+        keys, rejected = self._plan_mpd_formats(periods)
+        if rejected:
+            self.report_warning('Ignoring incomplete or ambiguous connected DASH representation')
+
+        def absolute_fragments(f):
+            return [({**{k: v for k, v in fragment.items() if k != 'path'},
+                      'url': urljoin(f.get('fragment_base_url'), fragment['path'])}
+                     if not fragment.get('url') else fragment)
+                    for fragment in f['fragments']]
+
+        gated_keys = {
+            keys[id(f)] for period in periods for f in period['formats']
+            if id(f) in keys and not self._allow_native_dash_ranges
+            and any('byte_range' in fragment for fragment in f.get('fragments', ()))
+        }
         formats, subtitles = {}, {}
         for period in periods:
             for f in period['formats']:
+                if id(f) not in keys:
+                    continue
+                if keys[id(f)] in gated_keys:
+                    continue
                 assert 'is_dash_periods' not in f, 'format already processed'
                 f['is_dash_periods'] = True
-                format_key = tuple(v for k, v in f.items() if k not in (
-                    ('format_id', 'fragments', 'manifest_stream_number')))
-                if format_key not in formats:
-                    formats[format_key] = f
+                key = keys[id(f)]
+                if key not in formats:
+                    formats[key] = f
                 elif 'fragments' in f:
-                    formats[format_key].setdefault('fragments', []).extend(f['fragments'])
+                    previous = formats[key]
+                    if previous.get('fragment_base_url') != f.get('fragment_base_url'):
+                        if previous.get('fragment_base_url') is not None:
+                            previous['fragments'] = absolute_fragments(previous)
+                            previous['fragment_base_url'] = None
+                        previous['fragments'].extend(absolute_fragments(f))
+                    else:
+                        previous.setdefault('fragments', []).extend(f['fragments'])
 
             if subtitles and period['subtitles']:
                 self.report_warning(bug_reports_message(
@@ -2885,7 +3147,14 @@ class InfoExtractor:
             for sub_lang, sub_info in period['subtitles'].items():
                 subtitles.setdefault(sub_lang, []).extend(sub_info)
 
+        if rejected and not formats and not subtitles:
+            raise ExtractorError('Incomplete or ambiguous DASH period connectivity', expected=True)
         return list(formats.values()), subtitles
+
+    # Keep a single generated representation within the existing 100k-media limit.
+    # The manifest-wide allowance includes initialization and inherited list copies.
+    _MPD_GENERATED_DESCRIPTOR_LIMIT = 131_072
+    _MPD_INHERITED_TIMELINE_LIMIT = 131_072
 
     def _parse_mpd_periods(self, mpd_doc, mpd_id=None, mpd_base_url='', mpd_url=None):
         """
@@ -2907,14 +3176,43 @@ class InfoExtractor:
         def is_drm_protected(element):
             return element.find(_add_ns('ContentProtection')) is not None
 
-        if mpd_base_url:
-            if not mpd_base_url.endswith('/'):
-                mpd_base_url += '/'
-        elif mpd_url:
-            mpd_base_url = resolve_url_reference(mpd_url, '.')
+        max_fragments = 100_000
+        remaining_generated = self._MPD_GENERATED_DESCRIPTOR_LIMIT
+        materialized_lists = set()
+        visited_timelines = set()
+        remaining_timeline_visits = self._MPD_INHERITED_TIMELINE_LIMIT
+
+        def reserve_descriptors(count):
+            nonlocal remaining_generated
+            if count > remaining_generated:
+                raise ExtractorError('DASH manifest exceeds the generated fragment budget', expected=True)
+            remaining_generated -= count
+
+        def template_fragments(template, bandwidth, number, runs, make_fragment):
+            for start, step, count, fragment_duration in runs:
+                for i in range(count):
+                    location = template % {'Number': number, 'Time': start + i * step, 'Bandwidth': bandwidth}
+                    yield {**make_fragment(location, None), 'duration': fragment_duration}
+                    number += 1
 
         def extract_multisegment_info(element, ms_parent_info):
             ms_info = ms_parent_info.copy()
+            segment_list = element.find(_add_ns('SegmentList'))
+            segment_template = element.find(_add_ns('SegmentTemplate'))
+            segment_base = element.find(_add_ns('SegmentBase'))
+            modes = [name for name, node in (
+                ('list', segment_list), ('template', segment_template), ('base', segment_base)) if node is not None]
+            if len(modes) > 1:
+                ms_info['invalid'] = True
+                return ms_info
+            mode = modes[0] if modes else None
+            if mode == 'base' and ms_info.get('mode') in ('list', 'template'):
+                # SegmentBase/SIDX expansion is not implemented here.
+                return {'invalid': True}
+            if mode is not None and mode != ms_info.get('mode'):
+                # An addressing-method change must not inherit a competing
+                # list, template, timeline or initialization descriptor.
+                ms_info = {'start_number': 1, 'timescale': 1, 'mode': mode}
 
             # As per [1, 5.3.9.2.2] SegmentList and SegmentTemplate share some
             # common attributes and elements.  We will only extract relevant
@@ -2923,14 +3221,19 @@ class InfoExtractor:
                 segment_timeline = source.find(_add_ns('SegmentTimeline'))
                 if segment_timeline is not None:
                     s_e = segment_timeline.findall(_add_ns('S'))
+                    if len(s_e) > max_fragments:
+                        raise ValueError('DASH timeline exceeds fragment budget')
                     if s_e:
+                        ms_info['timeline_source'] = segment_timeline
                         ms_info['total_number'] = 0
                         ms_info['s'] = []
                         for s in s_e:
                             r = int(s.get('r', 0))
+                            if int(s.attrib['d']) <= 0:
+                                raise ValueError('Invalid DASH timeline duration')
                             ms_info['total_number'] += 1 + r
                             ms_info['s'].append({
-                                't': int(s.get('t', 0)),
+                                't': int(s.get('t')) if s.get('t') is not None else None,
                                 # @d is mandatory (see [1, 5.3.9.6.2, Table 17, page 60])
                                 'd': int(s.attrib['d']),
                                 'r': r,
@@ -2941,57 +3244,232 @@ class InfoExtractor:
                 timescale = source.get('timescale')
                 if timescale:
                     ms_info['timescale'] = int(timescale)
+                if ms_info['timescale'] <= 0:
+                    raise ValueError('Invalid DASH timescale')
+                presentation_offset = source.get('presentationTimeOffset')
+                if presentation_offset is not None:
+                    ms_info['presentation_offset'] = int(presentation_offset)
                 segment_duration = source.get('duration')
-                if segment_duration:
-                    ms_info['segment_duration'] = float(segment_duration)
+                if segment_duration is not None:
+                    # XML Schema permits surrounding whitespace, plus signs and
+                    # leading zeroes for integral values. Bound lexical work first.
+                    if len(segment_duration) > 4096:
+                        raise ValueError('DASH segment duration exceeds supported precision')
+                    segment_duration = segment_duration.strip(' \t\r\n').removeprefix('+')
+                    if re.fullmatch(r'[0-9]+', segment_duration):
+                        segment_duration = segment_duration.lstrip('0') or '0'
+                    if not re.fullmatch(r'[0-9]{1,19}(?:\.[0-9]{1,19})?', segment_duration):
+                        raise ValueError('Invalid DASH segment duration')
+                    ms_info['segment_duration'] = Fraction(segment_duration)
+                    if not 0 < ms_info['segment_duration'] <= (1 << 63) - 1:
+                        raise ValueError('Invalid DASH segment duration')
 
             def extract_Initialization(source):
                 initialization = source.find(_add_ns('Initialization'))
                 if initialization is not None:
-                    ms_info['initialization_url'] = initialization.attrib['sourceURL']
+                    ms_info['initialization_url'] = initialization.get('sourceURL')
+                    ms_info['initialization_range'] = initialization.get('range')
+                    ms_info.pop('initialization', None)
 
-            segment_list = element.find(_add_ns('SegmentList'))
-            if segment_list is not None:
-                extract_common(segment_list)
-                extract_Initialization(segment_list)
-                segment_urls_e = segment_list.findall(_add_ns('SegmentURL'))
-                if segment_urls_e:
-                    ms_info['segment_urls'] = [segment.attrib['media'] for segment in segment_urls_e]
-            else:
-                segment_template = element.find(_add_ns('SegmentTemplate'))
-                if segment_template is not None:
-                    extract_common(segment_template)
-                    media = segment_template.get('media')
-                    if media:
-                        ms_info['media'] = media
-                    initialization = segment_template.get('initialization')
-                    if initialization:
-                        ms_info['initialization'] = initialization
-                    else:
-                        extract_Initialization(segment_template)
+            try:
+                if segment_list is not None:
+                    extract_common(segment_list)
+                    extract_Initialization(segment_list)
+                    segment_urls_e = segment_list.findall(_add_ns('SegmentURL'))
+                    if segment_urls_e:
+                        ms_info['list_source'] = segment_list
+                        ms_info['segment_urls'] = [
+                            (segment.get('media'), segment.get('mediaRange')) for segment in segment_urls_e]
+                else:
+                    if segment_template is not None:
+                        extract_common(segment_template)
+                        media = segment_template.get('media')
+                        if media:
+                            ms_info['media'] = media
+                        initialization = segment_template.get('initialization')
+                        if initialization:
+                            ms_info['initialization'] = initialization
+                            ms_info.pop('initialization_range', None)
+                        else:
+                            extract_Initialization(segment_template)
+            except (KeyError, ValueError, OverflowError):
+                ms_info['invalid'] = True
             return ms_info
 
-        mpd_duration = parse_duration(mpd_doc.get('mediaPresentationDuration'))
+        def exact_duration(value):
+            if value is None:
+                return None
+            # Parse XML elapsed-time components before any float conversion.
+            value = value.strip()
+            if len(value) > 128:
+                raise ExtractorError('DASH duration exceeds supported precision', expected=True)
+            match = re.fullmatch(
+                r'P(?:0+Y)?(?:0+M)?(?:([0-9]+)D)?(?:T(?:([0-9]+)H)?(?:([0-9]+)M)?'
+                r'(?:([0-9]+(?:\.[0-9]*)?|\.[0-9]+)S)?)?', value)
+            if match and any(part is not None for part in match.groups()):
+                return sum(Fraction(part or '0') * multiplier
+                           for part, multiplier in zip(match.groups(), (86400, 3600, 60, 1), strict=True))
+            parsed = parse_duration(value)
+            return Fraction(str(parsed)) if parsed is not None else None
+
+        def inherited_base(parent, element):
+            reference = (element.findtext(_add_ns('BaseURL')) or '').strip()
+            if not reference:
+                return parent
+            base, explicit = parent
+            if not explicit and reference.startswith(('?', '#')) and mpd_url:
+                base = mpd_url
+            return resolve_url_reference(base, reference), True
+
+        component_tags = {_add_ns(tag) for tag in ('Accessibility', 'Role', 'Rating', 'Viewpoint')}
+        label_tag = _add_ns('Label')
+
+        def descriptor_values(element):
+            values = collections.defaultdict(set)
+            for node in element:
+                if node.tag in component_tags or node.tag == label_tag:
+                    # Descriptor @id is a reference, independent of its scheme and value.
+                    if len(node) or any(k.startswith('{') for k in node.attrib):
+                        return None
+                    value = node.get('value'), (node.text or '').strip()
+                    values[node.tag, node.get('schemeIdUri')].add(value)
+            return {key: frozenset(items) for key, items in values.items()}
+
+        def positive_ratio(value):
+            if value and len(value) <= 4096 and (pair := re.fullmatch(r'([0-9]+):([0-9]+)', value)):
+                horizontal, vertical = map(int_or_none, pair.groups())
+                if horizontal and vertical:
+                    return Fraction(horizontal, vertical)
+            return value
+
+        def component_attributes(attrs):
+            # Keep missing fields absent for inheritance. NO_DEFAULT marks values
+            # that cannot establish continuity, including unsupported ratio magnitudes.
+            if 'lang' not in attrs and 'par' not in attrs:
+                return attrs
+            values = attrs.copy()
+            if 'lang' in attrs:
+                # xs:language inherits whitespace collapse from xs:token.
+                lang = attrs['lang'].strip(' \t\r\n') if len(attrs['lang']) <= 4096 else ''
+                values['lang'] = (lang.lower() if lang
+                                  and re.fullmatch(r'[A-Za-z]{1,8}(?:-[A-Za-z0-9]{1,8})*', lang) else NO_DEFAULT)
+            if 'par' in attrs:
+                ratio = positive_ratio(attrs['par'])
+                values['par'] = ratio if isinstance(ratio, Fraction) else NO_DEFAULT
+            return values
+
+        def component_scope(adaptation):
+            direct = descriptor_values(adaptation)
+            components = adaptation.findall(_add_ns('ContentComponent'))
+            attributes = component_attributes(adaptation.attrib)
+            display_lang = adaptation.get('lang')
+            if direct is None or NO_DEFAULT in attributes.values():
+                return None, attributes, display_lang
+            if not components:
+                return frozenset(direct.items()), attributes, display_lang
+
+            # A single component can declare the same properties at either level.
+            # A multiplex must retain the mapping from each local component to its properties.
+            multiplex = {}
+            for component in components:
+                if (component.attrib.keys() - {'id', 'contentType', 'lang', 'par'}
+                        or any(child.tag not in component_tags for child in component)):
+                    return None, attributes, display_lang
+                nested = descriptor_values(component)
+                common = component_attributes({k: v for k, v in component.attrib.items() if k != 'id'})
+                if (nested is None or NO_DEFAULT in common.values()
+                        or any(direct[k] != nested[k] for k in direct.keys() & nested.keys())
+                        or any(attributes[k] != common[k] for k in attributes.keys() & common.keys())):
+                    return None, attributes, display_lang
+                if len(components) == 1:
+                    return frozenset((direct | nested).items()), attributes | common, component.get('lang', display_lang)
+                cid = self._mpd_adaptation_id(component.get('id'))
+                if not isinstance(cid, int) or cid in multiplex:
+                    return None, attributes, display_lang
+                multiplex[cid] = frozenset(common.items()), frozenset(nested.items())
+            return (frozenset(direct.items()), frozenset(multiplex.items())), attributes, display_lang
+
+        def media_properties(element):
+            descriptors = collections.defaultdict(set)
+            for tag in ('AudioChannelConfiguration', 'FramePacking', 'EssentialProperty'):
+                for node in element.findall(_add_ns(tag)):
+                    descriptors[tag, node.get('schemeIdUri')].add(node.get('value'))
+            return {key: frozenset(values) for key, values in descriptors.items()}
+
+        if mpd_base_url:
+            if not mpd_base_url.endswith('/'):
+                mpd_base_url += '/'
+        else:
+            mpd_base_url = resolve_url_reference(mpd_url, '.') if mpd_url else ''
+        manifest_base = inherited_base((mpd_base_url, False), mpd_doc)
+        mpd_duration = exact_duration(mpd_doc.get('mediaPresentationDuration'))
         stream_numbers = collections.defaultdict(int)
-        for period_idx, period in enumerate(mpd_doc.findall(_add_ns('Period'))):
+        periods = mpd_doc.findall(_add_ns('Period'))
+        previous_end = Fraction(0)
+        parsed_periods = []
+        template_plans = []
+        for period_idx, period in enumerate(periods):
             period_entry = {
-                'id': period.get('id', f'period-{period_idx}'),
+                'id': period.get('id'),
                 'formats': [],
                 'subtitles': collections.defaultdict(list),
+                'adaptations': [],
             }
-            period_duration = parse_duration(period.get('duration')) or mpd_duration
+            start = exact_duration(period.get('start'))
+            if start is None:
+                start = previous_end
+            duration = exact_duration(period.get('duration'))
+            if duration is None and start is not None:
+                following = (exact_duration(periods[period_idx + 1].get('start'))
+                             if period_idx + 1 < len(periods) else mpd_duration)
+                if following is not None:
+                    duration = following - start
+            previous_end = start + duration if start is not None and duration is not None else None
+            try:
+                period_duration = float(duration) if duration is not None else None
+            except OverflowError as err:
+                raise ExtractorError('Unsupported DASH period duration', expected=True) from err
+            period_base = inherited_base(manifest_base, period)
             period_ms_info = extract_multisegment_info(period, {
                 'start_number': 1,
                 'timescale': 1,
             })
             for adaptation_set in period.findall(_add_ns('AdaptationSet')):
+                adaptation_base = inherited_base(period_base, adaptation_set)
                 adaption_set_ms_info = extract_multisegment_info(adaptation_set, period_ms_info)
+                scope, component_attrib, display_lang = component_scope(adaptation_set)
+                lane = (
+                    self._mpd_adaptation_id(adaptation_set.get('id')), scope,
+                    tuple((node.get('schemeIdUri'), node.get('value')) for node in period.findall(_add_ns('AssetIdentifier'))))
+                connections = tuple(
+                    node.get('value') for node in adaptation_set.findall(_add_ns('SupplementalProperty'))
+                    if node.get('schemeIdUri') in ('urn:mpeg:dash:period-connectivity:2015',
+                                                   'urn:mpeg:dash:period-continuity:2015'))
+                declarations = []
+                period_entry['adaptations'].append((lane, connections, declarations))
+                adaptation_properties = media_properties(adaptation_set)
+                inherited_properties = frozenset(adaptation_properties.items())
                 for representation in adaptation_set.findall(_add_ns('Representation')):
-                    representation_attrib = adaptation_set.attrib.copy()
-                    representation_attrib.update(representation.attrib)
+                    declarations.append((representation.get('id'), None, None))
+                    overrides = component_attributes(representation.attrib)
+                    if NO_DEFAULT in (overrides.get('lang'), overrides.get('par')):
+                        continue
+                    representation_attrib = component_attrib | overrides
                     # According to [1, 5.3.7.2, Table 9, page 41], @mimeType is mandatory
                     mime_type = representation_attrib['mimeType']
                     content_type = representation_attrib.get('contentType', mime_type.split('/')[0])
+
+                    # Keep configuration that the public format metadata cannot
+                    # express, including multi-rate audio and channel descriptors.
+                    # Representation declarations override the inherited scheme.
+                    properties = media_properties(representation)
+                    sar = positive_ratio(representation_attrib.get('sar'))
+                    configuration = (
+                        mime_type, tuple(c.strip() for c in representation_attrib.get('codecs', '').split(',')),
+                        tuple(representation_attrib.get('audioSamplingRate', '').split()),
+                        sar, representation_attrib.get('scanType'), content_type, representation_attrib.get('par'),
+                        representation_attrib.get('lang'),
+                        frozenset((adaptation_properties | properties).items()) if properties else inherited_properties)
 
                     codec_str = representation_attrib.get('codecs', '')
                     supplemental_codecs = representation_attrib.get(
@@ -3016,18 +3494,9 @@ class InfoExtractor:
                             self.report_warning(f'Unknown MIME type {mime_type} in DASH manifest')
                             continue
 
-                    base_url = mpd_base_url
-                    explicit_base = False
-                    for element in (mpd_doc, period, adaptation_set, representation):
-                        reference = (element.findtext(_add_ns('BaseURL')) or '').strip()
-                        if not reference:
-                            continue
-                        if not explicit_base and reference.startswith(('?', '#')) and mpd_url:
-                            base_url = mpd_url
-                        base_url = resolve_url_reference(base_url, reference)
-                        explicit_base = True
+                    base_url, explicit_base = inherited_base(adaptation_base, representation)
                     representation_id = representation_attrib.get('id')
-                    lang = representation_attrib.get('lang')
+                    lang = representation.get('lang', display_lang)
                     url_el = representation.find(_add_ns('BaseURL'))
                     filesize = int_or_none(url_el.attrib.get('{http://youtube.com/yt/2012/10/10}contentLength') if url_el is not None else None)
                     bandwidth = int_or_none(representation_attrib.get('bandwidth'))
@@ -3056,10 +3525,8 @@ class InfoExtractor:
                         if content_type == 'video' and (f['width'] or 0) > 0 and (f['height'] or 0) > 0:
                             with contextlib.suppress(ValueError, ZeroDivisionError, OverflowError):
                                 f['aspect_ratio'] = round(f['width'] / f['height'], 2)
-                                if sar := re.fullmatch(r'([0-9]+):([0-9]+)', representation_attrib.get('sar') or ''):
-                                    aspect_ratio = f['width'] * int(sar[1]) / (f['height'] * int(sar[2]))
-                                    if aspect_ratio > 0:
-                                        f['aspect_ratio'] = round(aspect_ratio, 2)
+                                if isinstance(sar, Fraction):
+                                    f['aspect_ratio'] = round(float(sar * f['width'] / f['height']), 2)
                     elif content_type == 'text':
                         f = {
                             'ext': mimetype2ext(mime_type),
@@ -3079,7 +3546,16 @@ class InfoExtractor:
                         }
                     if is_drm_protected(adaptation_set) or is_drm_protected(representation):
                         f['has_drm'] = True
+                    # Bind the same media facts before addressing can reject
+                    # this rendition. Even an excluded alternative can be
+                    # distinguished from a healthy, differently configured one.
+                    media = tuple((k, v) for k, v in f.items() if k not in ('format_id', 'tbr', 'filesize', 'language'))
+                    declaration = representation.get('id'), (configuration, media)
+                    declarations[-1] = (*declaration, None)
                     representation_ms_info = extract_multisegment_info(representation, adaption_set_ms_info)
+                    if representation_ms_info.get('invalid'):
+                        self.report_warning(f'Ignoring DASH representation {format_id} with malformed segment metadata')
+                        continue
 
                     def prepare_template(template_name, identifiers):
                         def replace(m):
@@ -3088,7 +3564,15 @@ class InfoExtractor:
                             if m[0] == '%':
                                 return '%%'
                             if m[0] == '$RepresentationID$':
-                                return m[0] if representation_id is None else representation_id.replace('%', '%%')
+                                if representation.get('id') is None:
+                                    raise ValueError('Missing DASH template representation ID')
+                                return representation.get('id').replace('%', '%%')
+                            if m[1] == 'Bandwidth' and bandwidth is None:
+                                raise ValueError('Missing DASH template bandwidth')
+                            if m[2]:
+                                spec = re.fullmatch(r'(?:0([0-9]{1,2}))?[diouxX]', m[2])
+                                if not spec or int(spec[1] or 0) > 64:
+                                    raise ValueError('Unsupported DASH template format')
                             return f'%({m[1]}){m[2] or "d"}'
 
                         return re.sub(
@@ -3098,70 +3582,137 @@ class InfoExtractor:
                     # @initialization is a regular template like @media one
                     # so it should be handled just the same way (see
                     # https://github.com/ytdl-org/youtube-dl/issues/11605)
-                    if 'initialization' in representation_ms_info:
-                        initialization_template = prepare_template(
-                            'initialization',
-                            # As per [1, 5.3.9.4.2, Table 15, page 54] $Number$ and
-                            # $Time$ shall not be included for @initialization thus
-                            # only $Bandwidth$ remains
-                            ('Bandwidth', ))
-                        representation_ms_info['initialization_url'] = initialization_template % {
-                            'Bandwidth': bandwidth,
-                        }
+                    try:
+                        if 'initialization' in representation_ms_info:
+                            template = prepare_template('initialization', ('Bandwidth',))
+                            representation_ms_info['initialization_url'] = template % {'Bandwidth': bandwidth}
+                        if 'media' in representation_ms_info:
+                            media_template = prepare_template('media', ('Number', 'Bandwidth', 'Time'))
+                    except (TypeError, ValueError):
+                        self.report_warning(f'Ignoring DASH representation {format_id} with invalid template')
+                        continue
 
                     def location_key(location):
                         return 'url' if re.match(r'https?://', location) else 'path'
 
+                    def parse_byte_range(value):
+                        if not re.fullmatch(r'[0-9]+-[0-9]+', value):
+                            raise ValueError('Invalid DASH byte range')
+                        start, end = map(int, value.split('-'))
+                        if start > end:
+                            raise ValueError('Reversed DASH byte range')
+                        # MPD bounds are inclusive; fragment bounds are exclusive.
+                        return {'start': start, 'end': end + 1}
+
+                    # The first expansion of explicit SegmentURL entries is linear
+                    # in the XML input. Inheriting the list into further renditions
+                    # multiplies it, so charge every additional materialization.
+                    initialization_count = int('initialization_url' in representation_ms_info)
+                    if 'segment_urls' in representation_ms_info:
+                        source = representation_ms_info['list_source']
+                        copies = len(representation_ms_info['segment_urls']) if source in materialized_lists else 0
+                        reserve_descriptors(copies + initialization_count)
+                        materialized_lists.add(source)
+                    try:
+                        implicit_url = base_url if explicit_base else mpd_url or base_url
+                        segment_urls = [
+                            ((url or '').strip() or implicit_url, parse_byte_range(byte_range) if byte_range is not None else None)
+                            for url, byte_range in representation_ms_info.get('segment_urls', [])]
+                        initialization_range = representation_ms_info.get('initialization_range')
+                        if initialization_range is not None:
+                            initialization_range = parse_byte_range(initialization_range)
+                        if any(not url for url, _ in segment_urls) or (
+                                'initialization_url' in representation_ms_info
+                                and not (representation_ms_info['initialization_url'] or implicit_url)):
+                            raise ValueError('Missing DASH fragment locator')
+                    except ValueError:
+                        self.report_warning(f'Ignoring DASH representation {format_id} with invalid byte range or locator')
+                        continue
+
+                    # Generated plans retain this resolver until every period has
+                    # passed the aggregate budget, so bind the representation's bases.
+                    def make_fragment(location, byte_range, implicit_url=implicit_url, base_url=base_url):
+                        location = location.strip() or implicit_url
+                        path = urllib.parse.urlsplit(location).path
+                        if location.startswith(('?', '#')):
+                            location = resolve_url_reference(implicit_url, location)
+                        elif (location.startswith('//') or ';' in path or '//' in path
+                              or '//' in urllib.parse.urlsplit(base_url).path):
+                            location = resolve_url_reference(base_url, location)
+                        fragment = {location_key(location): location}
+                        if byte_range is not None:
+                            fragment['byte_range'] = byte_range
+                        return fragment
+
+                    def timeline_count(timeline, idx, segment_time, remaining=None):
+                        s = timeline[idx]
+                        if s['d'] <= 0 or s['r'] < -1:
+                            return 0
+                        if s['r'] >= 0:
+                            return s['r'] + 1
+                        if idx + 1 < len(timeline):
+                            boundary = timeline[idx + 1]['t']
+                            return math.ceil(Fraction(boundary - segment_time, s['d'])) if boundary is not None else 0
+                        if duration is not None:
+                            end = (duration * representation_ms_info['timescale']
+                                   + representation_ms_info.get('presentation_offset', 0))
+                            return math.ceil((end - segment_time) / s['d'])
+                        return remaining or 0
+
+                    if representation_ms_info.get('mode') == 'list' and not segment_urls:
+                        self.report_warning(f'Ignoring DASH representation {format_id} without media segments')
+                        continue
+
+                    # Invalid inherited timelines can consume planning work
+                    # without yielding a single descriptor. Reserve a full pass
+                    # before scanning, including passes that stop at an error.
+                    if 's' in representation_ms_info:
+                        source = representation_ms_info['timeline_source']
+                        if source in visited_timelines:
+                            remaining_timeline_visits -= len(representation_ms_info['s'])
+                            if remaining_timeline_visits < 0:
+                                raise ExtractorError('DASH manifest exceeds the inherited timeline scan budget', expected=True)
+                        visited_timelines.add(source)
+
+                    template_plan = None
                     if 'segment_urls' not in representation_ms_info and 'media' in representation_ms_info:
-
-                        media_template = prepare_template('media', ('Number', 'Bandwidth', 'Time'))
-                        media_location_key = location_key(media_template)
-
                         # As per [1, 5.3.9.4.4, Table 16, page 55] $Number$ and $Time$
                         # can't be used at the same time
                         if '%(Number' in media_template and 's' not in representation_ms_info:
                             segment_duration = None
                             if 'total_number' not in representation_ms_info and 'segment_duration' in representation_ms_info:
                                 segment_duration = float_or_none(representation_ms_info['segment_duration'], representation_ms_info['timescale'])
-                                representation_ms_info['total_number'] = math.ceil(float_or_none(period_duration, segment_duration, default=0))
-                            representation_ms_info['fragments'] = [{
-                                media_location_key: media_template % {
-                                    'Number': segment_number,
-                                    'Bandwidth': bandwidth,
-                                },
-                                'duration': segment_duration,
-                            } for segment_number in range(
-                                representation_ms_info['start_number'],
-                                representation_ms_info['total_number'] + representation_ms_info['start_number'])]
+                                exact_period = duration if duration is not None else Fraction(str(period_duration or 0))
+                                representation_ms_info['total_number'] = math.ceil(
+                                    exact_period * representation_ms_info['timescale'] / representation_ms_info['segment_duration'])
+                            if not 0 < representation_ms_info.get('total_number', 0) <= max_fragments:
+                                self.report_warning(f'Ignoring DASH representation {format_id} with invalid or over-budget segment count')
+                                continue
+                            total = representation_ms_info['total_number']
+                            runs = [(0, 1, total, segment_duration)]
                         else:
                             # $Number*$ or $Time$ in media template with S list available
                             # Example $Number*$: http://www.svtplay.se/klipp/9023742/stopptid-om-bjorn-borg
-                            representation_ms_info['fragments'] = []
                             segment_time = 0
-                            segment_d = None
-                            segment_number = representation_ms_info['start_number']
-
-                            def add_segment_url():
-                                segment_url = media_template % {
-                                    'Time': segment_time,
-                                    'Bandwidth': bandwidth,
-                                    'Number': segment_number,
-                                }
-                                representation_ms_info['fragments'].append({
-                                    media_location_key: segment_url,
-                                    'duration': float_or_none(segment_d, representation_ms_info['timescale']),
-                                })
-
-                            for s in representation_ms_info['s']:
-                                segment_time = s.get('t') or segment_time
-                                segment_d = s['d']
-                                add_segment_url()
-                                segment_number += 1
-                                for _ in range(s.get('r', 0)):
-                                    segment_time += segment_d
-                                    add_segment_url()
-                                    segment_number += 1
-                                segment_time += segment_d
+                            timeline = representation_ms_info.get('s') or []
+                            runs = []
+                            total = 0
+                            for idx, s in enumerate(timeline):
+                                if s['t'] is not None:
+                                    segment_time = s['t']
+                                count = timeline_count(timeline, idx, segment_time)
+                                if not 0 < count <= max_fragments - total:
+                                    break
+                                runs.append((segment_time, s['d'], count, float_or_none(s['d'], representation_ms_info['timescale'])))
+                                total += count
+                                segment_time += count * s['d']
+                            if not runs or len(runs) != len(timeline):
+                                self.report_warning(f'Ignoring DASH representation {format_id} with unbounded or invalid timeline')
+                                continue
+                        reserve_descriptors(total + initialization_count)
+                        template_plan = template_fragments(
+                            media_template, bandwidth, representation_ms_info['start_number'], runs, make_fragment)
+                        representation_ms_info['fragments'] = []
                     elif 'segment_urls' in representation_ms_info and 's' in representation_ms_info:
                         # No media template,
                         # e.g. https://www.youtube.com/watch?v=iXZV5uAYMJI
@@ -3169,15 +3720,29 @@ class InfoExtractor:
                         fragments = []
                         segment_index = 0
                         timescale = representation_ms_info['timescale']
-                        for s in representation_ms_info['s']:
-                            duration = float_or_none(s['d'], timescale)
-                            for _ in range(s.get('r', 0) + 1):
-                                segment_uri = representation_ms_info['segment_urls'][segment_index]
+                        timeline = representation_ms_info['s']
+                        segment_time = 0
+                        invalid_timeline = False
+                        for idx, s in enumerate(timeline):
+                            if s['t'] is not None:
+                                segment_time = s['t']
+                            segment_duration = float_or_none(s['d'], timescale)
+                            remaining = len(segment_urls) - segment_index
+                            count = timeline_count(timeline, idx, segment_time, remaining)
+                            if not 0 < count <= remaining or s['d'] <= 0:
+                                invalid_timeline = True
+                                break
+                            for _ in range(count):
+                                segment_uri, byte_range = segment_urls[segment_index]
                                 fragments.append({
-                                    location_key(segment_uri): segment_uri,
-                                    'duration': duration,
+                                    **make_fragment(segment_uri, byte_range),
+                                    'duration': segment_duration,
                                 })
                                 segment_index += 1
+                            segment_time += count * s['d']
+                        if invalid_timeline or segment_index != len(segment_urls):
+                            self.report_warning(f'Ignoring DASH representation {format_id} with inconsistent SegmentTimeline')
+                            continue
                         representation_ms_info['fragments'] = fragments
                     elif 'segment_urls' in representation_ms_info:
                         # Segment URLs with no SegmentTimeline
@@ -3187,10 +3752,8 @@ class InfoExtractor:
                         segment_duration = float_or_none(
                             representation_ms_info['segment_duration'],
                             representation_ms_info['timescale']) if 'segment_duration' in representation_ms_info else None
-                        for segment_url in representation_ms_info['segment_urls']:
-                            fragment = {
-                                location_key(segment_url): segment_url,
-                            }
+                        for segment_url, byte_range in segment_urls:
+                            fragment = make_fragment(segment_url, byte_range)
                             if segment_duration:
                                 fragment['duration'] = segment_duration
                             fragments.append(fragment)
@@ -3208,12 +3771,22 @@ class InfoExtractor:
                             'protocol': 'mhtml' if mime_type in ('image/avif', 'image/jpeg') else 'http_dash_segments',
                         })
                         if 'initialization_url' in representation_ms_info:
-                            initialization_url = representation_ms_info['initialization_url']
+                            initialization_url = representation_ms_info['initialization_url'] or implicit_url
                             if not f.get('url'):
                                 f['url'] = initialization_url
-                            f['fragments'].append({location_key(initialization_url): initialization_url})
+                            f['fragments'].append(make_fragment(initialization_url, initialization_range))
                         f['fragments'].extend(representation_ms_info['fragments'])
+                        if f['protocol'] == 'mhtml' and any('byte_range' in frag for frag in f['fragments']):
+                            self.report_warning(f'Ignoring ranged DASH storyboard {format_id}: byte ranges are unsupported by MHTML')
+                            continue
+                        if template_plan is not None:
+                            template_plans.append((f['fragments'], template_plan))
+                            if not period_duration:
+                                period_duration = try_get(runs, lambda rs: sum(count * d for _, _, count, d in rs), float)
                         if not period_duration:
+                            # Retain the legacy template-duration fallback.
+                            # Explicit SegmentList bounds use the independent
+                            # exact period duration calculated above.
                             period_duration = try_get(
                                 representation_ms_info,
                                 lambda r: sum(frag['duration'] for frag in r['fragments']), float)
@@ -3223,10 +3796,18 @@ class InfoExtractor:
                     if content_type in ('video', 'audio', 'image/avif', 'image/jpeg'):
                         f['manifest_stream_number'] = stream_numbers[f['url']]
                         stream_numbers[f['url']] += 1
+                        declarations[-1] = (*declaration, f)
                         period_entry['formats'].append(f)
                     elif content_type == 'text':
+                        declarations.pop()
                         period_entry['subtitles'][lang or 'und'].append(f)
-            yield period_entry
+            parsed_periods.append(period_entry)
+
+        # Direct period consumers and the ordinary merger receive fully realized
+        # fragment lists. An over-budget manifest never exposes a prefix to either.
+        for fragments, plan in template_plans:
+            fragments.extend(plan)
+        yield from parsed_periods
 
     def _extract_ism_formats(self, *args, **kwargs):
         fmts, subs = self._extract_ism_formats_and_subtitles(*args, **kwargs)
