@@ -2872,6 +2872,7 @@ class InfoExtractor:
         # Decide whether a metadata group is ambiguous across the entire
         # manifest, not separately in each period. A transient alternative
         # must not change the key of an already connected representation.
+
         def metadata_key(f, period):
             exclude = {'format_id', 'fragments', 'manifest_stream_number', 'is_dash_periods'}
             ranged = f.get('protocol') == 'http_dash_segments' and any(
