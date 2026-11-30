@@ -42,6 +42,23 @@ import curl_cffi.requests
 from curl_cffi.const import CurlECode, CurlOpt
 
 
+class CurlCFFISession(curl_cffi.requests.Session):
+    def _parse_response(self, curl, buffer, header_buffer, *args, **kwargs):
+        response = super()._parse_response(curl, buffer, header_buffer, *args, **kwargs)
+        # Older supported bindings discard intermediate Location headers from
+        # the public response. Retain only the fact needed to check redirects.
+        response.unverified_query_redirect = False
+        if response.redirect_count and len(getattr(response, 'history', ()) or ()) != response.redirect_count:
+            for line in header_buffer.getvalue().splitlines():
+                name, _, value = line.partition(b':')
+                if name.lower() == b'location':
+                    target = value.strip().decode('latin-1')
+                    if has_empty_query(target) or target.startswith('#'):
+                        response.unverified_query_redirect = True
+                        break
+        return response
+
+
 class CurlCFFIResponseReader(io.IOBase):
     def __init__(self, response: curl_cffi.requests.Response):
         self._response = response
@@ -241,7 +258,7 @@ class CurlCFFIRH(ImpersonateRequestHandler, InstanceStoreMixin):
     }
 
     def _create_instance(self, cookiejar=None):
-        return curl_cffi.requests.Session(cookies=cookiejar)
+        return CurlCFFISession(cookies=cookiejar)
 
     def _check_extensions(self, extensions):
         super()._check_extensions(extensions)
@@ -351,16 +368,20 @@ class CurlCFFIRH(ImpersonateRequestHandler, InstanceStoreMixin):
 
         response = CurlCFFIResponseAdapter(curl_response)
 
-        # libcurl can drop the delimiter when following Location even when
-        # the same target works as a direct request. Validate each reported hop.
-        history = getattr(curl_response, 'history', None) or []
-        for previous, following in zip(history, [*history[1:], curl_response]):
-            if has_empty_query(previous.headers.get('Location', '')) and not has_empty_query(following.url):
-                response.close()
-                raise RequestError('curl_cffi could not preserve an empty query in a redirect')
-
         if not 200 <= response.status < 300:
             raise HTTPError(response, redirect_loop=max_redirects_exceeded)
+
+        # libcurl can drop the delimiter when following Location even when
+        # the same target works as a direct request. Validate each reported hop.
+        history = getattr(curl_response, 'history', ()) or ()
+        invalid_query = curl_response.unverified_query_redirect
+        for previous, following in itertools.pairwise((*history, curl_response)):
+            location = previous.headers.get('Location', '')
+            if has_empty_query(location) or (location.startswith('#') and has_empty_query(previous.url)):
+                invalid_query |= not has_empty_query(following.url)
+        if invalid_query:
+            response.close()
+            raise RequestError('curl_cffi could not preserve an empty query in a redirect')
 
         return response
 

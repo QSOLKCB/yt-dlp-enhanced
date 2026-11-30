@@ -1247,6 +1247,22 @@ class TestCurlCFFIRequestHandler(TestRequestHandlerBase):
 
             assert exc_info.type is expected
 
+    def test_empty_query_without_redirect_history(self, handler, monkeypatch):
+        # Older supported curl_cffi versions only expose the final response.
+        parse = curl_cffi.requests.Session._parse_response
+
+        def without_history(*args, **kwargs):
+            response = parse(*args, **kwargs)
+            response.history = []
+            return response
+
+        monkeypatch.setattr(curl_cffi.requests.Session, '_parse_response', without_history)
+        with handler() as rh:
+            with pytest.raises(RequestError, match='preserve an empty query'):
+                validate_and_send(rh, Request(f'http://127.0.0.1:{self.http_port}/to_empty_query'))
+            with validate_and_send(rh, Request(f'http://127.0.0.1:{self.http_port}/redirect_301')) as response:
+                assert response.status == 200
+
     def test_response_reader(self, handler):
         class FakeResponse:
             def __init__(self, raise_error=False):
