@@ -3073,6 +3073,12 @@ class InfoExtractor:
                                for n, (idx, sources, _, facts) in enumerate(available)):
                             rejected = True
                             continue
+                    elif associated and len(members) > 1 and not fragmented and any(
+                            'fragments' not in f for _, _, f, _ in available):
+                        # A whole resource has no ordered fragment plan. Its period
+                        # still belongs to the rendition, so withhold the entire lane.
+                        rejected = True
+                        continue
                     if explicit or (associated and consecutive and fragmented and len(members) > 1
                                     and available[0][3][0] not in competing_addresses):
                         for _, _, f, _ in available:

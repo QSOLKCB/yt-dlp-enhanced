@@ -1409,6 +1409,33 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
                     with self.assertRaises(ExtractorError):
                         self.ie._parse_mpd_formats(doc)
 
+    def test_mpd_associated_whole_resource(self):
+        def period(idx, mode, explicit):
+            link = (f'<SupplementalProperty schemeIdUri="urn:mpeg:dash:period-connectivity:2015" value="p{idx - 1}"/>'
+                    if idx and explicit else '')
+            bounds = ' mediaRange="0-0"' if mode == 'range' else ''
+            address = {
+                'direct': f'<BaseURL>p{idx}.mp4</BaseURL><SegmentBase/>',
+                'excluded': '<SegmentTemplate media="s-$Number$" duration="1" timescale="100001"/>',
+            }.get(mode, f'<SegmentList><SegmentURL media="p{idx}.mp4"{bounds}/></SegmentList>')
+            independent = ('<AdaptationSet id="2" mimeType="video/mp4"><Representation id="other">'
+                           '<BaseURL>independent.mp4</BaseURL></Representation></AdaptationSet>' if idx == 0 else '')
+            return (f'<Period id="p{idx}" duration="PT1S"><AssetIdentifier schemeIdUri="asset" value="show"/>'
+                    f'<AdaptationSet id="1" mimeType="video/mp4">{link}<Representation id="v">{address}'
+                    f'</Representation></AdaptationSet>{independent}</Period>')
+
+        for modes in (('range', 'range'), ('range', 'list'), ('range', 'direct'), ('direct', 'range'),
+                      ('direct', 'direct'), ('range', 'direct', 'list'), ('direct', 'excluded', 'range')):
+            for explicit in (True, False):
+                with self.subTest(modes=modes, explicit=explicit):
+                    mpd = xml.etree.ElementTree.fromstring('<MPD>' + ''.join(
+                        period(idx, mode, explicit) for idx, mode in enumerate(modes)) + '</MPD>')
+                    formats = self.ie._parse_mpd_formats(mpd, mpd_url='https://example.com/show.mpd')
+                    self.assertEqual([f['format_id'] for f in formats], ['other'] if 'direct' in modes else ['v', 'other'])
+                    self.assertEqual(formats[-1]['url'], 'https://example.com/independent.mp4')
+                    if 'direct' not in modes:
+                        self.assertEqual([f['path'] for f in formats[0]['fragments']], ['p0.mp4', 'p1.mp4'])
+
     def test_mpd_missing_connected_alternative(self):
         def period(idx, representations, link=''):
             reps = ''.join(
