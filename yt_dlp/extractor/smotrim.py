@@ -2,7 +2,6 @@ import re
 
 from .common import InfoExtractor
 from ..utils import (
-    ExtractorError,
     clean_html,
     determine_ext,
     extract_attributes,
@@ -10,13 +9,13 @@ from ..utils import (
     parse_iso8601,
     str_or_none,
     unescapeHTML,
-    unified_strdate,
     url_or_none,
     urljoin,
 )
 from ..utils.traversal import (
     find_element,
     find_elements,
+    require,
     traverse_obj,
 )
 
@@ -26,10 +25,16 @@ class SmotrimBaseIE(InfoExtractor):
     _GEO_BYPASS = False
     _GEO_COUNTRIES = ['RU']
 
+    def _entries(self, years, playlist_id):
+        for year in years:
+            year_page = self._download_webpage(
+                f'{self._BASE_URL}/brand/{playlist_id}/year-{year}', playlist_id)
+            for link in self._extract_episode_links(year_page):
+                yield self.url_result(urljoin(self._BASE_URL, link))
+
     def _extract_from_smotrim_api(self, typ, item_id):
-        data = self._download_json(
-            f'https://player-api.smotrim.ru/api/v1/{typ}/{item_id}', item_id)
-        media = traverse_obj(data, 'data')
+        media = self._download_json(
+            f'https://player-api.smotrim.ru/api/v1/{typ}/{item_id}', item_id)['data']
         if traverse_obj(media, ('locked', {bool})):
             self.raise_login_required()
         if error_msg := traverse_obj(media, ('errors', {clean_html})):
@@ -38,17 +43,15 @@ class SmotrimBaseIE(InfoExtractor):
         webpage_url = f'{self._BASE_URL}/{typ}/{item_id}'
         webpage = self._download_webpage(webpage_url, item_id)
         common = {
-            'thumbnail': self._html_search_meta(
-                ['og:image', 'twitter:image'], webpage, default=None),
+            'thumbnail': self._html_search_meta(['og:image', 'twitter:image'], webpage, default=None),
             **traverse_obj(media, {
-                'id': ('publicId', {str_or_none}, filter),
+                'id': ('publicId', {str_or_none}),
                 'title': ('episode', 'title', {clean_html}, filter),
                 'season_number': ('episode', 'season', 'number', {int_or_none}),
                 'series': ('brand', 'title', {clean_html}, filter),
-                'series_id': ('brand', 'id', {str_or_none}, filter),
+                'series_id': ('brand', 'id', {str_or_none}),
                 'duration': ('duration', {int_or_none}),
                 'timestamp': ('episode', 'airDate', {parse_iso8601}),
-                'upload_date': ('episode', 'airDate', {unified_strdate}),
             }),
         }
 
@@ -72,6 +75,7 @@ class SmotrimBaseIE(InfoExtractor):
             }
         elif typ == 'channel':
             formats, subtitles = [], {}
+            # TODO: Are there cases where there is no m3u8_url?
             if m3u8_url := traverse_obj(media, ('streams', 'm3u8', {url_or_none})):
                 formats, subtitles = self._extract_m3u8_formats_and_subtitles(
                     m3u8_url, item_id, 'mp4', m3u8_id='hls', live=True, fatal=False)
@@ -306,16 +310,9 @@ class SmotrimLiveIE(SmotrimBaseIE):
                 channel_map = self._download_json(
                     'https://player.smotrim.ru/uuid_channel_map.json', display_id)
 
-                channel_id = None
-                for channel in channel_map:
-                    if channel.get('UUID') == display_id:
-                        channel_id = channel.get('CHANNEL_ID')
-                        break
-
-                if channel_id is None:
-                    raise ExtractorError('Unable to find channel ID', video_id=display_id)
-
-                video_id = str(channel_id)
+                video_id = traverse_obj(channel_map, (
+                    lambda _, v: v['UUID'] == display_id, 'CHANNEL_ID',
+                    {str_or_none}, any, {require('channel ID')}))
                 typ = 'channel'
 
         return {
@@ -350,7 +347,7 @@ class SmotrimPlaylistIE(SmotrimBaseIE):
         'url': 'https://smotrim.ru/brand/68880',
         'info_dict': {
             'id': '68880',
-            'title': 'Весёлый колобок',
+            'title': 'Веселый колобок',
         },
         'playlist_mincount': 156,
         'params': {'skip_download': True},
@@ -366,34 +363,61 @@ class SmotrimPlaylistIE(SmotrimBaseIE):
 
     def _fetch_page(self, endpoint, key, playlist_id, page):
         page += 1
-        query = {key: playlist_id, 'limit': self._PAGE_SIZE, 'page': page}
-        items = self._download_json(f'{self._BASE_URL}/api/{endpoint}', playlist_id, query=query)
+        items = self._download_json(
+            f'{self._BASE_URL}/api/{endpoint}', playlist_id,
+            f'Downloading page {page}', query={
+                key: playlist_id,
+                'limit': self._PAGE_SIZE,
+                'page': page,
+            })
 
-        for link in traverse_obj(items, ('contents', -1, 'list', ..., 'link', {str})):
-            yield self.url_result(urljoin(self._BASE_URL, link))
+        return [
+            self.url_result(urljoin(self._BASE_URL, link))
+            for link in traverse_obj(items, ('contents', -1, 'list', ..., 'link', {str}))
+        ]
 
     def _extract_episode_links(self, webpage):
-        return traverse_obj(webpage, (
+        links = traverse_obj(webpage, (
             {find_elements(attr='href', value=r'/(?:video|audio)/\d+', tag='a', html=True, regex=True)},
             ...,
             {extract_attributes},
             'href',
         ))
+        if not links:
+            # Fallback for Nuxt SSR pages where episode IDs live in serialized state/data
+            links = [
+                f'/video/{m}'
+                for m in re.findall(r'"publicId"\s*:\s*"?(\d+)"?|/video/(\d+)', webpage)
+                for m in (m if isinstance(m, str) else next((x for x in m if x), None),)
+                if m
+            ]
+        # Preserve order while deduplicating
+        return list(dict.fromkeys(links))
 
     def _real_extract(self, url):
-        _, playlist_id, season = self._match_valid_url(url).group('type', 'id', 'season')
+        playlist_id, season = self._match_valid_url(url).group('id', 'season')
 
         webpage = self._download_webpage(url, playlist_id)
-        playlist_title = traverse_obj(webpage, (
-            {find_element(cls='header__title_title')}, {clean_html},
-        )) or self._html_search_meta(['og:title', 'twitter:title'], webpage, default=None)
+        playlist_title = (
+            traverse_obj(webpage, ({find_element(cls='header__title_title')}, {clean_html}))
+            or self._html_search_meta(['og:title', 'twitter:title'], webpage, default=None)
+        )
+        if playlist_title:
+            playlist_title = re.sub(
+                r'^(?:Шоу|Сериал|Радиопрограмма|Подкаст)\s+', '', playlist_title)
+            playlist_title = re.sub(
+                r'\s*(?:\d+\s*сезон\s*\(\d{4}\)\s*)?(?:—\s*)?(?:смотреть|слушать)[\s\S]*$',
+                '', playlist_title).strip()
 
         if season:
-            links = self._extract_episode_links(webpage)
-            season_title = traverse_obj(webpage, ({find_element(cls='header__title_subtitle')}, {clean_html}))
-            entries = (self.url_result(urljoin(self._BASE_URL, link)) for link in links)
-
-            return self.playlist_result(entries, playlist_id, playlist_title, season=season_title)
+            season_title = (
+                traverse_obj(webpage, ({find_element(cls='header__title_subtitle')}, {clean_html}))
+                or (re.search(r'«[^»]+»\s*\(([^,)]+,\s*\d{4})\)', webpage) and None)
+                or traverse_obj(re.search(r'(Сезон\s+\d+)', webpage), (1, {str_or_none}))
+            )
+            return self.playlist_from_matches(
+                self._extract_episode_links(webpage), playlist_id, playlist_title,
+                getter=lambda link: urljoin(self._BASE_URL, link), season=season_title)
 
         years = traverse_obj(webpage, (
             {find_elements(cls='brand-episodes__badge')},
@@ -404,18 +428,9 @@ class SmotrimPlaylistIE(SmotrimBaseIE):
         ))
 
         if years:
-            entries = []
-            for year in years:
-                year_page = self._download_webpage(f'{self._BASE_URL}/brand/{playlist_id}/year-{year}', playlist_id)
-                for link in self._extract_episode_links(year_page):
-                    entries.append(self.url_result(urljoin(self._BASE_URL, link)))
+            return self.playlist_result(
+                self._entries(years, playlist_id), playlist_id, playlist_title)
 
-            return self.playlist_result(entries, playlist_id, playlist_title)
-
-        # if 'years' is false, it's probably a podcast page, which isn't separated by year
-        links = self._extract_episode_links(webpage)
-        entries = []
-        for link in links:
-            entries.append(self.url_result(urljoin(self._BASE_URL, link)))
-
-        return self.playlist_result(entries, playlist_id, playlist_title)
+        return self.playlist_from_matches(
+            self._extract_episode_links(webpage), playlist_id, playlist_title,
+            getter=lambda link: urljoin(self._BASE_URL, link))
