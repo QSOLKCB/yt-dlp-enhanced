@@ -8,7 +8,7 @@ import re
 import warnings
 
 from ..dependencies import brotli, requests, urllib3
-from ..utils import bug_reports_message, int_or_none
+from ..utils import bug_reports_message, has_empty_query, int_or_none
 from ..utils.networking import normalize_url, select_proxy
 
 if requests is None:
@@ -56,6 +56,7 @@ from .exceptions import (
     RequestError,
     SSLError,
     TransportError,
+    UnsupportedRequest,
 )
 from ..socks import ProxyError as SocksProxyError
 
@@ -204,6 +205,13 @@ class RequestsSession(requests.sessions.Session):
     Ensure unified redirect method handling with our urllib redirect handler.
     """
 
+    def get_redirect_target(self, response):
+        target = super().get_redirect_target(response)
+        if target and has_empty_query(target):
+            response.close()
+            raise RequestError('Requests cannot preserve an empty query in a redirect')
+        return target
+
     def rebuild_method(self, prepared_request, response):
         new_method = get_redirect_method(prepared_request.method, response.status_code)
 
@@ -292,6 +300,11 @@ class RequestsRH(RequestHandler, InstanceStoreMixin):
         # See: https://github.com/yt-dlp/yt-dlp/issues/8922
         logging.getLogger('urllib3').removeHandler(self.__logging_handler)
 
+    def _check_url_scheme(self, request):
+        super()._check_url_scheme(request)
+        if has_empty_query(request.url):
+            raise UnsupportedRequest('Requests cannot preserve an empty query')
+
     def _check_extensions(self, extensions):
         super()._check_extensions(extensions)
         extensions.pop('cookiejar', None)
@@ -319,6 +332,7 @@ class RequestsRH(RequestHandler, InstanceStoreMixin):
         headers.setdefault('Connection', 'keep-alive')
 
     def _send(self, request):
+        self._check_url_scheme(request)
 
         headers = self._get_headers(request)
         max_redirects_exceeded = False

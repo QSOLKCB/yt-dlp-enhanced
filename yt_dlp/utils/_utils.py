@@ -754,16 +754,30 @@ def sanitize_url(url, *, scheme='http'):
     return url
 
 
+def has_empty_query(url):
+    return '?' in url and url.partition('#')[0].partition('?')[1:] == ('?', '')
+
+
+def preserve_empty_query(url, reference, base=''):
+    # Python's parsed URL tuples use the same value for absent and empty queries.
+    # A fragment-only reference inherits the base query (RFC 3986 section 5.2).
+    if has_empty_query(reference) or (
+            not reference.partition('#')[0] and has_empty_query(base)):
+        target, delimiter, fragment = url.partition('#')
+        return target.partition('?')[0] + '?' + delimiter + fragment
+    return url
+
+
 def extract_basic_auth(url):
     parts = urllib.parse.urlsplit(url)
     if parts.username is None:
         return url, None
-    url = urllib.parse.urlunsplit(parts._replace(netloc=(
+    stripped = urllib.parse.urlunsplit(parts._replace(netloc=(
         parts.hostname if parts.port is None
         else f'{parts.hostname}:{parts.port}')))
     auth_payload = base64.b64encode(
         ('{}:{}'.format(parts.username, parts.password or '')).encode())
-    return url, f'Basic {auth_payload.decode()}'
+    return preserve_empty_query(stripped, url), f'Basic {auth_payload.decode()}'
 
 
 def expand_path(s):
@@ -2019,7 +2033,7 @@ def urljoin(base, path):
     if not isinstance(base, str) or not re.match(
             r'^(?:https?:)?//', base):
         return None
-    return urllib.parse.urljoin(base, path)
+    return preserve_empty_query(urllib.parse.urljoin(base, path), path, base)
 
 
 @partial_application

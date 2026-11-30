@@ -41,7 +41,7 @@ from .exceptions import (
 )
 from ..dependencies import brotli
 from ..socks import ProxyError as SocksProxyError
-from ..utils import update_url_query
+from ..utils import preserve_empty_query, update_url_query
 from ..utils.networking import normalize_url, select_proxy
 
 SUPPORTED_ENCODINGS = ['gzip', 'deflate']
@@ -209,6 +209,10 @@ class RedirectHandler(urllib.request.HTTPRedirectHandler):
         if code not in (301, 302, 303, 307, 308):
             raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
 
+        # CPython has already validated and quoted the redirect, but its
+        # URL round trip can erase a defined empty query from Location.
+        location = headers.get('Location') or headers.get('URI') or ''
+        newurl = preserve_empty_query(newurl, location, req.full_url)
         new_data = req.data
 
         # Technically the Cookie header should be in unredirected_hdrs,

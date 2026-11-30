@@ -141,7 +141,16 @@ class HTTPTestRequestHandler(http.server.BaseHTTPRequestHandler):
             self._status(404)
 
     def do_GET(self):
-        if self.path == '/video.html':
+        if self.path == '/empty_query?':
+            self._method('GET', b'empty query')
+        elif self.path == '/empty_query':
+            self._method('GET', b'query absent')
+        elif self.path == '/to_empty_query':
+            self.send_response(302)
+            self.send_header('Location', 'empty_query?')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+        elif self.path == '/video.html':
             payload = b'<html><video src="/vid.mp4" /></html>'
             self.send_response(200)
             self.send_header('Content-Type', 'text/html; charset=utf-8')
@@ -442,6 +451,17 @@ class TestHTTPRequestHandler(TestRequestHandlerBase):
             r = validate_and_send(rh, Request(f'http://127.0.0.1:{self.http_port}/302-non-ascii-redirect'))
             assert r.url == f'http://127.0.0.1:{self.http_port}/%E4%B8%AD%E6%96%87.html'
             r.close()
+
+    @pytest.mark.parametrize('path', ['/empty_query?', '/to_empty_query'])
+    def test_empty_query(self, handler, path):
+        with handler() as rh:
+            req = Request(f'http://127.0.0.1:{self.http_port}{path}')
+            if rh.RH_KEY == 'Requests' or (rh.RH_KEY == 'CurlCFFI' and path == '/to_empty_query'):
+                with pytest.raises(RequestError, match='preserve an empty query'):
+                    validate_and_send(rh, req)
+            else:
+                with validate_and_send(rh, req) as response:
+                    assert response.read() == b'empty query'
 
     def test_raise_http_error(self, handler):
         with handler() as rh:

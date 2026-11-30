@@ -1229,7 +1229,7 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
         formats, _ = self.ie._parse_mpd_formats_and_subtitles(
             doc, mpd_url='https://example.com/show/index.mpd', mpd_base_url='https://example.com/show/')
         self.assertEqual(len(formats), 1)
-        self.assertEqual([f['url'] for f in formats[0]['fragments']], ['https://example.com/show/index.mpd'] * 2)
+        self.assertEqual([f['url'] for f in formats[0]['fragments']], ['https://example.com/show/index.mpd?'] * 2)
         self.assertEqual([f['duration'] for f in formats[0]['fragments']], [0.57, 0.57])
 
     def test_mpd_template_open_repeat(self):

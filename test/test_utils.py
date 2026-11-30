@@ -1090,6 +1090,10 @@ class TestUtil(unittest.TestCase):
             normalize_url('http://тест.рф/абв?абв=абв#абв'),
             'http://xn--e1aybc.xn--p1ai/%D0%B0%D0%B1%D0%B2?%D0%B0%D0%B1%D0%B2=%D0%B0%D0%B1%D0%B2#%D0%B0%D0%B1%D0%B2',
         )
+        for query in ('?', '?#part', '?signature=%3F?', '#fragment?'):
+            url = f'https://example.com/f{query}'
+            self.assertEqual(normalize_url(url), url)
+
         self.assertEqual(normalize_url('http://vimeo.com/56015672#at=0'), 'http://vimeo.com/56015672#at=0')
 
         self.assertEqual(normalize_url('http://www.example.com/../a/b/../c/./d.html'), 'http://www.example.com/a/c/d.html')

@@ -10,7 +10,7 @@ import urllib.request
 if typing.TYPE_CHECKING:
     T = typing.TypeVar('T')
 
-from ._utils import NO_DEFAULT, remove_start, format_field
+from ._utils import NO_DEFAULT, remove_start, format_field, preserve_empty_query
 from .traversal import traverse_obj
 
 
@@ -248,7 +248,7 @@ def normalize_url(url):
         query=escape_rfc3986(url_parsed.query),
         fragment=escape_rfc3986(url_parsed.fragment),
     )
-    url = normalized.geturl()
+    url = preserve_empty_query(normalized.geturl(), url)
 
     # compat: <=3.12: Restore the empty authority delimiter if urlunsplit() omits it
     if (

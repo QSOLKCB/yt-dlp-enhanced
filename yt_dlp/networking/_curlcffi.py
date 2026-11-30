@@ -20,12 +20,13 @@ from .exceptions import (
     HTTPError,
     IncompleteRead,
     ProxyError,
+    RequestError,
     SSLError,
     TransportError,
 )
 from .impersonate import ImpersonateRequestHandler, ImpersonateTarget
 from ..dependencies import curl_cffi, certifi
-from ..utils import int_or_none, version_tuple
+from ..utils import has_empty_query, int_or_none, version_tuple
 
 if curl_cffi is None:
     raise ImportError('curl_cffi is not installed')
@@ -349,6 +350,14 @@ class CurlCFFIRH(ImpersonateRequestHandler, InstanceStoreMixin):
                 raise TransportError(cause=e) from e
 
         response = CurlCFFIResponseAdapter(curl_response)
+
+        # libcurl can drop the delimiter when following Location even when
+        # the same target works as a direct request. Validate each reported hop.
+        history = getattr(curl_response, 'history', None) or []
+        for previous, following in zip(history, [*history[1:], curl_response]):
+            if has_empty_query(previous.headers.get('Location', '')) and not has_empty_query(following.url):
+                response.close()
+                raise RequestError('curl_cffi could not preserve an empty query in a redirect')
 
         if not 200 <= response.status < 300:
             raise HTTPError(response, redirect_loop=max_redirects_exceeded)

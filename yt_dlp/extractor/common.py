@@ -97,7 +97,7 @@ from ..utils import (
     xpath_text,
     xpath_with_ns,
 )
-from ..utils._utils import _request_dump_filename
+from ..utils._utils import _request_dump_filename, preserve_empty_query
 from ..utils.jslib import devalue
 
 
@@ -3123,10 +3123,7 @@ class InfoExtractor:
             if (not parsed.scheme and not parsed.netloc and not parsed.path.startswith('/')
                     and parsed.path and ('//' in parsed.path or '//' in base_parts.path) and base_parts.netloc):
                 reference = base_parts.path.rpartition('/')[0] + '/' + reference
-            resolved = urllib.parse.urljoin(base, reference)
-            if reference.startswith('?') and not reference.split('#', 1)[0][1:]:
-                resolved = urllib.parse.urlunsplit(urllib.parse.urlsplit(resolved)._replace(query=''))
-            return resolved
+            return preserve_empty_query(urllib.parse.urljoin(base, reference), reference, base)
 
         mpd_duration = exact_duration(mpd_doc.get('mediaPresentationDuration'))
         stream_numbers = collections.defaultdict(int)
