@@ -2892,10 +2892,10 @@ class InfoExtractor:
         for period in periods:
             counts = collections.Counter(identity_group(f, period) for f in period['formats'])
             simultaneous.update(key for key, count in counts.items() if count > 1)
-        period_ids = collections.Counter(period['id'] for period in periods)
+        period_ids = collections.Counter(period['id'] for period in periods if period['id'] is not None)
         for period in periods:
             for _, _, sources in period.get('representation_lanes', {}).values():
-                if any(period_ids[source] != 1 for source in sources):
+                if any(source is None or period_ids[source] != 1 for source in sources):
                     raise ExtractorError('Ambiguous or missing DASH period connectivity source', expected=True)
 
         groups_by_period = []
@@ -2958,7 +2958,7 @@ class InfoExtractor:
                             chain = None
                     key = chain[2] if chain is not None else (lane_key, period_idx, occurrence)
                     chains[lane_key] = (period_idx, period['id'], key)
-                    if connected_key is not None and connection_counts[connected_key] == 1:
+                    if period['id'] is not None and connected_key is not None and connection_counts[connected_key] == 1:
                         connected_chains[(period['id'], connected_key)] = chains[lane_key]
                     if key not in formats:
                         formats[key] = f
@@ -3134,7 +3134,7 @@ class InfoExtractor:
         previous_end = Fraction(0)
         for period_idx, period in enumerate(periods):
             period_entry = {
-                'id': period.get('id', f'period-{period_idx}'),
+                'id': period.get('id'),
                 'formats': [],
                 'subtitles': collections.defaultdict(list),
                 'representation_lanes': {},

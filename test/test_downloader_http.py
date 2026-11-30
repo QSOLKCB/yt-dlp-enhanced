@@ -283,6 +283,8 @@ class TestDASHByteRanges(unittest.TestCase):
         self.assertEqual((self.root / 'continuity').read_bytes(), b'AABCDEFGHIJC')
         with self.assertRaises(ExtractorError):
             parse([a, a, b])
+        with self.assertRaises(ExtractorError):
+            parse([a.replace(' id="p0"', ''), b.replace('value="p0"', 'value="period-0"')])
 
     def test_round_v_lazy_failure_is_fatal(self):
         for workers in (1, 3):

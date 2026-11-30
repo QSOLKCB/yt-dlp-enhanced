@@ -264,7 +264,8 @@ class FragmentFD(FileDownloader):
         ctx['dest_stream'].flush()
         if 'committed_fragment_index' in ctx:
             ctx['committed_fragment_index'] = ctx['fragment_index']
-        if ctx.get('dash_resume_guard') and not ctx.get('dash_resume_disabled'):
+        was_disabled = ctx.get('dash_resume_disabled', False)
+        if ctx.get('dash_resume_guard') and not was_disabled:
             ctx['dash_content_hash'].update(frag_content)
             ctx['dash_committed_bytes'] += len(frag_content)
             index = ctx['fragment_index']
@@ -301,7 +302,7 @@ class FragmentFD(FileDownloader):
                 'totals': totals,
                 'disabled': bool(ctx.get('dash_resume_disabled')),
             }
-        if self.__do_ytdl_file(ctx):
+        if self.__do_ytdl_file(ctx) and not (ctx.get('dash_resume_guard') and was_disabled):
             self._write_ytdl_file(ctx)
         if not self.params.get('keep_fragments', False):
             self.try_remove(ctx['fragment_filename_sanitized'])
@@ -429,9 +430,11 @@ class FragmentFD(FileDownloader):
             # Only a verified committed prefix may be reused. Unknown/lazy
             # descriptors and legacy journals restart without consuming them.
             journal = self.__do_ytdl_file(ctx)
-            if journal and self.params.get('continuedl', True) and os.path.isfile(self.ytdl_filename(ctx['filename'])):
+            eligible = (journal and self.params.get('continuedl', True)
+                        and ctx.get('dash_resume_keys') is not None and not ctx.get('dash_resume_has_body'))
+            if eligible and os.path.isfile(self.ytdl_filename(ctx['filename'])):
                 self._read_ytdl_file(ctx)
-            if not self._verify_dash_prefix(ctx, resume_len):
+            if not eligible or not self._verify_dash_prefix(ctx, resume_len):
                 ctx['fragment_index'] = resume_len = 0
                 open_mode = 'wb'
                 ctx.update(dash_prefix_hash=hashlib.sha256(), dash_content_hash=hashlib.sha256(),
@@ -445,6 +448,9 @@ class FragmentFD(FileDownloader):
                 ctx['dash_strict_resources'].clear()
                 ctx['dash_alias_targets'].clear()
                 ctx['dash_conflicting_resources'].clear()
+            if not eligible:
+                ctx['dash_resume_disabled'] = True
+                ctx['extra_state'] = {'dash_resume_version': 5, 'disabled': True}
             if journal:
                 self._write_ytdl_file(ctx)
         elif self.__do_ytdl_file(ctx):
