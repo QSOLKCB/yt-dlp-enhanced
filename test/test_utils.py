@@ -1113,6 +1113,11 @@ class TestUtil(unittest.TestCase):
                 self.assertEqual(resolve_url_reference(base, ref), 'https://example.org' + expected)
         self.assertEqual(resolve_url_reference(base, '//other.test/a//b'), 'https://other.test/a//b')
         self.assertEqual(resolve_url_reference(base, 'https://other.test/p/../a'), 'https://other.test/a')
+        self.assertEqual(resolve_url_reference(base, '  //other.test/path'), 'https://other.test/path')
+        self.assertEqual(resolve_url_reference(base, '../../..//path'), 'https://example.org//path')
+        for ref in ('///path', '////path', 'https:////path'):
+            with self.subTest(ref=ref), self.assertRaisesRegex(ValueError, 'authority'):
+                resolve_url_reference(base, ref)
 
     def test_remove_dot_segments(self):
         self.assertEqual(remove_dot_segments('/a/b/c/./../../g'), '/a/g')

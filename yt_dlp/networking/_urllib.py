@@ -214,11 +214,13 @@ class RedirectHandler(urllib.request.HTTPRedirectHandler):
         # urljoin can discard empty segments when merging a relative path.
         # Restore just the path, keeping the authority chosen by urllib.
         location = headers.get('Location', headers.get('URI', ''))
-        ref = urllib.parse.urlsplit(location)
-        if ref.path and not ref.scheme and not ref.netloc and not ref.path.startswith('/'):
-            path = urllib.parse.urlsplit(resolve_url_reference(req.full_url, location)).path
-            path = urllib.parse.quote(path, safe=string.punctuation, encoding='iso-8859-1')
-            newurl = urllib.parse.urlsplit(newurl)._replace(path=path).geturl()
+        try:
+            target = resolve_url_reference(req.full_url, location)
+        except ValueError as err:
+            raise urllib.error.HTTPError(req.full_url, code, 'Invalid HTTP redirect target', headers, fp) from err
+        path = urllib.parse.urlsplit(target).path
+        path = urllib.parse.quote(path, safe=string.punctuation, encoding='iso-8859-1')
+        newurl = urllib.parse.urlsplit(newurl)._replace(path=path).geturl()
         newurl = preserve_empty_query(newurl, location, req.full_url)
         new_data = req.data
 

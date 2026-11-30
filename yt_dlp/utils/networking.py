@@ -236,12 +236,13 @@ def escape_rfc3986(s):
 
 def resolve_url_reference(base, reference):
     """Resolve a hierarchical URI reference without discarding empty path or query components."""
+    reference = reference.strip()
     ref = urllib.parse.urlsplit(reference)
     path, query = ref.path, ref.query
     if not ref.scheme and base:
         parent = urllib.parse.urlsplit(base)
         ref = ref._replace(scheme=parent.scheme)
-        if not reference.startswith('//'):
+        if not ref.netloc and not reference.startswith('//'):
             ref = ref._replace(netloc=parent.netloc)
             if not path:
                 path = parent.path
@@ -250,10 +251,12 @@ def resolve_url_reference(base, reference):
             elif not path.startswith('/'):
                 directory = parent.path[:parent.path.rfind('/') + 1]
                 path = (directory or ('/' if parent.netloc else '')) + path
+    if ref.scheme in ('http', 'https') and not ref.netloc:
+        raise ValueError('HTTP reference has no authority')
     if ref.path:
         path = remove_dot_segments(path)
     url = ref._replace(path=path, query=query).geturl()
-    return preserve_empty_query(url, reference, base)
+    return preserve_empty_query(url, reference, base or '')
 
 
 def normalize_url(url):

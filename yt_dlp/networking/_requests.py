@@ -211,13 +211,18 @@ class RequestsSession(requests.sessions.Session):
 
     def get_redirect_target(self, response):
         target = super().get_redirect_target(response)
-        if target:
+        if not target:
+            return target
+        try:
             target = resolve_url_reference(response.url, target)
-        if target and has_empty_query(target):
+        except ValueError as cause:
+            error = RequestError('Invalid HTTP redirect target', cause=cause)
+        else:
+            if not has_empty_query(target):
+                return target
             error = RequestError('Requests cannot preserve an empty query in a redirect')
-            close_http_resource(response, error)
-            raise error
-        return target
+        close_http_resource(response, error)
+        raise error
 
     def rebuild_method(self, prepared_request, response):
         new_method = get_redirect_method(prepared_request.method, response.status_code)
