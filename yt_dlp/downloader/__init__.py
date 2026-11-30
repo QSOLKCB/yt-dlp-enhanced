@@ -1,12 +1,30 @@
 from ..utils import NO_DEFAULT, determine_protocol
 
 
+def has_dash_byte_ranges(info_dict):
+    # Do not consume lazy fragment iterators during downloader selection.
+    fragments = info_dict.get('fragments')
+    return isinstance(fragments, (list, tuple)) and any(
+        isinstance(fragment, dict) and fragment.get('byte_range') is not None
+        for fragment in fragments)
+
+
 def get_suitable_downloader(info_dict, params={}, default=NO_DEFAULT, protocol=None, to_stdout=False):
     info_dict['protocol'] = determine_protocol(info_dict)
     info_copy = info_dict.copy()
     info_copy['to_stdout'] = to_stdout
 
     protocols = (protocol or info_copy['protocol']).split('+')
+    if any(proto in ('http_dash_segments', 'http_dash_segments_generator', 'dash_frag_urls')
+           for proto in protocols) and any(
+            has_dash_byte_ranges(fmt) for fmt in info_copy.get('requested_formats') or [info_copy]):
+        # External fragment downloaders cannot promise per-segment ranges.
+        # Multiple formats are downloaded separately by YoutubeDL.
+        if protocols == ['dash_frag_urls']:
+            return None
+        if len(protocols) == 1:
+            return DashSegmentsFD
+        return None
     downloaders = [_get_suitable_downloader(info_copy, proto, params, default) for proto in protocols]
 
     if set(downloaders) == {FFmpegFD} and FFmpegFD.can_merge_formats(info_copy, params):

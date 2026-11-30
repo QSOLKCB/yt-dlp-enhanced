@@ -55,12 +55,22 @@ class HttpFD(FileDownloader):
 
         # parse given Range
         req_start, req_end, _ = parse_http_range(headers.get('Range'))
+        strict_range = info_dict.get('_strict_byte_range')
+        if strict_range:
+            if req_start is None or req_end is None or not 0 <= req_start <= req_end:
+                self.report_error('Invalid bounded DASH HTTP range')
+                return False
+            expected_length = req_end - req_start + 1
+            # Strict fragment requests already have a bounded size.
+            chunk_size = 0
 
         if self.params.get('continuedl', True):
             # Establish possible resume length
             if os.path.isfile(ctx.tmpfilename):
                 ctx.resume_len = os.path.getsize(ctx.tmpfilename)
 
+        if strict_range and ctx.resume_len >= expected_length:
+            ctx.resume_len = 0
         ctx.is_resume = ctx.resume_len > 0
 
         class SucceedDownload(Exception):
@@ -113,10 +123,23 @@ class HttpFD(FileDownloader):
             request = Request(url, request_data, headers, extensions=request_extensions)
             has_range = range_start is not None
             if has_range:
-                request.headers['Range'] = f'bytes={int(range_start)}-{int_or_none(range_end) or ""}'
+                request.headers['Range'] = f'bytes={int(range_start)}-{range_end if range_end is not None else ""}'
             # Establish connection
             try:
                 ctx.data = self.ydl.urlopen(request)
+                if strict_range:
+                    start, end, total = parse_http_range(ctx.data.headers.get('Content-Range'))
+                    length = ctx.data.headers.get('Content-Length')
+                    if (ctx.data.status != 206 or start != range_start or end != range_end
+                            or (total is not None and total <= end)
+                            or (length is not None and int_or_none(length) != end - start + 1)
+                            or ctx.data.headers.get('Content-Encoding', 'identity').lower() != 'identity'):
+                        ctx.data.close()
+                        ctx.data_len = None
+                        self.report_error('Server did not return the requested DASH byte range')
+                        return
+                    ctx.data_len = expected_length
+                    return
                 # When trying to resume, Content-Range HTTP header of response has to be checked
                 # to match the value of requested Range HTTP header. This is due to a webservers
                 # that don't support resuming and serve a whole file with no Content-Range
@@ -146,6 +169,8 @@ class HttpFD(FileDownloader):
                     ctx.open_mode = 'wb'
                 ctx.data_len = ctx.content_len = int_or_none(ctx.data.headers.get('Content-length', None))
             except HTTPError as err:
+                if strict_range:
+                    raise
                 if err.status == 416:
                     # Unable to resume (requested range not satisfiable)
                     try:
@@ -213,6 +238,8 @@ class HttpFD(FileDownloader):
             if is_test and (data_len is None or int(data_len) > self._TEST_FILE_SIZE):
                 data_len = self._TEST_FILE_SIZE
 
+            if strict_range:
+                data_len = expected_length - ctx.resume_len
             if data_len is not None:
                 data_len = int(data_len) + ctx.resume_len
                 min_data_len = self.params.get('min_filesize')
@@ -253,6 +280,11 @@ class HttpFD(FileDownloader):
                     retry(err)
 
                 byte_counter += len(data_block)
+                if strict_range and byte_counter > expected_length:
+                    close_stream()
+                    ctx.data.close()
+                    self.report_error('DASH fragment response exceeds its requested byte range')
+                    return False
 
                 # exit loop when download is finished
                 if len(data_block) == 0:
@@ -309,7 +341,7 @@ class HttpFD(FileDownloader):
                     'ctx_id': info_dict.get('ctx_id'),
                 }, info_dict)
 
-                if data_len is not None and byte_counter == data_len:
+                if not strict_range and data_len is not None and byte_counter == data_len:
                     break
 
                 if speed and speed < (self.params.get('throttledratelimit') or 0):
@@ -360,6 +392,8 @@ class HttpFD(FileDownloader):
         for retry in RetryManager(self.params.get('retries'), self.report_retry):
             try:
                 establish_connection()
+                if strict_range and ctx.data_len is None:
+                    return False
                 return download()
             except RetryDownload as err:
                 retry.error = err.source_error

@@ -116,6 +116,14 @@ class FragmentFD(FileDownloader):
             'request_data': request_data,
             'ctx_id': ctx.get('ctx_id'),
         }
+        if info_dict.get('_strict_byte_range'):
+            fragment_info_dict['_strict_byte_range'] = True
+            # Do not trust a completed fragment from a downloader that may
+            # have ignored the requested range.
+            self.try_remove(fragment_filename)
+            if ctx.get('restart_dash_fragments'):
+                self.try_remove(self.temp_name(fragment_filename))
+
         frag_resume_len = 0
         if ctx['dl'].params.get('continuedl', True):
             frag_resume_len = self.filesize_or_none(self.temp_name(fragment_filename))
@@ -193,6 +201,9 @@ class FragmentFD(FileDownloader):
                 self._read_ytdl_file(ctx)
                 is_corrupt = ctx.get('ytdl_corrupt') is True
                 is_inconsistent = ctx['fragment_index'] > 0 and resume_len == 0
+                if ctx.get('dash_byte_ranges') and not ctx.get('extra_state', {}).get('dash_byte_ranges'):
+                    ctx['restart_dash_fragments'] = True
+                    is_inconsistent = True
                 if is_corrupt or is_inconsistent:
                     message = (
                         '.ytdl file is corrupt' if is_corrupt else
@@ -200,6 +211,10 @@ class FragmentFD(FileDownloader):
                     self.report_warning(
                         f'{message}. Restarting from the beginning ...')
                     ctx['fragment_index'] = resume_len = 0
+                    if ctx.get('dash_byte_ranges'):
+                        open_mode = 'wb'
+                        ctx['restart_dash_fragments'] = True
+                        ctx.setdefault('extra_state', {})['dash_byte_ranges'] = True
                     if 'ytdl_corrupt' in ctx:
                         del ctx['ytdl_corrupt']
                     self._write_ytdl_file(ctx)
@@ -209,6 +224,11 @@ class FragmentFD(FileDownloader):
                     if ytdl_file_exists:
                         self._read_ytdl_file(ctx)
                     ctx['fragment_index'] = resume_len = 0
+                if ctx.get('dash_byte_ranges'):
+                    ctx['restart_dash_fragments'] = True
+                    ctx.setdefault('extra_state', {})['dash_byte_ranges'] = True
+                    resume_len = 0
+                    open_mode = 'wb'
                 self._write_ytdl_file(ctx)
                 assert ctx['fragment_index'] == 0
 
@@ -448,7 +468,7 @@ class FragmentFD(FileDownloader):
                 headers['Range'] = 'bytes=%d-%d' % (byte_range['start'], byte_range['end'] - 1)
 
             # Never skip the first fragment
-            fatal = is_fatal(fragment.get('index') or (frag_index - 1))
+            fatal = fragment.get('_strict_byte_range') or is_fatal(fragment.get('index') or (frag_index - 1))
 
             def error_callback(err, count, retries):
                 if fatal and count > retries:
@@ -459,8 +479,10 @@ class FragmentFD(FileDownloader):
             for retry in RetryManager(self.params.get('fragment_retries'), error_callback):
                 try:
                     ctx['fragment_count'] = fragment.get('fragment_count')
+                    fragment_info = ({**info_dict, '_strict_byte_range': True}
+                                     if fragment.get('_strict_byte_range') else info_dict)
                     if not self._download_fragment(
-                            ctx, fragment['url'], info_dict, headers, info_dict.get('request_data')):
+                            ctx, fragment['url'], fragment_info, headers, info_dict.get('request_data')):
                         return
                 except (HTTPError, IncompleteRead) as err:
                     retry.error = err
