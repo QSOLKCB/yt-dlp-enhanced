@@ -250,11 +250,12 @@ class TestDASHByteRanges(unittest.TestCase):
         doc = xml.etree.ElementTree.fromstring(
             '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" mediaPresentationDuration="PT0.07S">'
             '<Period><AdaptationSet mimeType="video/mp4"><Representation id="v">'
-            '<SegmentTemplate timescale="100" duration="1" media="?chunk=$Number    def test_range_response_rejection(self):amp;sig=a%2Fb"/>'
+            '<SegmentTemplate timescale="100" duration="1" media="?chunk=$Number$&amp;sig=a%2Fb"/>'
             '</Representation></AdaptationSet></Period></MPD>')
         with YoutubeDL(self.params, auto_init=False) as ydl:
             formats, _ = InfoExtractor(ydl)._parse_mpd_formats_and_subtitles(
                 doc, mpd_url=self.url + '/asset/live.mpd?manifest=old', mpd_base_url=self.url + '/asset/')
+        self.assertEqual(len(formats), 1)
         self.assertEqual([f['url'] for f in formats[0]['fragments']], [
             f'{self.url}/asset/live.mpd?chunk={i}&sig=a%2Fb' for i in range(1, 8)])
 
