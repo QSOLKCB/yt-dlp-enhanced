@@ -1238,6 +1238,30 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
         result = formats([period(0), period(1, source='p0', bandwidth=200)])
         self.assertEqual([[fragment['path'] for fragment in f['fragments']] for f in result], [['p0-1', 'p1-1']])
 
+    def test_mpd_connected_media_configuration(self):
+        def period(idx, layout, *, child_layout=None, sample_rates='48000 96000', codec='mp4a.40.2'):
+            def channels(value):
+                return (f'<AudioChannelConfiguration schemeIdUri="urn:mpeg:dash:23003:3:audio_channel_configuration:2011" '
+                        f'value="{value}"/>') if value else ''
+
+            link = '<SupplementalProperty schemeIdUri="urn:mpeg:dash:period-connectivity:2015" value="p0"/>' if idx else ''
+            alternative = ('<AdaptationSet id="2" mimeType="audio/mp4"><Representation id="independent">'
+                           '<BaseURL>complete.m4a</BaseURL></Representation></AdaptationSet>') if idx else ''
+            return (f'<Period id="p{idx}"><AdaptationSet id="1" mimeType="audio/mp4" codecs="{codec}" '
+                    f'audioSamplingRate="{sample_rates}">{channels(layout)}{link}<Representation id="v">{channels(child_layout)}'
+                    f'<SegmentList><SegmentURL media="p{idx}"/></SegmentList></Representation></AdaptationSet>{alternative}</Period>')
+
+        for second, compatible in ((period(1, '2'), True), (period(1, '6', child_layout='2'), True),
+                                   (period(1, None, child_layout='2'), True), (period(1, '6'), False),
+                                   (period(1, '2', sample_rates='44100 48000'), False),
+                                   (period(1, '2', codec='mp4a.40.5'), False)):
+            with self.subTest(second=second):
+                doc = xml.etree.ElementTree.fromstring('<MPD>' + period(0, '2') + second + '</MPD>')
+                formats = self.ie._parse_mpd_formats(doc)
+                self.assertEqual([f['format_id'] for f in formats], ['v', 'independent'] if compatible else ['independent'])
+                if compatible:
+                    self.assertEqual([frag['path'] for frag in formats[0]['fragments']], ['p0', 'p1'])
+
     def test_mpd_missing_connected_alternative(self):
         def period(idx, representations, link=''):
             reps = ''.join(

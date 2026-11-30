@@ -3189,6 +3189,13 @@ class InfoExtractor:
                 base = mpd_url
             return resolve_reference(base, reference), True
 
+        def media_properties(element):
+            descriptors = collections.defaultdict(set)
+            for tag in ('AudioChannelConfiguration', 'FramePacking', 'EssentialProperty'):
+                for node in element.findall(_add_ns(tag)):
+                    descriptors[tag, node.get('schemeIdUri')].add(node.get('value'))
+            return {key: frozenset(values) for key, values in descriptors.items()}
+
         manifest_base = inherited_base((f'{mpd_base_url.rstrip("/")}/' if mpd_base_url else '', False), mpd_doc)
         mpd_duration = exact_duration(mpd_doc.get('mediaPresentationDuration'))
         stream_numbers = collections.defaultdict(int)
@@ -3240,6 +3247,8 @@ class InfoExtractor:
                 period_entry['adaptation_counts'][lane[0]] += 1
                 if connections:
                     period_entry['adaptation_links'].append((lane[0], connections))
+                adaptation_properties = media_properties(adaptation_set)
+                inherited_properties = frozenset(adaptation_properties.items())
                 for representation in adaptation_set.findall(_add_ns('Representation')):
                     representation_attrib = adaptation_set.attrib.copy()
                     representation_attrib.update(representation.attrib)
@@ -3247,7 +3256,16 @@ class InfoExtractor:
                     mime_type = representation_attrib['mimeType']
                     content_type = representation_attrib.get('contentType', mime_type.split('/')[0])
 
-                    lane_info = (lane, representation.get('id'), connections)
+                    # Keep configuration that the public format metadata cannot
+                    # express, including multi-rate audio and channel descriptors.
+                    # Representation declarations override the inherited scheme.
+                    properties = media_properties(representation)
+                    configuration = (
+                        mime_type, tuple(c.strip() for c in representation_attrib.get('codecs', '').split(',')),
+                        tuple(representation_attrib.get('audioSamplingRate', '').split()),
+                        representation_attrib.get('sar'), representation_attrib.get('scanType'),
+                        frozenset((adaptation_properties | properties).items()) if properties else inherited_properties)
+                    lane_info = ((*lane, configuration), representation.get('id'), connections)
                     excluded_reps = period_entry['excluded_representations']
                     excluded_reps.append((*lane_info, None))
 
