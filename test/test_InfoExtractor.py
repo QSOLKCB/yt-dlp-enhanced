@@ -99,6 +99,59 @@ class TestInfoExtractor(unittest.TestCase):
                     'PlaylistId': 1, 'PlaylistName': 'Fixture', 'Published': date, 'VoiceData': []})
                 self.assertEqual(result['upload_date'], expected)
 
+    def test_rss_publication_date_wire_folding(self):
+        from yt_dlp.extractor.generic import GenericIE
+        from yt_dlp.utils import unified_timestamp
+
+        generic = GenericIE(FakeYDL())
+        rss_url = 'https://example.com/feed.xml'
+        prefix = b'Fri, 01 Mar 2024 00:15:00 (local)'
+        for separator, parsed, expected in (
+            (b' ', ' ', 1709232300),
+            (b'\r\n ', '\n ', 1709232300),
+            (b'\r\n\t', '\n\t', 1709232300),
+            (b'\n ', '\n ', 1709232300),
+            (b'\r ', '\n ', 1709232300),
+            (b'&#13;&#10; ', '\r\n ', 1709232300),
+            (b'&#10;\t', '\n\t', 1709232300),
+            (b'\r\n', '\n', None),
+            (b'\r\n\r\n ', '\n\n ', None),
+            (b'&#13; ', '\r ', None),
+            (b'&#13;&#13;&#10; ', '\r\r\n ', None),
+            (b'\r\n&#160;', '\n\xa0', None),
+        ):
+            with self.subTest(separator=separator):
+                doc = xml.etree.ElementTree.fromstring(
+                    b'<rss><channel><item><enclosure url="https://example.com/episode.mp3"/>'
+                    b'<pubDate>' + prefix + separator + b'+0530</pubDate></item></channel></rss>')
+                self.assertEqual(doc.find('./channel/item/pubDate').text,
+                                 prefix.decode() + parsed + '+0530')
+                result = generic._extract_rss(rss_url, 'fixture', doc)
+                self.assertEqual(result['entries'][0]['timestamp'], expected)
+
+        for date, expected in (
+            (b'Fri, 01 Mar 2024 00:15:00 (a\r\n b) +0530', 1709232300),
+            (b'Fri, 01 Mar 2024 00:15:00 +0530\r\n (local)', 1709232300),
+            (prefix + b'\r\n +0530 UTC', None),
+            (prefix + b'\r\n +05\r\n 30', None),
+            (b'Fri, 01 Mar 2024 00:15:00 (local\r\n +0530', None),
+            (b'', None),
+        ):
+            with self.subTest(date=date):
+                doc = xml.etree.ElementTree.fromstring(
+                    b'<rss><channel><item><enclosure url="https://example.com/episode.mp3"/>'
+                    b'<pubDate>' + date + b'</pubDate></item></channel></rss>')
+                result = generic._extract_rss(rss_url, 'fixture', doc)
+                self.assertEqual(result['entries'][0]['timestamp'], expected)
+
+        doc = xml.etree.ElementTree.fromstring(
+            b'<rss><channel><item><enclosure url="https://example.com/episode.mp3"/></item></channel></rss>')
+        self.assertIsNone(generic._extract_rss(rss_url, 'fixture', doc)['entries'][0]['timestamp'])
+
+        # Raw date helpers must still reject bare LF even with indentation.
+        self.assertIsNone(unified_timestamp(prefix.decode() + '\n +0530'))
+        self.assertEqual(unified_timestamp(prefix.decode() + '\r\n +0530'), 1709232300)
+
     def test_ie_key(self):
         self.assertEqual(get_info_extractor(YoutubeIE.ie_key()), YoutubeIE)
 
