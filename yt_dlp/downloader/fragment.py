@@ -125,6 +125,9 @@ class FragmentFD(FileDownloader):
             fragment_info_dict['_dash_resource_validators'] = ctx['dash_resource_validators']
             fragment_info_dict['_dash_effective_validators'] = ctx['dash_effective_validators']
             fragment_info_dict['_dash_range_lock'] = ctx['dash_range_lock']
+            fragment_info_dict['_dash_range_totals'] = ctx['dash_range_totals']
+            fragment_info_dict['_dash_strict_resources'] = ctx['dash_strict_resources']
+            fragment_info_dict['_dash_guarded_ranges'] = ctx.get('dash_byte_ranges')
             # Sidefiles have no committed identity/content receipt. This also
             # covers a formerly ranged sidefile now used by an ordinary segment.
             for name in dict.fromkeys((fragment_filename, self.temp_name(fragment_filename))):
@@ -167,7 +170,7 @@ class FragmentFD(FileDownloader):
         ctx['dest_stream'].flush()
         if 'committed_fragment_index' in ctx:
             ctx['committed_fragment_index'] = ctx['fragment_index']
-        if ctx.get('dash_resume_guard'):
+        if ctx.get('dash_resume_guard') and not ctx.get('dash_resume_disabled'):
             ctx['dash_content_hash'].update(frag_content)
             ctx['dash_committed_bytes'] += len(frag_content)
             index = ctx['fragment_index']
@@ -196,7 +199,7 @@ class FragmentFD(FileDownloader):
                 validators.clear()
                 totals.clear()
             ctx['extra_state'] = {
-                'dash_resume_version': 4,
+                'dash_resume_version': 5,
                 'length': ctx['dash_committed_bytes'],
                 'content_sha256': ctx['dash_content_hash'].hexdigest(),
                 'prefix_sha256': ctx['dash_prefix_hash'].hexdigest(),
@@ -217,7 +220,7 @@ class FragmentFD(FileDownloader):
         if (ctx.get('ytdl_corrupt') or keys is None or type(index) is not int
                 or not 0 <= index <= len(keys) or not isinstance(state, dict)
                 or type(state.get('dash_resume_version')) is not int
-                or state['dash_resume_version'] != 4 or state.get('disabled') is not False
+                or state['dash_resume_version'] != 5 or state.get('disabled') is not False
                 or type(state.get('length')) is not int or state['length'] != (resume_len or 0)
                 or (index == 0) != (not resume_len)):
             return False
@@ -271,6 +274,8 @@ class FragmentFD(FileDownloader):
                     lengths = response.headers.get_all('Content-Length', [])
                     if (response.status != 200 or dash_response_validator(response) != expected
                             or response.headers.get('Content-Encoding', 'identity').lower() != 'identity'
+                            or len(response.headers.get_all('Content-Encoding', [])) > 1
+                            or response.headers.get_all('Transfer-Encoding', [])
                             or len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdecimal()
                             or int_or_none(lengths[0]) != totals.get(expected[0])
                             or (expected[0] in verified_effective and verified_effective[expected[0]] != expected)):
@@ -288,6 +293,8 @@ class FragmentFD(FileDownloader):
         ctx['dash_range_totals'].update(verified_totals)
         ctx['dash_committed_validators'].update(verified)
         ctx['dash_committed_totals'].update(verified_totals)
+        ctx['dash_strict_resources'].update(verified)
+        ctx['dash_strict_resources'].update(verified_effective)
         ctx.update(dash_prefix_hash=prefix, dash_content_hash=content, dash_committed_bytes=resume_len or 0)
         return True
 
@@ -569,24 +576,38 @@ class FragmentFD(FileDownloader):
                     break
                 yield f
 
-        pools, jobs = [], []
+        jobs = []
         result = True
-        try:
-            for idx, (ctx, fragments, info_dict) in enumerate(args):
-                tpe = FTPE(math.ceil(max_workers / max_progress))
-                pools.append(tpe)
-                jobs.append(tpe.submit(thread_func, idx, ctx, interrupt_trigger_iter(fragments), info_dict, tpe))
-            for job in jobs:
+        cleanup_error = None
+        primary_error = None
+        with contextlib.ExitStack() as cleanup:
+            def shutdown(pool):
+                nonlocal cleanup_error
                 try:
-                    result = future_result(job) and result
-                except KeyboardInterrupt:
+                    pool.shutdown(wait=True)
+                except BaseException as err:
+                    if cleanup_error is None:
+                        cleanup_error = err
+
+            try:
+                for idx, (ctx, fragments, info_dict) in enumerate(args):
+                    tpe = FTPE(math.ceil(max_workers / max_progress))
+                    cleanup.callback(shutdown, tpe)
+                    jobs.append(tpe.submit(thread_func, idx, ctx, interrupt_trigger_iter(fragments), info_dict, tpe))
+                for job in jobs:
+                    try:
+                        result = future_result(job) and result
+                    except KeyboardInterrupt:
+                        interrupt_trigger[0] = False
+            except BaseException as err:
+                primary_error = err
+                interrupt_trigger[0] = False
+                raise
+            finally:
+                if not result:
                     interrupt_trigger[0] = False
-        except BaseException:
-            interrupt_trigger[0] = False
-            raise
-        finally:
-            for tpe in pools:
-                tpe.shutdown(wait=True)
+        if cleanup_error is not None and primary_error is None:
+            raise cleanup_error
         if not interrupt_trigger[0] and not is_live:
             raise KeyboardInterrupt
         # we expect the user wants to stop and DO WANT the preceding postprocessors to run;
@@ -698,6 +719,8 @@ class FragmentFD(FileDownloader):
                 if not result:
                     return False
 
+        if not interrupt_trigger[0] and not info_dict.get('is_live'):
+            return False
         if finish_func is not None:
             tail = finish_func()
             written = ctx['dest_stream'].write(tail)

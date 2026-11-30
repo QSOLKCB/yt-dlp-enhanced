@@ -30,7 +30,7 @@ def dash_resource_key(url):
 def dash_response_validator(response):
     tags = response.headers.get_all('ETag', [])
     if len(tags) == 1 and re.fullmatch(r'"[\x21\x23-\x7e\x80-\xff]*"', tags[0]):
-        return [dash_resource_key(response.url), tags[0]]
+        return [dash_resource_key(response.url), hashlib.sha256(tags[0].encode('latin-1')).hexdigest()]
 
 
 class HttpFD(FileDownloader):
@@ -71,8 +71,11 @@ class HttpFD(FileDownloader):
         strict_range = info_dict.get('_strict_byte_range')
         validators = info_dict.get('_dash_resource_validators')
         effective_validators = info_dict.get('_dash_effective_validators')
+        guarded_ranges = info_dict.get('_dash_guarded_ranges')
         if validators is not None:
             headers['Accept-Encoding'] = 'identity'
+            if guarded_ranges:
+                chunk_size = 0
         if strict_range:
             if req_start is None or req_end is None or not 0 <= req_start <= req_end:
                 self.report_error('Invalid bounded DASH HTTP range')
@@ -164,18 +167,7 @@ class HttpFD(FileDownloader):
                         ctx.data_len = None
                         self.report_error('Server did not return the requested DASH byte range')
                         return
-                    totals = info_dict.get('_dash_range_totals')
-                    lock = info_dict.get('_dash_range_lock')
-                    total = int_or_none(match[3])
-                    if totals is not None and lock is not None and total is not None:
-                        with lock:
-                            previous = totals.setdefault(dash_resource_key(ctx.data.url), total)
-                        if previous != total:
-                            ctx.data.close()
-                            ctx.data_len = None
-                            self.report_error('Inconsistent DASH resource length')
-                            return
-                    ctx.dash_total = total
+                    ctx.dash_total = int_or_none(match[3])
                     ctx.data_len = expected_length
                     return
                 # When trying to resume, Content-Range HTTP header of response has to be checked
@@ -219,10 +211,11 @@ class HttpFD(FileDownloader):
                         ctx.data = self.ydl.urlopen(
                             Request(url, request_data, headers))
                         content_length = ctx.data.headers['Content-Length']
-                    except HTTPError as err:
-                        err.close()
-                        if err.status < 500 or err.status >= 600:
-                            raise
+                    except HTTPError as fallback_err:
+                        fallback_err.close()
+                        if 500 <= fallback_err.status < 600:
+                            raise RetryDownload(fallback_err)
+                        raise
                     else:
                         # Examine the reported length
                         if (content_length is not None
@@ -348,7 +341,9 @@ class HttpFD(FileDownloader):
                         return False
 
                 try:
-                    ctx.stream.write(data_block)
+                    written = ctx.stream.write(data_block)
+                    if written is not None and written != len(data_block):
+                        raise OSError('Incomplete HTTP body write')
                 except OSError as err:
                     self.to_stderr('\n')
                     self.report_error(f'unable to write data: {err}')
@@ -442,38 +437,62 @@ class HttpFD(FileDownloader):
                 establish_connection()
                 if strict_range and ctx.data_len is None:
                     return False
-                if validators is not None:
+                receipt = None
+                if strict_range or validators is not None:
                     key = dash_resource_key(url)
                     effective = dash_resource_key(ctx.data.url)
                     validator = dash_response_validator(ctx.data)
-                    with info_dict['_dash_range_lock']:
-                        # Distinguish an unseen resource from one observed
-                        # without a usable strong validator. Different request
-                        # aliases can converge on the same effective resource.
-                        mismatch = (
-                            (key in validators and (validator is None or validators[key] != validator))
-                            or (effective in effective_validators and (
-                                validator is None or effective_validators[effective] != validator)))
-                        if not mismatch:
-                            validators[key] = effective_validators[effective] = validator
-                    if mismatch:
-                        self.report_error('DASH resource continuity cannot be established')
-                        return False
-                    # This receipt is private to the fragment worker. The
-                    # writer persists it only after the corresponding append.
-                    total = ctx.dash_total if strict_range else int_or_none(ctx.data.headers.get('Content-Length'))
-                    info_dict['_dash_receipt'] = (key, effective, validator, total)
+                    lengths = ctx.data.headers.get_all('Content-Length', [])
+                    total = ctx.dash_total if strict_range else (
+                        int_or_none(lengths[0]) if ctx.data.status == 200 and len(lengths) == 1
+                        and ctx.data.headers.get('Content-Encoding', 'identity').lower() == 'identity'
+                        and not ctx.data.headers.get('Transfer-Encoding') else None)
+                    receipt = (key, effective, validator, total)
                 result = download()
                 if not result:
                     close_stream()
-                return result
+                    return False
+                if receipt is not None and validators is not None:
+                    totals = info_dict.get('_dash_range_totals')
+                    strict_resources = info_dict.get('_dash_strict_resources')
+                    with info_dict['_dash_range_lock']:
+                        # Compare only complete contributing bodies. A failed
+                        # attempt discarded by retry must not poison a later
+                        # complete response. Ordinary lazy delivery keeps its
+                        # legacy policy until a resource participates in ranges.
+                        required = strict_range or guarded_ranges or (
+                            strict_resources is not None and (key in strict_resources or effective in strict_resources))
+                        mismatch = required and (
+                            (key in validators and (validator is None or validators[key] != validator))
+                            or (effective in effective_validators and (
+                                validator is None or effective_validators[effective] != validator))
+                            or (totals is not None and total is not None
+                                and effective in totals and totals[effective] != total))
+                        if not mismatch:
+                            for mapping, resource in ((validators, key), (effective_validators, effective)):
+                                mapping[resource] = validator if resource not in mapping or mapping[resource] == validator else None
+                            if totals is not None and total is not None:
+                                totals[effective] = total if effective not in totals or totals[effective] == total else -1
+                            if required and strict_resources is not None:
+                                strict_resources.update((key, effective))
+                    if mismatch:
+                        if ctx.tmpfilename != '-':
+                            self.try_remove(ctx.filename)
+                        self.report_error('DASH resource continuity cannot be established')
+                        return False
+                if receipt is not None:
+                    info_dict['_dash_receipt'] = receipt
+                return True
             except RetryDownload as err:
-                if strict_range:
+                if strict_range or guarded_ranges:
                     # No partial body is independently committed by the writer.
                     ctx.resume_len = 0
                     ctx.open_mode = 'wb'
                     if ctx.tmpfilename != '-':
                         self.try_remove(ctx.tmpfilename)
+                        if os.path.lexists(ctx.tmpfilename):
+                            self.report_error('Unable to discard incomplete DASH response')
+                            return False
                 retry.error = err.source_error
                 continue
             except NextFragment:

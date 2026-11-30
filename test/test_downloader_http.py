@@ -165,6 +165,8 @@ class DASHRangeHandler(http.server.BaseHTTPRequestHandler):
             elif self.path == '/long':
                 data += b'Z'
             self.send_header('Content-Range', content_range)
+        if self.path == '/mixed-total' and not requested:
+            data += b'K'
         if self.path not in ('/short', '/long'):
             self.send_header('Content-Length', str(len(data)))
         if tag:
@@ -332,6 +334,20 @@ class TestDASHByteRanges(unittest.TestCase):
                     with self.assertRaises(DownloadError):
                         self.download(info, name, concurrent_fragment_downloads=workers)
                     self.assertFalse((self.root / name).exists())
+
+    def test_mixed_resource_totals_rejected(self):
+        for workers in (1, 2):
+            for reverse in (False, True):
+                fragments = [
+                    {'path': 'mixed-total', 'byte_range': {'start': 0, 'end': 1}},
+                    {'path': 'mixed-total'},
+                ]
+                if reverse:
+                    fragments.reverse()
+                name = f'mixed-total-{workers}-{reverse}'
+                with self.assertRaises(DownloadError):
+                    self.download(self.info(fragments), name, concurrent_fragment_downloads=workers)
+                self.assertFalse((self.root / name).exists())
 
     def test_wrong_persisted_total_restarts(self):
         info = self.info([

@@ -4,7 +4,7 @@ import threading
 import time
 import urllib.parse
 
-from . import get_suitable_downloader, requires_native_dash
+from . import get_suitable_downloader, has_dash_byte_ranges, requires_native_dash
 from .fragment import FragmentFD
 from ..utils import DownloadError, ReExtractInfo, update_url_query, urljoin
 
@@ -41,7 +41,8 @@ class DashSegmentsFD(FragmentFD):
             return self._download_formats(filename, info_dict, requested_formats, args, real_downloader, real_start)
         finally:
             for ctx, _, _ in args:
-                if ctx['tmpfilename'] != '-' and not ctx['dest_stream'].closed:
+                if (ctx.get('dest_stream') is not None and ctx['tmpfilename'] != '-'
+                        and not ctx['dest_stream'].closed):
                     ctx['dest_stream'].close()
 
     def _download_formats(self, filename, info_dict, requested_formats, args, real_downloader, real_start):
@@ -59,11 +60,12 @@ class DashSegmentsFD(FragmentFD):
                 'filename': fmt.get('filepath') or filename,
                 'live': 'is_from_start' if fmt.get('is_from_start') else fmt.get('is_live'),
                 'total_frags': fragment_count,
-                'dash_byte_ranges': requires_native_dash(fmt),
+                'dash_byte_ranges': has_dash_byte_ranges(fmt),
                 'dash_resume_guard': requires_native_dash(fmt),
                 'dash_range_totals': {},
                 'dash_resource_validators': {},
                 'dash_effective_validators': {},
+                'dash_strict_resources': set(),
                 'dash_committed_validators': {},
                 'dash_committed_totals': {},
                 'dash_range_lock': threading.Lock(),
@@ -86,9 +88,9 @@ class DashSegmentsFD(FragmentFD):
             if real_downloader:
                 self._prepare_external_frag_download(ctx)
             else:
-                self._prepare_frag_download(ctx)
-                # Register ownership before starting progress or preparing another stream.
+                # Register ownership before preparation can open a stream.
                 args.append([ctx, None, fmt])
+                self._prepare_frag_download(ctx)
                 self._start_frag_download(ctx, fmt)
             ctx['start'] = real_start
 
