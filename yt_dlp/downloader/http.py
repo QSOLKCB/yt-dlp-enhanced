@@ -2,6 +2,7 @@ import hashlib
 import os
 import random
 import re
+import sys
 import time
 import urllib.parse
 
@@ -77,6 +78,15 @@ def dash_response_validator(response):
     tags = response.headers.get_all('ETag', [])
     if len(tags) == 1 and re.fullmatch(r'"[\x21\x23-\x7e\x80-\xff]*"', tags[0]):
         return [dash_resource_key(response.url), hashlib.sha256(tags[0].encode('latin-1')).hexdigest()]
+
+
+def _close_http_resource(resource, primary=None):
+    try:
+        resource.close()
+    except Exception as err:
+        if primary is None:
+            raise
+        primary.add_note(f'HTTP resource cleanup also failed: {err}')
 
 
 class HttpFD(FileDownloader):
@@ -275,7 +285,7 @@ class HttpFD(FileDownloader):
                     ctx.open_mode = 'wb'
                 ctx.data_len = ctx.content_len = int_or_none(ctx.data.headers.get('Content-length', None))
             except HTTPError as err:
-                err.close()
+                _close_http_resource(err, err)
                 if strict_range:
                     if 500 <= err.status < 600:
                         raise RetryDownload(err)
@@ -294,7 +304,7 @@ class HttpFD(FileDownloader):
                             Request(url, request_data, fallback_headers, extensions=request_extensions))
                         content_length = ctx.data.headers.get('Content-Length')
                     except HTTPError as fallback_err:
-                        fallback_err.close()
+                        _close_http_resource(fallback_err, fallback_err)
                         if 500 <= fallback_err.status < 600:
                             raise RetryDownload(fallback_err)
                         raise
@@ -304,6 +314,7 @@ class HttpFD(FileDownloader):
                             raise RetryDownload(OSError('Server did not return a complete response after HTTP 416'))
                         if content_length is not None and int_or_none(content_length) == ctx.resume_len:
                             # A size mismatch cannot establish completion.
+                            close_response()
                             self.report_file_already_downloaded(ctx.filename)
                             if not self.try_rename(ctx.tmpfilename, ctx.filename):
                                 raise RetryDownload(OSError('Unable to publish downloaded file'))
@@ -329,11 +340,15 @@ class HttpFD(FileDownloader):
             except TransportError as err:
                 raise RetryDownload(err)
 
-        def close_stream():
-            if ctx.stream is not None:
-                if ctx.tmpfilename != '-':
-                    ctx.stream.close()
-                ctx.stream = None
+        def close_stream(primary=None):
+            stream, ctx.stream = ctx.stream, None
+            if stream is not None and ctx.tmpfilename != '-':
+                _close_http_resource(stream, primary)
+
+        def close_response(primary=None):
+            if ctx.data is not None and not ctx.response_closed:
+                ctx.response_closed = True
+                _close_http_resource(ctx.data, primary)
 
         def download():
             data_len = ctx.data.headers.get('Content-length')
@@ -375,7 +390,7 @@ class HttpFD(FileDownloader):
             before = start  # start measuring
 
             def retry(e):
-                close_stream()
+                close_stream(e)
                 if ctx.tmpfilename == '-':
                     ctx.resume_len = byte_counter
                 else:
@@ -394,11 +409,12 @@ class HttpFD(FileDownloader):
 
                 byte_counter += len(data_block)
                 if (strict_range or single_range) and byte_counter > ctx.data_len:
-                    close_stream()
-                    ctx.data.close()
-                    if ctx.tmpfilename != '-':
-                        self.try_remove(ctx.tmpfilename)
-                    self.report_error('HTTP response exceeds its requested byte range')
+                    try:
+                        self.report_error('HTTP response exceeds its requested byte range')
+                    finally:
+                        close_stream(sys.exception())
+                        if ctx.tmpfilename != '-':
+                            self.try_remove(ctx.tmpfilename)
                     return False
 
                 # A framed, empty guarded whole fragment still contributes a descriptor.
@@ -474,8 +490,6 @@ class HttpFD(FileDownloader):
                     if ctx.throttle_start is None:
                         ctx.throttle_start = now
                     elif now - ctx.throttle_start > 3:
-                        if ctx.stream is not None and ctx.tmpfilename != '-':
-                            ctx.stream.close()
                         raise ThrottledDownload
                 elif speed:
                     ctx.throttle_start = None
@@ -489,13 +503,13 @@ class HttpFD(FileDownloader):
                 ctx.resume_len = byte_counter
                 raise NextFragment
 
-            if ctx.tmpfilename != '-':
-                ctx.stream.close()
-
             if data_len is not None and byte_counter != data_len:
                 err = ContentTooShortError(byte_counter, int(data_len))
                 retry(err)
 
+            # Finish both owned resources before announcing or publishing success.
+            close_stream()
+            close_response()
             ctx.dash_body_length = byte_counter
             if ctx.tmpfilename != '-' and not self.try_rename(ctx.tmpfilename, ctx.filename):
                 return False
@@ -516,6 +530,7 @@ class HttpFD(FileDownloader):
             return True
 
         for retry in RetryManager(self.params.get('retries'), self.report_retry):
+            ctx.response_closed = False
             try:
                 if strict_range or single_range:
                     ctx.data_len = None
@@ -575,6 +590,7 @@ class HttpFD(FileDownloader):
                     info_dict['_dash_receipt'] = receipt
                 return True
             except RetryDownload as err:
+                close_stream(err.source_error)
                 if caller_range is not None or validators is not None:
                     if ctx.tmpfilename == '-' and ctx.resume_len:
                         self.report_error('Cannot replay an incomplete range on stdout')
@@ -590,16 +606,21 @@ class HttpFD(FileDownloader):
                 retry.error = err.source_error
                 continue
             except NextFragment:
+                # Keep the aggregate stream between network chunks.
+                try:
+                    close_response()
+                except BaseException as err:
+                    close_stream(err)
+                    raise
                 retry.error = None
                 retry.attempt -= 1
                 continue
             except SucceedDownload:
                 return True
-            except:  # noqa: E722
-                close_stream()
+            except BaseException as err:
+                close_stream(err)
                 raise
             finally:
-                if ctx.data is not None:
-                    ctx.data.close()
-                    ctx.data = None
+                close_response(sys.exception() or retry.error)
+                ctx.data = None
         return False
