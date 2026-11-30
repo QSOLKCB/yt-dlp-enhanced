@@ -3041,6 +3041,13 @@ class InfoExtractor:
                 raise ExtractorError('DASH manifest exceeds the generated fragment budget', expected=True)
             remaining_generated -= count
 
+        def template_fragments(template, bandwidth, number, runs, make_fragment):
+            for start, step, count, fragment_duration in runs:
+                for i in range(count):
+                    location = template % {'Number': number, 'Time': start + i * step, 'Bandwidth': bandwidth}
+                    yield {**make_fragment(location, None), 'duration': fragment_duration}
+                    number += 1
+
         def extract_multisegment_info(element, ms_parent_info):
             ms_info = ms_parent_info.copy()
             segment_list = element.find(_add_ns('SegmentList'))
@@ -3183,6 +3190,8 @@ class InfoExtractor:
         stream_numbers = collections.defaultdict(int)
         periods = mpd_doc.findall(_add_ns('Period'))
         previous_end = Fraction(0)
+        parsed_periods = []
+        template_plans = []
         for period_idx, period in enumerate(periods):
             period_entry = {
                 'id': period.get('id'),
@@ -3322,7 +3331,15 @@ class InfoExtractor:
                             if m[0] == '%':
                                 return '%%'
                             if m[0] == '$RepresentationID$':
-                                return m[0] if representation_id is None else representation_id.replace('%', '%%')
+                                if representation.get('id') is None:
+                                    raise ValueError('Missing DASH template representation ID')
+                                return representation.get('id').replace('%', '%%')
+                            if m[1] == 'Bandwidth' and bandwidth is None:
+                                raise ValueError('Missing DASH template bandwidth')
+                            if m[2]:
+                                spec = re.fullmatch(r'(?:0([0-9]{1,2}))?[diouxX]', m[2])
+                                if not spec or int(spec[1] or 0) > 64:
+                                    raise ValueError('Unsupported DASH template format')
                             return f'%({m[1]}){m[2] or "d"}'
 
                         return re.sub(
@@ -3332,16 +3349,15 @@ class InfoExtractor:
                     # @initialization is a regular template like @media one
                     # so it should be handled just the same way (see
                     # https://github.com/ytdl-org/youtube-dl/issues/11605)
-                    if 'initialization' in representation_ms_info:
-                        initialization_template = prepare_template(
-                            'initialization',
-                            # As per [1, 5.3.9.4.2, Table 15, page 54] $Number$ and
-                            # $Time$ shall not be included for @initialization thus
-                            # only $Bandwidth$ remains
-                            ('Bandwidth', ))
-                        representation_ms_info['initialization_url'] = initialization_template % {
-                            'Bandwidth': bandwidth,
-                        }
+                    try:
+                        if 'initialization' in representation_ms_info:
+                            template = prepare_template('initialization', ('Bandwidth',))
+                            representation_ms_info['initialization_url'] = template % {'Bandwidth': bandwidth}
+                        if 'media' in representation_ms_info:
+                            media_template = prepare_template('media', ('Number', 'Bandwidth', 'Time'))
+                    except (TypeError, ValueError):
+                        self.report_warning(f'Ignoring DASH representation {format_id} with invalid template')
+                        continue
 
                     def location_key(location):
                         return 'url' if re.match(r'https?://', location) else 'path'
@@ -3380,7 +3396,9 @@ class InfoExtractor:
                         self.report_warning(f'Ignoring DASH representation {format_id} with invalid byte range or locator')
                         continue
 
-                    def make_fragment(location, byte_range):
+                    # Generated plans retain this resolver until every period has
+                    # passed the aggregate budget, so bind the representation's bases.
+                    def make_fragment(location, byte_range, implicit_url=implicit_url, base_url=base_url):
                         location = location.strip() or implicit_url
                         if location.startswith(('?', '#')):
                             location = resolve_reference(implicit_url, location)
@@ -3411,9 +3429,8 @@ class InfoExtractor:
                         self.report_warning(f'Ignoring DASH representation {format_id} without media segments')
                         continue
 
+                    template_plan = None
                     if 'segment_urls' not in representation_ms_info and 'media' in representation_ms_info:
-
-                        media_template = prepare_template('media', ('Number', 'Bandwidth', 'Time'))
                         # As per [1, 5.3.9.4.4, Table 16, page 55] $Number$ and $Time$
                         # can't be used at the same time
                         if '%(Number' in media_template and 's' not in representation_ms_info:
@@ -3426,22 +3443,12 @@ class InfoExtractor:
                             if not 0 < representation_ms_info.get('total_number', 0) <= max_fragments:
                                 self.report_warning(f'Ignoring DASH representation {format_id} with invalid or over-budget segment count')
                                 continue
-                            reserve_descriptors(representation_ms_info['total_number'] + initialization_count)
-                            representation_ms_info['fragments'] = [{
-                                **make_fragment(media_template % {
-                                    'Number': segment_number,
-                                    'Bandwidth': bandwidth,
-                                }, None),
-                                'duration': segment_duration,
-                            } for segment_number in range(
-                                representation_ms_info['start_number'],
-                                representation_ms_info['total_number'] + representation_ms_info['start_number'])]
+                            total = representation_ms_info['total_number']
+                            runs = [(0, 1, total, segment_duration)]
                         else:
                             # $Number*$ or $Time$ in media template with S list available
                             # Example $Number*$: http://www.svtplay.se/klipp/9023742/stopptid-om-bjorn-borg
-                            representation_ms_info['fragments'] = []
                             segment_time = 0
-                            segment_number = representation_ms_info['start_number']
                             timeline = representation_ms_info.get('s') or []
                             runs = []
                             total = 0
@@ -3451,26 +3458,16 @@ class InfoExtractor:
                                 count = timeline_count(timeline, idx, segment_time)
                                 if not 0 < count <= max_fragments - total:
                                     break
-                                runs.append((segment_time, s['d'], count))
+                                runs.append((segment_time, s['d'], count, float_or_none(s['d'], representation_ms_info['timescale'])))
                                 total += count
                                 segment_time += count * s['d']
                             if not runs or len(runs) != len(timeline):
                                 self.report_warning(f'Ignoring DASH representation {format_id} with unbounded or invalid timeline')
                                 continue
-                            reserve_descriptors(total + initialization_count)
-                            for start_time, step, count in runs:
-                                fragment_duration = float_or_none(step, representation_ms_info['timescale'])
-                                for segment_time in range(start_time, start_time + count * step, step):
-                                    segment_url = media_template % {
-                                        'Time': segment_time,
-                                        'Bandwidth': bandwidth,
-                                        'Number': segment_number,
-                                    }
-                                    representation_ms_info['fragments'].append({
-                                        **make_fragment(segment_url, None),
-                                        'duration': fragment_duration,
-                                    })
-                                    segment_number += 1
+                        reserve_descriptors(total + initialization_count)
+                        template_plan = template_fragments(
+                            media_template, bandwidth, representation_ms_info['start_number'], runs, make_fragment)
+                        representation_ms_info['fragments'] = []
                     elif 'segment_urls' in representation_ms_info and 's' in representation_ms_info:
                         # No media template,
                         # e.g. https://www.youtube.com/watch?v=iXZV5uAYMJI
@@ -3537,6 +3534,10 @@ class InfoExtractor:
                         if f['protocol'] == 'mhtml' and any('byte_range' in frag for frag in f['fragments']):
                             self.report_warning(f'Ignoring ranged DASH storyboard {format_id}: byte ranges are unsupported by MHTML')
                             continue
+                        if template_plan is not None:
+                            template_plans.append((f['fragments'], template_plan))
+                            if not period_duration:
+                                period_duration = try_get(runs, lambda rs: sum(count * d for _, _, count, d in rs), float)
                         if not period_duration:
                             # Retain the legacy template-duration fallback.
                             # Explicit SegmentList bounds use the independent
@@ -3556,7 +3557,13 @@ class InfoExtractor:
                     elif content_type == 'text':
                         excluded_reps.pop()
                         period_entry['subtitles'][lang or 'und'].append(f)
-            yield period_entry
+            parsed_periods.append(period_entry)
+
+        # Direct period consumers and the ordinary merger receive fully realized
+        # fragment lists. An over-budget manifest never exposes a prefix to either.
+        for fragments, plan in template_plans:
+            fragments.extend(plan)
+        yield from parsed_periods
 
     def _extract_ism_formats(self, *args, **kwargs):
         fmts, subs = self._extract_ism_formats_and_subtitles(*args, **kwargs)

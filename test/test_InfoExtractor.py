@@ -1181,6 +1181,22 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
         with self.assertRaisesRegex(ExtractorError, 'generated fragment budget'):
             parse(explicit + '<Representation id="a"/><Representation id="b"/>')
 
+    def test_mpd_plans_all_periods_before_expansion(self):
+        self.ie._MPD_GENERATED_DESCRIPTOR_LIMIT = 3
+        period = ('<Period duration="PT2S"><AdaptationSet mimeType="video/mp4"><Representation id="v">'
+                  '<SegmentTemplate duration="1" media="$Number$"/></Representation></AdaptationSet></Period>')
+        periods = self.ie._parse_mpd_periods(xml.etree.ElementTree.fromstring(f'<MPD>{period}{period}</MPD>'))
+        with self.assertRaisesRegex(ExtractorError, 'generated fragment budget'):
+            next(periods)
+
+    def test_mpd_template_padding(self):
+        for spec, expected in [('04X', ['0001']), ('065d', []), ('s', [])]:
+            with self.subTest(spec=spec):
+                doc = xml.etree.ElementTree.fromstring(
+                    '<MPD><Period duration="PT1S"><AdaptationSet mimeType="video/mp4"><Representation id="v">'
+                    f'<SegmentTemplate media="$Number%{spec}$" duration="1"/></Representation></AdaptationSet></Period></MPD>')
+                self.assertEqual([frag['path'] for f in self.ie._parse_mpd_formats(doc) for frag in f['fragments']], expected)
+
     def test_mpd_duration_lexical_forms(self):
         for duration in ('2', ' 2 ', '+2', '000000000000000000002'):
             with self.subTest(duration=duration):
