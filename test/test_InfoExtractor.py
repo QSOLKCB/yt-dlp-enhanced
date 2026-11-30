@@ -1524,11 +1524,12 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
         def component(cid, descriptors, attrs=''):
             return f'<ContentComponent id="{cid}" {attrs}>{descriptors}</ContentComponent>'
 
-        def plans(*parts, explicit=False, links=None, attrs=(), exclude=None, duplicate=False):
+        def plans(*parts, explicit=False, links=None, attrs=(), rep_attrs=(), exclude=None, duplicate=False):
             periods = []
             sources = {1: 0} if explicit else links or {}
             for idx, descriptors in enumerate(parts):
                 attr = attrs[idx] if idx < len(attrs) else ''
+                rep_attr = rep_attrs[idx] if idx < len(rep_attrs) else ''
                 bounds = ' mediaRange="invalid"' if idx == exclude else ''
                 link = (f'<SupplementalProperty schemeIdUri="urn:mpeg:dash:period-connectivity:2015" value="p{sources[idx]}"/>'
                         if idx in sources else '')
@@ -1537,7 +1538,7 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
                 periods.append(
                     f'<Period id="p{idx}"><AssetIdentifier schemeIdUri="urn:asset" value="scene"/>'
                     f'<AdaptationSet id="1" mimeType="video/mp4" {attr}>{link}{descriptors}'
-                    f'<Representation id="v"><SegmentList><SegmentURL media="p{idx}"{bounds}/></SegmentList></Representation>'
+                    f'<Representation id="v" {rep_attr}><SegmentList><SegmentURL media="p{idx}"{bounds}/></SegmentList></Representation>'
                     f'</AdaptationSet>{other}</Period>')
             doc = xml.etree.ElementTree.fromstring(f'<MPD>{"".join(periods)}</MPD>')
             if duplicate:
@@ -1560,6 +1561,26 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
                                  [] if explicit else apart)
                 self.assertEqual(plans(west, component(1, west, 'lang="en"'), explicit=explicit,
                                        attrs=('lang="en"', '')), both)
+        for key, value, equivalent in (('lang', 'en-US', 'EN-us'), ('lang', 'zxx', 'ZXX'), ('par', '3:2', '6:4')):
+            direct, right = f'{key}="{value}"', f'{key}="{equivalent}"'
+            with self.subTest(key=key, value=value):
+                self.assertEqual(plans('', component(1, '', right), explicit=True, attrs=(direct, direct)), both)
+                self.assertEqual(plans(component(1, west, direct) + component(2, east),
+                                       component(2, east) + component('01', west, right), explicit=True), both)
+                self.assertEqual(plans('', component(1, '', right), attrs=(direct, ''), exclude=1), [])
+        self.assertEqual(plans('', component(1, '', 'lang="&#9;EN-us&#13;"'), explicit=True, attrs=('lang=" en-US "',)), both)
+        for bad in (('lang="en_US"', 'lang="fr_FR"'), ('par="1:0"', 'par="3:0"')):
+            self.assertEqual(plans('', '', explicit=True, rep_attrs=bad), [])
+        special = (None, 'mul', 'und', 'mis', 'zxx', 'en')
+        for first in special:
+            for second in special:
+                attrs = tuple(f'lang="{value}"' if value else '' for value in (first, second))
+                self.assertEqual(plans('', '', explicit=True, attrs=attrs), both if first == second else [])
+        for key, invalid in (('lang', 'en_US'), ('lang', 'KSH'), ('par', '1:0'), ('par', '0:1'),
+                             ('par', '1e0:2'), ('par', '1' * 4097 + ':1')):
+            with self.subTest(invalid=invalid[:12]):
+                attrs = (f'{key}="{invalid}"',) * 2
+                self.assertEqual(plans('', '', explicit=True, attrs=attrs), [])
         for tag in ('Viewpoint', 'Label', 'Role'):
             before = f'<{tag} schemeIdUri="urn:scheme" value="main" id="local1"/>'
             after = before.replace('local1', 'local2')

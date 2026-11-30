@@ -3323,14 +3323,38 @@ class InfoExtractor:
                     values[node.tag, node.get('schemeIdUri')].add(value)
             return {key: frozenset(items) for key, items in values.items()}
 
+        def positive_ratio(value):
+            if value and len(value) <= 4096 and (pair := re.fullmatch(r'([0-9]+):([0-9]+)', value)):
+                horizontal, vertical = map(int_or_none, pair.groups())
+                if horizontal and vertical:
+                    return Fraction(horizontal, vertical)
+            return value
+
+        def component_attributes(attrs):
+            # Keep missing fields absent for inheritance. NO_DEFAULT marks values
+            # that cannot establish continuity, including unsupported ratio magnitudes.
+            if 'lang' not in attrs and 'par' not in attrs:
+                return attrs
+            values = attrs.copy()
+            if 'lang' in attrs:
+                # xs:language inherits whitespace collapse from xs:token.
+                lang = attrs['lang'].strip(' \t\r\n') if len(attrs['lang']) <= 4096 else ''
+                values['lang'] = (lang.lower() if lang
+                                  and re.fullmatch(r'[A-Za-z]{1,8}(?:-[A-Za-z0-9]{1,8})*', lang) else NO_DEFAULT)
+            if 'par' in attrs:
+                ratio = positive_ratio(attrs['par'])
+                values['par'] = ratio if isinstance(ratio, Fraction) else NO_DEFAULT
+            return values
+
         def component_scope(adaptation):
             direct = descriptor_values(adaptation)
             components = adaptation.findall(_add_ns('ContentComponent'))
-            attributes = adaptation.attrib
-            if direct is None:
-                return None, attributes
+            attributes = component_attributes(adaptation.attrib)
+            display_lang = adaptation.get('lang')
+            if direct is None or NO_DEFAULT in attributes.values():
+                return None, attributes, display_lang
             if not components:
-                return frozenset(direct.items()), attributes
+                return frozenset(direct.items()), attributes, display_lang
 
             # A single component can declare the same properties at either level.
             # A multiplex must retain the mapping from each local component to its properties.
@@ -3338,19 +3362,20 @@ class InfoExtractor:
             for component in components:
                 if (component.attrib.keys() - {'id', 'contentType', 'lang', 'par'}
                         or any(child.tag not in component_tags for child in component)):
-                    return None, attributes
+                    return None, attributes, display_lang
                 nested = descriptor_values(component)
-                common = {k: v for k, v in component.attrib.items() if k != 'id'}
-                if (nested is None or any(direct[k] != nested[k] for k in direct.keys() & nested.keys())
+                common = component_attributes({k: v for k, v in component.attrib.items() if k != 'id'})
+                if (nested is None or NO_DEFAULT in common.values()
+                        or any(direct[k] != nested[k] for k in direct.keys() & nested.keys())
                         or any(attributes[k] != common[k] for k in attributes.keys() & common.keys())):
-                    return None, attributes
+                    return None, attributes, display_lang
                 if len(components) == 1:
-                    return frozenset((direct | nested).items()), attributes | common
+                    return frozenset((direct | nested).items()), attributes | common, component.get('lang', display_lang)
                 cid = self._mpd_adaptation_id(component.get('id'))
                 if not isinstance(cid, int) or cid in multiplex:
-                    return None, attributes
+                    return None, attributes, display_lang
                 multiplex[cid] = frozenset(common.items()), frozenset(nested.items())
-            return (frozenset(direct.items()), frozenset(multiplex.items())), attributes
+            return (frozenset(direct.items()), frozenset(multiplex.items())), attributes, display_lang
 
         def media_properties(element):
             descriptors = collections.defaultdict(set)
@@ -3400,7 +3425,7 @@ class InfoExtractor:
             for adaptation_set in period.findall(_add_ns('AdaptationSet')):
                 adaptation_base = inherited_base(period_base, adaptation_set)
                 adaption_set_ms_info = extract_multisegment_info(adaptation_set, period_ms_info)
-                scope, component_attrib = component_scope(adaptation_set)
+                scope, component_attrib, display_lang = component_scope(adaptation_set)
                 lane = (
                     self._mpd_adaptation_id(adaptation_set.get('id')), scope,
                     tuple((node.get('schemeIdUri'), node.get('value')) for node in period.findall(_add_ns('AssetIdentifier'))))
@@ -3413,8 +3438,11 @@ class InfoExtractor:
                 adaptation_properties = media_properties(adaptation_set)
                 inherited_properties = frozenset(adaptation_properties.items())
                 for representation in adaptation_set.findall(_add_ns('Representation')):
-                    representation_attrib = component_attrib.copy()
-                    representation_attrib.update(representation.attrib)
+                    declarations.append((representation.get('id'), None, None))
+                    overrides = component_attributes(representation.attrib)
+                    if NO_DEFAULT in (overrides.get('lang'), overrides.get('par')):
+                        continue
+                    representation_attrib = component_attrib | overrides
                     # According to [1, 5.3.7.2, Table 9, page 41], @mimeType is mandatory
                     mime_type = representation_attrib['mimeType']
                     content_type = representation_attrib.get('contentType', mime_type.split('/')[0])
@@ -3423,17 +3451,13 @@ class InfoExtractor:
                     # express, including multi-rate audio and channel descriptors.
                     # Representation declarations override the inherited scheme.
                     properties = media_properties(representation)
-                    sar = representation_attrib.get('sar')
-                    if sar and len(sar) <= 4096 and (pair := re.fullmatch(r'([0-9]+):([0-9]+)', sar)):
-                        horizontal, vertical = map(int_or_none, pair.groups())
-                        if horizontal and vertical:
-                            sar = Fraction(horizontal, vertical)
+                    sar = positive_ratio(representation_attrib.get('sar'))
                     configuration = (
                         mime_type, tuple(c.strip() for c in representation_attrib.get('codecs', '').split(',')),
                         tuple(representation_attrib.get('audioSamplingRate', '').split()),
                         sar, representation_attrib.get('scanType'), content_type, representation_attrib.get('par'),
+                        representation_attrib.get('lang'),
                         frozenset((adaptation_properties | properties).items()) if properties else inherited_properties)
-                    declarations.append((representation.get('id'), None, None))
 
                     codec_str = representation_attrib.get('codecs', '')
                     supplemental_codecs = representation_attrib.get(
@@ -3460,7 +3484,7 @@ class InfoExtractor:
 
                     base_url, explicit_base = inherited_base(adaptation_base, representation)
                     representation_id = representation_attrib.get('id')
-                    lang = representation_attrib.get('lang')
+                    lang = representation.get('lang', display_lang)
                     url_el = representation.find(_add_ns('BaseURL'))
                     filesize = int_or_none(url_el.attrib.get('{http://youtube.com/yt/2012/10/10}contentLength') if url_el is not None else None)
                     bandwidth = int_or_none(representation_attrib.get('bandwidth'))
@@ -3513,7 +3537,7 @@ class InfoExtractor:
                     # Bind the same media facts before addressing can reject
                     # this rendition. Even an excluded alternative can be
                     # distinguished from a healthy, differently configured one.
-                    media = tuple((k, v) for k, v in f.items() if k not in ('format_id', 'tbr', 'filesize'))
+                    media = tuple((k, v) for k, v in f.items() if k not in ('format_id', 'tbr', 'filesize', 'language'))
                     declaration = representation.get('id'), (configuration, media)
                     declarations[-1] = (*declaration, None)
                     representation_ms_info = extract_multisegment_info(representation, adaption_set_ms_info)
