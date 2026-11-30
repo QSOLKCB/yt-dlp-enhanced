@@ -397,6 +397,27 @@ class TestDASHByteRanges(unittest.TestCase):
                     self.download(self.info(fragments), name, concurrent_fragment_downloads=workers)
                 self.assertFalse((self.root / name).exists())
 
+    def test_unrelated_untagged_ordinary_fragments(self):
+        self.server.etag = None
+        info = self.info([
+            {'path': 'data'},
+            {'path': 'data'},
+            {'path': 'data2', 'byte_range': {'start': 0, 'end': 1}},
+        ])
+        self.assertTrue(self.download(info, 'untagged-other'))
+        self.assertEqual((self.root / 'untagged-other').read_bytes(), b'ABCDEFGHIJABCDEFGHIJA')
+
+    def test_lazy_guard_does_not_splice_or_publish_on_conflict(self):
+        self.server.versions = [('"v1"', DASHRangeHandler.data),
+                                ('"v2"', DASHRangeHandler.data.lower())]
+        info = self.info(lambda ctx: iter([
+            {'path': 'versioned', 'byte_range': {'start': 0, 'end': 1}},
+            {'path': 'versioned'},
+        ]))
+        with self.assertRaises(DownloadError):
+            self.download(info, 'lazy-conflict', skip_unavailable_fragments=True, http_chunk_size=4)
+        self.assertFalse((self.root / 'lazy-conflict').exists())
+
     def test_wrong_persisted_total_restarts(self):
         info = self.info([
             {'path': 'data', 'byte_range': {'start': 0, 'end': 1}},

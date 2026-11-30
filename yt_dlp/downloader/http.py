@@ -23,6 +23,26 @@ from ..utils import (
 from ..utils.networking import HTTPHeaderDict
 
 
+# Bound resource coordinates and persisted integer lengths independently of
+# the interpreter's configurable decimal-to-integer conversion limit.
+DASH_MAX_RESOURCE_SIZE = (1 << 63) - 1
+
+
+def dash_merge_extent(previous, total, lower):
+    """Positive: exact size; negative: lower bound; zero: contradiction."""
+    if previous == 0:
+        return 0
+    if previous is not None:
+        if previous > 0:
+            if lower > previous or (total is not None and total != previous):
+                return 0
+            return previous
+        lower = max(lower, -previous)
+    if total is not None:
+        return total if total >= lower else 0
+    return -lower
+
+
 def dash_resource_key(url):
     return hashlib.sha256(urllib.parse.urldefrag(url)[0].encode()).hexdigest()
 
@@ -71,13 +91,16 @@ class HttpFD(FileDownloader):
         strict_range = info_dict.get('_strict_byte_range')
         validators = info_dict.get('_dash_resource_validators')
         effective_validators = info_dict.get('_dash_effective_validators')
-        guarded_ranges = info_dict.get('_dash_guarded_ranges')
         if validators is not None:
             headers['Accept-Encoding'] = 'identity'
-            if guarded_ranges:
-                chunk_size = 0
+            # A guarded logical fragment must come from one contributing
+            # response, even when a lazy plan has not yet exposed a range.
+            chunk_size = 0
+            if not strict_range:
+                headers.pop('Range', None)
+                req_start = req_end = None
         if strict_range:
-            if req_start is None or req_end is None or not 0 <= req_start <= req_end:
+            if req_start is None or req_end is None or not 0 <= req_start <= req_end < DASH_MAX_RESOURCE_SIZE:
                 self.report_error('Invalid bounded DASH HTTP range')
                 return False
             expected_length = req_end - req_start + 1
@@ -153,6 +176,8 @@ class HttpFD(FileDownloader):
                     match = re.fullmatch(r'bytes ([0-9]+)-([0-9]+)/([0-9]+|\*)', content_range, re.I)
                     length = ctx.data.headers.get('Content-Length')
                     if (ctx.data.status != 206 or not match
+                            or any(len(value) > 19 for value in match.groups() if value != '*')
+                            or (match[3] != '*' and int(match[3]) > DASH_MAX_RESOURCE_SIZE)
                             or any(len(ctx.data.headers.get_all(name, [])) > 1 for name in (
                                 'Content-Range', 'Content-Length', 'Content-Encoding', 'Transfer-Encoding'))
                             or (ctx.data.headers.get('Transfer-Encoding', '').lower() not in ('', 'chunked'))
@@ -170,6 +195,20 @@ class HttpFD(FileDownloader):
                     ctx.dash_total = int_or_none(match[3])
                     ctx.data_len = expected_length
                     return
+                if validators is not None:
+                    length = ctx.data.headers.get('Content-Length')
+                    if (ctx.data.status != 200 or ctx.data.headers.get('Content-Range') is not None
+                            or any(len(ctx.data.headers.get_all(name, [])) > 1 for name in (
+                                'Content-Length', 'Content-Encoding', 'Transfer-Encoding'))
+                            or ctx.data.headers.get('Content-Encoding', 'identity').lower() != 'identity'
+                            or ctx.data.headers.get('Transfer-Encoding', '').lower() not in ('', 'chunked')
+                            or (length is not None and (
+                                ctx.data.headers.get('Transfer-Encoding')
+                                or not re.fullmatch(r'[0-9]{1,19}', length)
+                                or int(length) > DASH_MAX_RESOURCE_SIZE))):
+                        info_dict['_dash_integrity_failure'] = True
+                        self.report_error('Server did not return a complete identity-encoded DASH fragment')
+                        return
                 # When trying to resume, Content-Range HTTP header of response has to be checked
                 # to match the value of requested Range HTTP header. This is due to a webservers
                 # that don't support resuming and serve a whole file with no Content-Range
@@ -208,9 +247,11 @@ class HttpFD(FileDownloader):
                     # Unable to resume (requested range not satisfiable)
                     try:
                         # Open the connection again without the range header
+                        fallback_headers = HTTPHeaderDict(headers)
+                        fallback_headers.pop('Range', None)
                         ctx.data = self.ydl.urlopen(
-                            Request(url, request_data, headers))
-                        content_length = ctx.data.headers['Content-Length']
+                            Request(url, request_data, fallback_headers, extensions=request_extensions))
+                        content_length = ctx.data.headers.get('Content-Length')
                     except HTTPError as fallback_err:
                         fallback_err.close()
                         if 500 <= fallback_err.status < 600:
@@ -218,15 +259,10 @@ class HttpFD(FileDownloader):
                         raise
                     else:
                         # Examine the reported length
-                        if (content_length is not None
-                                and (ctx.resume_len - 100 < int(content_length) < ctx.resume_len + 100)):
-                            # The file had already been fully downloaded.
-                            # Explanation to the above condition: in issue #175 it was revealed that
-                            # YouTube sometimes adds or removes a few bytes from the end of the file,
-                            # changing the file size slightly and causing problems for some users. So
-                            # I decided to implement a suggested change and consider the file
-                            # completely downloaded if the file size differs less than 100 bytes from
-                            # the one in the hard drive.
+                        if ctx.data.status != 200 or ctx.data.headers.get('Content-Range') is not None:
+                            raise RetryDownload(OSError('Server did not return a complete response after HTTP 416'))
+                        if content_length is not None and int_or_none(content_length) == ctx.resume_len:
+                            # A size mismatch cannot establish completion.
                             self.report_file_already_downloaded(ctx.filename)
                             if not self.try_rename(ctx.tmpfilename, ctx.filename):
                                 raise RetryDownload(OSError('Unable to publish downloaded file'))
@@ -271,7 +307,7 @@ class HttpFD(FileDownloader):
             # However, for a test we still would like to download just a piece of a file.
             # To achieve this we limit data_len to _TEST_FILE_SIZE and manually control
             # block size when downloading a file.
-            if is_test and (data_len is None or int(data_len) > self._TEST_FILE_SIZE):
+            if is_test and validators is None and (data_len is None or int(data_len) > self._TEST_FILE_SIZE):
                 data_len = self._TEST_FILE_SIZE
 
             if strict_range:
@@ -342,9 +378,11 @@ class HttpFD(FileDownloader):
 
                 try:
                     written = ctx.stream.write(data_block)
-                    if written is not None and written != len(data_block):
+                    if written != len(data_block):
                         raise OSError('Incomplete HTTP body write')
                 except OSError as err:
+                    if validators is not None:
+                        info_dict['_dash_integrity_failure'] = True
                     self.to_stderr('\n')
                     self.report_error(f'unable to write data: {err}')
                     return False
@@ -412,6 +450,7 @@ class HttpFD(FileDownloader):
                 err = ContentTooShortError(byte_counter, int(data_len))
                 retry(err)
 
+            ctx.dash_body_length = byte_counter
             if ctx.tmpfilename != '-' and not self.try_rename(ctx.tmpfilename, ctx.filename):
                 return False
 
@@ -435,23 +474,19 @@ class HttpFD(FileDownloader):
                 if strict_range:
                     ctx.data_len = None
                 establish_connection()
-                if strict_range and ctx.data_len is None:
+                if (strict_range and ctx.data_len is None) or info_dict.get('_dash_integrity_failure'):
                     return False
                 receipt = None
+                if not download():
+                    close_stream()
+                    return False
                 if strict_range or validators is not None:
                     key = dash_resource_key(url)
                     effective = dash_resource_key(ctx.data.url)
                     validator = dash_response_validator(ctx.data)
-                    lengths = ctx.data.headers.get_all('Content-Length', [])
-                    total = ctx.dash_total if strict_range else (
-                        int_or_none(lengths[0]) if ctx.data.status == 200 and len(lengths) == 1
-                        and ctx.data.headers.get('Content-Encoding', 'identity').lower() == 'identity'
-                        and not ctx.data.headers.get('Transfer-Encoding') else None)
+                    total = ctx.dash_total if strict_range else ctx.dash_body_length
+                    lower = req_end + 1 if strict_range else total
                     receipt = (key, effective, validator, total)
-                result = download()
-                if not result:
-                    close_stream()
-                    return False
                 if receipt is not None and validators is not None:
                     totals = info_dict.get('_dash_range_totals')
                     strict_resources = info_dict.get('_dash_strict_resources')
@@ -460,22 +495,23 @@ class HttpFD(FileDownloader):
                         # attempt discarded by retry must not poison a later
                         # complete response. Ordinary lazy delivery keeps its
                         # legacy policy until a resource participates in ranges.
-                        required = strict_range or guarded_ranges or (
+                        required = strict_range or (
                             strict_resources is not None and (key in strict_resources or effective in strict_resources))
+                        extent = dash_merge_extent(totals.get(effective), total, lower) if totals is not None else None
                         mismatch = required and (
                             (key in validators and (validator is None or validators[key] != validator))
                             or (effective in effective_validators and (
                                 validator is None or effective_validators[effective] != validator))
-                            or (totals is not None and total is not None
-                                and effective in totals and totals[effective] != total))
+                            or extent == 0)
                         if not mismatch:
                             for mapping, resource in ((validators, key), (effective_validators, effective)):
                                 mapping[resource] = validator if resource not in mapping or mapping[resource] == validator else None
-                            if totals is not None and total is not None:
-                                totals[effective] = total if effective not in totals or totals[effective] == total else -1
+                            if totals is not None:
+                                totals[effective] = extent
                             if required and strict_resources is not None:
                                 strict_resources.update((key, effective))
                     if mismatch:
+                        info_dict['_dash_integrity_failure'] = True
                         if ctx.tmpfilename != '-':
                             self.try_remove(ctx.filename)
                         self.report_error('DASH resource continuity cannot be established')
@@ -484,7 +520,7 @@ class HttpFD(FileDownloader):
                     info_dict['_dash_receipt'] = receipt
                 return True
             except RetryDownload as err:
-                if strict_range or guarded_ranges:
+                if strict_range or validators is not None:
                     # No partial body is independently committed by the writer.
                     ctx.resume_len = 0
                     ctx.open_mode = 'wb'

@@ -1,5 +1,6 @@
 import hashlib
 import json
+import sys
 import threading
 import time
 import urllib.parse
@@ -18,8 +19,10 @@ class DashSegmentsFD(FragmentFD):
     FD_NAME = 'dashsegments'
 
     def real_download(self, filename, info_dict):
+        requested_formats = [{**info_dict, **fmt} for fmt in info_dict.get('requested_formats', [])]
+        guarded = any(requires_native_dash(fmt) for fmt in [info_dict, *requested_formats])
         if info_dict.get('section_start') or info_dict.get('section_end'):
-            if any(requires_native_dash(fmt) for fmt in info_dict.get('requested_formats') or [info_dict]):
+            if guarded:
                 self.report_error('Partial time sections are unsupported for native ranged DASH')
                 return False
         if 'http_dash_segments_generator' in info_dict['protocol'].split('+'):
@@ -30,20 +33,27 @@ class DashSegmentsFD(FragmentFD):
                 return False
             real_downloader = get_suitable_downloader(
                 info_dict, self.params, None, protocol='dash_frag_urls', to_stdout=(filename == '-'))
-            if any(requires_native_dash(fmt) for fmt in info_dict.get('requested_formats') or [info_dict]):
+            if guarded:
                 real_downloader = None
 
         real_start = time.time()
 
-        requested_formats = [{**info_dict, **fmt} for fmt in info_dict.get('requested_formats', [])]
         args = []
         try:
             return self._download_formats(filename, info_dict, requested_formats, args, real_downloader, real_start)
         finally:
+            primary_error = sys.exc_info()[0] is not None
+            close_error = None
             for ctx, _, _ in args:
-                if (ctx.get('dest_stream') is not None and ctx['tmpfilename'] != '-'
-                        and not ctx['dest_stream'].closed):
-                    ctx['dest_stream'].close()
+                try:
+                    if (ctx.get('dest_stream') is not None and ctx['tmpfilename'] != '-'
+                            and not ctx['dest_stream'].closed):
+                        ctx['dest_stream'].close()
+                except BaseException as err:
+                    if close_error is None:
+                        close_error = err
+            if close_error is not None and not primary_error:
+                raise close_error
 
     def _download_formats(self, filename, info_dict, requested_formats, args, real_downloader, real_start):
         for fmt in requested_formats or [info_dict]:

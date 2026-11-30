@@ -23,7 +23,8 @@ def get_suitable_downloader(info_dict, params={}, default=NO_DEFAULT, protocol=N
     protocols = (protocol or info_copy['protocol']).split('+')
     if any(proto in ('http_dash_segments', 'http_dash_segments_generator', 'dash_frag_urls')
            for proto in protocols) and any(
-            requires_native_dash(fmt) for fmt in info_copy.get('requested_formats') or [info_copy]):
+            requires_native_dash(fmt) for fmt in [
+                info_copy, *({**info_copy, **child} for child in info_copy.get('requested_formats') or [])]):
         # External fragment downloaders cannot promise per-segment ranges.
         # Multiple formats are downloaded separately by YoutubeDL.
         if protocols == ['dash_frag_urls']:

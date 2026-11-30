@@ -9,7 +9,7 @@ import tempfile
 import time
 
 from .common import FileDownloader
-from .http import HttpFD, dash_resource_key, dash_response_validator
+from .http import DASH_MAX_RESOURCE_SIZE, HttpFD, dash_resource_key, dash_response_validator
 from ..aes import aes_cbc_decrypt_bytes, unpad_pkcs7
 from ..networking import Request
 from ..networking.exceptions import HTTPError, IncompleteRead, RequestError
@@ -143,10 +143,13 @@ class FragmentFD(FileDownloader):
         fragment_info_dict['frag_resume_len'] = ctx['frag_resume_len'] = frag_resume_len
 
         cover = ctx.get('dash_cover')
-        if cover is not None:
-            success = self._download_dash_cover_fragment(ctx, cover, fragment_filename, fragment_info_dict)
-        else:
-            success, _ = ctx['dl'].download(fragment_filename, fragment_info_dict)
+        try:
+            if cover is not None:
+                success = self._download_dash_cover_fragment(ctx, cover, fragment_filename, fragment_info_dict)
+            else:
+                success, _ = ctx['dl'].download(fragment_filename, fragment_info_dict)
+        finally:
+            ctx['dash_integrity_failure'] = fragment_info_dict.get('_dash_integrity_failure', False)
         if not success:
             return False
         if fragment_info_dict.get('filetime'):
@@ -171,8 +174,15 @@ class FragmentFD(FileDownloader):
                     cover['mode'] = 'tagged'
                     return True
 
-                # Discard the probe's bytes. Every contributing byte now
-                # comes from one strictly validated bounded response.
+                # Discard the probe's observations as well as its bytes.
+                # The cover lock owns bootstrap and no snapshot fragment has
+                # been committed; a failed covering request may be retried.
+                with ctx['dash_range_lock']:
+                    ctx['dash_resource_validators'].clear()
+                    ctx['dash_effective_validators'].clear()
+                    ctx['dash_range_totals'].clear()
+                    ctx['dash_strict_resources'].clear()
+                # Every contributing byte now comes from one response.
                 headers = HTTPHeaderDict(info['http_headers'])
                 headers['Range'] = 'bytes=%d-%d' % (cover['start'], cover['end'] - 1)
                 snapshot_info = {
@@ -235,7 +245,7 @@ class FragmentFD(FileDownloader):
 
     def _append_fragment(self, ctx, frag_content):
         written = ctx['dest_stream'].write(frag_content)
-        if written is not None and written != len(frag_content):
+        if written != len(frag_content):
             raise OSError('Incomplete aggregate fragment write')
         ctx['dest_stream'].flush()
         if 'committed_fragment_index' in ctx:
@@ -255,7 +265,7 @@ class FragmentFD(FileDownloader):
             receipt = ctx.get('dash_receipt')
             if receipt is not None and not ctx.get('dash_resume_disabled'):
                 key, effective, validator, total = receipt
-                if (validator is None or total is None or total <= 0
+                if (validator is None or total is None or not 0 < total <= DASH_MAX_RESOURCE_SIZE
                         or (key not in validators and len(validators) >= 256)
                         or (effective in totals and totals[effective] != total)):
                     ctx['dash_resume_disabled'] = True
@@ -308,7 +318,7 @@ class FragmentFD(FileDownloader):
         if (not isinstance(validators, dict) or not isinstance(totals, dict)
                 or len(validators) > 256 or len(totals) > 256
                 or urls is None or ctx.get('dash_resume_has_body')
-                or any(type(key) is not str or type(total) is not int or total <= 0
+                or any(type(key) is not str or type(total) is not int or not 0 < total <= DASH_MAX_RESOURCE_SIZE
                        for key, total in totals.items())):
             return False
         # Check receipt eligibility before hashing the aggregate or opening
@@ -706,6 +716,7 @@ class FragmentFD(FileDownloader):
             ctx['last_error'] = None
             ctx.pop('fragment_filename_sanitized', None)
             ctx['dash_receipt'] = None
+            ctx['dash_integrity_failure'] = False
             headers = HTTPHeaderDict(info_dict.get('http_headers'))
             byte_range = fragment.get('byte_range')
             if byte_range:
@@ -730,11 +741,14 @@ class FragmentFD(FileDownloader):
                     retry.error = err
                     continue
                 except DownloadError:  # has own retry settings
-                    if fatal:
+                    if fatal or ctx.get('dash_integrity_failure'):
                         raise
 
         def append_fragment(frag_content, fragment, ctx):
             frag_index = fragment['frag_index']
+            if ctx.get('dash_integrity_failure'):
+                self.report_error(f'DASH fragment {frag_index} failed integrity validation')
+                return False
             if frag_content:
                 self._append_fragment(ctx, pack_func(frag_content, frag_index))
             elif not ctx.get('dash_byte_ranges') and not fragment.get('_strict_byte_range') and not is_fatal(frag_index - 1):
@@ -752,15 +766,17 @@ class FragmentFD(FileDownloader):
             def _download_fragment(fragment):
                 ctx_copy = ctx.copy()
                 download_fragment(fragment, ctx_copy)
-                return fragment, ctx_copy.get('fragment_filename_sanitized'), ctx_copy.get('dash_receipt')
+                return (fragment, ctx_copy.get('fragment_filename_sanitized'),
+                        ctx_copy.get('dash_receipt'), ctx_copy.get('dash_integrity_failure'))
 
             with tpe or concurrent.futures.ThreadPoolExecutor(max_workers) as pool:
                 try:
-                    for fragment, frag_filename, receipt in pool.map(_download_fragment, fragments):
+                    for fragment, frag_filename, receipt, integrity_failure in pool.map(_download_fragment, fragments):
                         ctx.update({
                             'fragment_filename_sanitized': frag_filename,
                             'fragment_index': fragment['frag_index'],
                             'dash_receipt': receipt,
+                            'dash_integrity_failure': integrity_failure,
                         })
                         if not append_fragment(decrypt_fragment(fragment, self._read_fragment(ctx)), fragment, ctx):
                             return False
@@ -791,7 +807,7 @@ class FragmentFD(FileDownloader):
         if finish_func is not None:
             tail = finish_func()
             written = ctx['dest_stream'].write(tail)
-            if written is not None and written != len(tail):
+            if written != len(tail):
                 raise OSError('Incomplete aggregate finalization write')
             ctx['dest_stream'].flush()
         return self._finish_frag_download(ctx, info_dict)
