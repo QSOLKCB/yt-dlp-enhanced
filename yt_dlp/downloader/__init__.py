@@ -9,6 +9,12 @@ def has_dash_byte_ranges(info_dict):
         for fragment in fragments)
 
 
+def requires_native_dash(info_dict):
+    fragments = info_dict.get('fragments')
+    return has_dash_byte_ranges(info_dict) or (
+        fragments is not None and not isinstance(fragments, (list, tuple)))
+
+
 def get_suitable_downloader(info_dict, params={}, default=NO_DEFAULT, protocol=None, to_stdout=False):
     info_dict['protocol'] = determine_protocol(info_dict)
     info_copy = info_dict.copy()
@@ -17,7 +23,7 @@ def get_suitable_downloader(info_dict, params={}, default=NO_DEFAULT, protocol=N
     protocols = (protocol or info_copy['protocol']).split('+')
     if any(proto in ('http_dash_segments', 'http_dash_segments_generator', 'dash_frag_urls')
            for proto in protocols) and any(
-            has_dash_byte_ranges(fmt) for fmt in info_copy.get('requested_formats') or [info_copy]):
+            requires_native_dash(fmt) for fmt in info_copy.get('requested_formats') or [info_copy]):
         # External fragment downloaders cannot promise per-segment ranges.
         # Multiple formats are downloaded separately by YoutubeDL.
         if protocols == ['dash_frag_urls']:

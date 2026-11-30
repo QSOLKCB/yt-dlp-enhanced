@@ -201,7 +201,9 @@ class FragmentFD(FileDownloader):
                 self._read_ytdl_file(ctx)
                 is_corrupt = ctx.get('ytdl_corrupt') is True
                 is_inconsistent = ctx['fragment_index'] > 0 and resume_len == 0
-                if ctx.get('dash_byte_ranges') and not ctx.get('extra_state', {}).get('dash_byte_ranges'):
+                if ctx.get('dash_byte_ranges') and (
+                        not isinstance(ctx.get('extra_state'), dict)
+                        or ctx['extra_state'].get('dash_byte_ranges') is not True):
                     ctx['restart_dash_fragments'] = True
                     is_inconsistent = True
                 if is_corrupt or is_inconsistent:
@@ -214,7 +216,7 @@ class FragmentFD(FileDownloader):
                     if ctx.get('dash_byte_ranges'):
                         open_mode = 'wb'
                         ctx['restart_dash_fragments'] = True
-                        ctx.setdefault('extra_state', {})['dash_byte_ranges'] = True
+                        ctx['extra_state'] = {'dash_byte_ranges': True}
                     if 'ytdl_corrupt' in ctx:
                         del ctx['ytdl_corrupt']
                     self._write_ytdl_file(ctx)
@@ -226,11 +228,17 @@ class FragmentFD(FileDownloader):
                     ctx['fragment_index'] = resume_len = 0
                 if ctx.get('dash_byte_ranges'):
                     ctx['restart_dash_fragments'] = True
-                    ctx.setdefault('extra_state', {})['dash_byte_ranges'] = True
+                    ctx['extra_state'] = {'dash_byte_ranges': True}
                     resume_len = 0
                     open_mode = 'wb'
                 self._write_ytdl_file(ctx)
                 assert ctx['fragment_index'] == 0
+
+        elif ctx.get('dash_byte_ranges'):
+            # Without a journal there is no trustworthy aggregate position.
+            ctx['restart_dash_fragments'] = True
+            resume_len = 0
+            open_mode = 'wb'
 
         dest_stream, tmpfilename = self.sanitize_open(tmpfilename, open_mode)
 
@@ -491,10 +499,11 @@ class FragmentFD(FileDownloader):
                     if fatal:
                         raise
 
-        def append_fragment(frag_content, frag_index, ctx):
+        def append_fragment(frag_content, fragment, ctx):
+            frag_index = fragment['frag_index']
             if frag_content:
                 self._append_fragment(ctx, pack_func(frag_content, frag_index))
-            elif not is_fatal(frag_index - 1):
+            elif not fragment.get('_strict_byte_range') and not is_fatal(frag_index - 1):
                 self.report_skip_fragment(frag_index, 'fragment not found')
             else:
                 ctx['dest_stream'].close()
@@ -519,7 +528,7 @@ class FragmentFD(FileDownloader):
                             'fragment_filename_sanitized': frag_filename,
                             'fragment_index': frag_index,
                         })
-                        if not append_fragment(decrypt_fragment(fragment, self._read_fragment(ctx)), frag_index, ctx):
+                        if not append_fragment(decrypt_fragment(fragment, self._read_fragment(ctx)), fragment, ctx):
                             return False
                 except KeyboardInterrupt:
                     self._finish_multiline_status()
@@ -534,7 +543,7 @@ class FragmentFD(FileDownloader):
                 try:
                     download_fragment(fragment, ctx)
                     result = append_fragment(
-                        decrypt_fragment(fragment, self._read_fragment(ctx)), fragment['frag_index'], ctx)
+                        decrypt_fragment(fragment, self._read_fragment(ctx)), fragment, ctx)
                 except KeyboardInterrupt:
                     if info_dict.get('is_live'):
                         break

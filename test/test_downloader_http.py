@@ -9,12 +9,20 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 import http.server
+import json
+import pathlib
 import re
+import tempfile
 import threading
+import xml.etree.ElementTree
 
 from test.helper import http_server_port, try_rm
 from yt_dlp import YoutubeDL
+from yt_dlp.downloader import get_suitable_downloader
+from yt_dlp.downloader.dash import DashSegmentsFD
 from yt_dlp.downloader.http import HttpFD
+from yt_dlp.extractor.common import InfoExtractor
+from yt_dlp.utils import DownloadError
 from yt_dlp.utils._utils import _YDLLogger as FakeLogger
 
 TEST_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -99,6 +107,149 @@ class TestHttpFD(unittest.TestCase):
         self.download_all({
             'http_chunk_size': 1000,
         })
+
+
+class DASHRangeHandler(http.server.BaseHTTPRequestHandler):
+    data = b'ABCDEFGHIJ'
+
+    def log_message(self, format, *args):
+        pass
+
+    def do_GET(self):
+        self.server.requests.append((self.path, self.headers.get('Range')))
+        requested = re.fullmatch(r'bytes=([0-9]+)-([0-9]+)', self.headers.get('Range', ''))
+        if self.path == '/ignore' or not requested:
+            self.send_response(200)
+            data = self.data
+        else:
+            start, end = map(int, requested.groups())
+            if self.path == '/unsatisfiable' or not 0 <= start <= end < len(self.data):
+                self.send_response(416)
+                self.send_header('Content-Range', f'bytes */{len(self.data)}')
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                return
+            self.send_response(206)
+            data = self.data[start:end + 1]
+            content_range = f'bytes {start}-{end}/{len(self.data)}'
+            if self.path == '/wrong-start':
+                content_range = f'bytes {start + 1}-{end + 1}/{len(self.data)}'
+            elif self.path == '/wrong-end':
+                content_range = f'bytes {start}-{end + 1}/{len(self.data)}'
+            elif self.path == '/junk':
+                content_range += ' junk'
+            elif self.path == '/short':
+                data = data[:-1]
+            elif self.path == '/long':
+                data += b'Z'
+            self.send_header('Content-Range', content_range)
+        if self.path not in ('/short', '/long'):
+            self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+class TestDASHByteRanges(unittest.TestCase):
+    def setUp(self):
+        self.server = http.server.HTTPServer(('127.0.0.1', 0), DASHRangeHandler)
+        self.server.requests = []
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.thread.join)
+        self.addCleanup(self.server.shutdown)
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = pathlib.Path(self.directory.name)
+        self.url = f'http://127.0.0.1:{http_server_port(self.server)}'
+        self.params = {'quiet': True, 'noprogress': True, 'cachedir': False,
+                       'logger': FakeLogger(), 'proxy': '', 'retries': 0, 'fragment_retries': 0,
+                       'skip_unavailable_fragments': False}
+
+    def info(self, fragments):
+        return {'url': self.url + '/manifest.mpd', 'protocol': 'http_dash_segments',
+                'fragment_base_url': self.url + '/', 'fragments': fragments, 'ext': 'mp4'}
+
+    def download(self, info, name, **kwargs):
+        params = {**self.params, **kwargs}
+        path = self.root / name
+        with YoutubeDL(params, auto_init=False) as ydl:
+            fd = get_suitable_downloader(info, params)
+            self.assertIs(fd, DashSegmentsFD)
+            return fd(ydl, params).download(str(path), info)[0]
+
+    def test_manifest_to_actual_bytes(self):
+        doc = xml.etree.ElementTree.fromstring(
+            '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" mediaPresentationDuration="PT4S">'
+            '<Period><AdaptationSet mimeType="audio/mp4" codecs="mp4a.40.2">'
+            '<Representation id="a"><BaseURL>data</BaseURL><SegmentList duration="2">'
+            '<Initialization range="0-0"/><SegmentURL mediaRange="4-5"/>'
+            '<SegmentURL mediaRange="2-3"/></SegmentList></Representation></AdaptationSet></Period></MPD>')
+        with YoutubeDL(self.params, auto_init=False) as ydl:
+            formats, _ = InfoExtractor(ydl)._parse_mpd_formats_and_subtitles(
+                doc, mpd_url=self.url + '/manifest.mpd', mpd_base_url=self.url + '/')
+        self.assertEqual(len(formats), 1)
+        for external in ('native', 'ffmpeg', 'aria2c'):
+            with self.subTest(external=external):
+                self.server.requests.clear()
+                self.assertTrue(self.download(formats[0].copy(), external, external_downloader=external))
+                self.assertEqual((self.root / external).read_bytes(), b'AEFCD')
+                self.assertEqual(self.server.requests, [
+                    ('/data', 'bytes=0-0'), ('/data', 'bytes=4-5'), ('/data', 'bytes=2-3')])
+
+    def test_range_response_rejection(self):
+        for mode in ('ignore', 'wrong-start', 'wrong-end', 'junk', 'short', 'long', 'unsatisfiable'):
+            with self.subTest(mode=mode):
+                info = self.info([{'path': mode, 'byte_range': {'start': 2, 'end': 5}}])
+                with self.assertRaises(DownloadError):
+                    self.download(info, mode)
+                self.assertFalse((self.root / mode).exists())
+                self.assertEqual(self.server.requests[-1], ('/' + mode, 'bytes=2-4'))
+
+    def test_range_partial_resume(self):
+        path = self.root / 'resume'
+        # A completed first fragment plus a one-byte partial second fragment.
+        (self.root / 'resume.part').write_bytes(b'A')
+        (self.root / 'resume.part-Frag2.part').write_bytes(b'E')
+        (self.root / 'resume.ytdl').write_text(json.dumps({'downloader': {
+            'current_fragment': {'index': 1}, 'extra_state': {'dash_byte_ranges': True},
+        }}), encoding='utf-8')
+        info = self.info([
+            {'path': 'data', 'byte_range': {'start': 0, 'end': 1}},
+            {'path': 'data', 'byte_range': {'start': 4, 'end': 7}},
+        ])
+        self.assertTrue(self.download(info, path.name))
+        self.assertEqual(path.read_bytes(), b'AEFG')
+        self.assertEqual(self.server.requests, [('/data', 'bytes=5-6')])
+
+    def test_legacy_range_resume_restarts(self):
+        path = self.root / 'legacy'
+        (self.root / 'legacy.part').write_bytes(DASHRangeHandler.data)
+        (self.root / 'legacy.part-Frag1.part').write_bytes(b'ABC')
+        (self.root / 'legacy.ytdl').write_text(json.dumps({'downloader': {
+            'current_fragment': {'index': 1},
+        }}), encoding='utf-8')
+        info = self.info([
+            {'path': 'data', 'byte_range': {'start': 4, 'end': 7}},
+            {'path': 'data', 'byte_range': {'start': 2, 'end': 4}},
+        ])
+        self.assertTrue(self.download(info, path.name))
+        self.assertEqual(path.read_bytes(), b'EFGCD')
+        self.assertEqual(self.server.requests, [('/data', 'bytes=4-6'), ('/data', 'bytes=2-3')])
+
+    def test_mixed_ranged_and_full_fragments(self):
+        info = self.info([
+            {'path': 'data', 'byte_range': {'start': 0, 'end': 1}},
+            {'path': 'data'},
+            {'path': 'data', 'byte_range': {'start': 9, 'end': 10}},
+        ])
+        self.assertTrue(self.download(info, 'mixed', concurrent_fragment_downloads=2))
+        self.assertEqual((self.root / 'mixed').read_bytes(), b'AABCDEFGHIJJ')
+        self.assertCountEqual(self.server.requests, [
+            ('/data', 'bytes=0-0'), ('/data', None), ('/data', 'bytes=9-9')])
 
 
 if __name__ == '__main__':

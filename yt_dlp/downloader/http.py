@@ -1,5 +1,6 @@
 import os
 import random
+import re
 import time
 
 from .common import FileDownloader
@@ -63,6 +64,7 @@ class HttpFD(FileDownloader):
             expected_length = req_end - req_start + 1
             # Strict fragment requests already have a bounded size.
             chunk_size = 0
+            headers['Accept-Encoding'] = 'identity'
 
         if self.params.get('continuedl', True):
             # Establish possible resume length
@@ -123,16 +125,20 @@ class HttpFD(FileDownloader):
             request = Request(url, request_data, headers, extensions=request_extensions)
             has_range = range_start is not None
             if has_range:
-                request.headers['Range'] = f'bytes={int(range_start)}-{range_end if range_end is not None else ""}'
+                request.headers['Range'] = f'bytes={int(range_start)}-{int_or_none(range_end) if range_end is not None else ""}'
             # Establish connection
             try:
                 ctx.data = self.ydl.urlopen(request)
                 if strict_range:
-                    start, end, total = parse_http_range(ctx.data.headers.get('Content-Range'))
+                    content_range = ctx.data.headers.get('Content-Range', '')
+                    match = re.fullmatch(r'bytes ([0-9]+)-([0-9]+)/([0-9]+|\*)', content_range, re.I)
                     length = ctx.data.headers.get('Content-Length')
-                    if (ctx.data.status != 206 or start != range_start or end != range_end
-                            or (total is not None and total <= end)
-                            or (length is not None and int_or_none(length) != end - start + 1)
+                    if (ctx.data.status != 206 or not match
+                            or int_or_none(match[1]) != range_start or int_or_none(match[2]) != range_end
+                            or (match[3] != '*' and (int_or_none(match[3]) or 0) <= range_end)
+                            or (length is not None and (
+                                not re.fullmatch(r'[0-9]+', length)
+                                or int_or_none(length) != range_end - range_start + 1))
                             or ctx.data.headers.get('Content-Encoding', 'identity').lower() != 'identity'):
                         ctx.data.close()
                         ctx.data_len = None
@@ -283,6 +289,8 @@ class HttpFD(FileDownloader):
                 if strict_range and byte_counter > expected_length:
                     close_stream()
                     ctx.data.close()
+                    if ctx.tmpfilename != '-':
+                        self.try_remove(ctx.tmpfilename)
                     self.report_error('DASH fragment response exceeds its requested byte range')
                     return False
 

@@ -1,7 +1,7 @@
 import time
 import urllib.parse
 
-from . import get_suitable_downloader, has_dash_byte_ranges
+from . import get_suitable_downloader, has_dash_byte_ranges, requires_native_dash
 from .fragment import FragmentFD
 from ..utils import DownloadError, ReExtractInfo, update_url_query, urljoin
 
@@ -22,8 +22,7 @@ class DashSegmentsFD(FragmentFD):
                 self.report_error('Live DASH videos are not supported')
             real_downloader = get_suitable_downloader(
                 info_dict, self.params, None, protocol='dash_frag_urls', to_stdout=(filename == '-'))
-            if any(has_dash_byte_ranges(fmt) or not isinstance(fmt.get('fragments'), (list, tuple))
-                   for fmt in info_dict.get('requested_formats') or [info_dict]):
+            if any(requires_native_dash(fmt) for fmt in info_dict.get('requested_formats') or [info_dict]):
                 real_downloader = None
 
         real_start = time.time()
@@ -93,7 +92,8 @@ class DashSegmentsFD(FragmentFD):
 
             byte_range = fragment.get('byte_range')
             if byte_range is not None and (
-                    type(byte_range) is not dict or set(byte_range) != {'start', 'end'}
+                    type(byte_range) is not dict or any(type(key) is not str for key in byte_range)
+                    or byte_range.keys() != {'start', 'end'}
                     or type(byte_range['start']) is not int or type(byte_range['end']) is not int
                     or not 0 <= byte_range['start'] < byte_range['end']):
                 raise DownloadError('Invalid DASH fragment byte range')
