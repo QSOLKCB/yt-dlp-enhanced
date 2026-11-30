@@ -1186,6 +1186,45 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
         self.assertEqual([f['byte_range']['start'] for f in formats[0]['fragments']], [0, 1, 2])
         self.assertEqual([f['url'] for f in formats[0]['fragments']], ['https://example.com/show/index.mpd?media=1'] * 3)
 
+    def test_mpd_ranged_ambiguous_period_is_barrier(self):
+        for rep_id in (' id="a"', ''):
+            def rep(n):
+                return (f'<Representation{rep_id}><BaseURL>pack.mp4</BaseURL><SegmentList>'
+                        f'<SegmentURL mediaRange="{n}-{n}"/></SegmentList></Representation>')
+
+            doc = xml.etree.ElementTree.fromstring(
+                '<MPD><Period><AdaptationSet mimeType="audio/mp4">' + rep(0)
+                + '</AdaptationSet></Period><Period><AdaptationSet mimeType="audio/mp4">' + rep(1) + rep(2)
+                + '</AdaptationSet></Period><Period><AdaptationSet mimeType="audio/mp4">' + rep(3)
+                + '</AdaptationSet></Period></MPD>')
+            formats, _ = self.ie._parse_mpd_formats_and_subtitles(
+                doc, mpd_url='https://example.com/manifest.mpd', mpd_base_url='https://example.com/')
+            self.assertEqual([[f['byte_range']['start'] for f in fmt['fragments']] for fmt in formats],
+                             [[0], [1], [2], [3]])
+
+    def test_mpd_exact_decimal_and_query_resolution(self):
+        doc = xml.etree.ElementTree.fromstring(
+            '<MPD><BaseURL>  ?old=1  </BaseURL><Period duration="PT1.14S">'
+            '<AdaptationSet mimeType="audio/mp4"><Representation id="a"><SegmentList timescale="100">'
+            '<SegmentTimeline><S d="57" r="-1"/></SegmentTimeline>'
+            '<SegmentURL media="?" mediaRange="0-0"/><SegmentURL media="?" mediaRange="1-1"/>'
+            '</SegmentList></Representation></AdaptationSet></Period></MPD>')
+        formats, _ = self.ie._parse_mpd_formats_and_subtitles(
+            doc, mpd_url='https://example.com/show/index.mpd', mpd_base_url='https://example.com/show/')
+        self.assertEqual(len(formats), 1)
+        self.assertEqual([f['url'] for f in formats[0]['fragments']], ['https://example.com/show/index.mpd'] * 2)
+        self.assertEqual([f['duration'] for f in formats[0]['fragments']], [0.57, 0.57])
+
+    def test_mpd_template_open_repeat(self):
+        doc = xml.etree.ElementTree.fromstring(
+            '<MPD><Period duration="PT4S"><AdaptationSet mimeType="audio/mp4"><Representation id="a">'
+            '<SegmentTemplate initialization="init" media="s-$Time$"><SegmentTimeline>'
+            '<S t="0" d="1" r="-1"/></SegmentTimeline></SegmentTemplate>'
+            '</Representation></AdaptationSet></Period></MPD>')
+        formats, _ = self.ie._parse_mpd_formats_and_subtitles(
+            doc, mpd_url='https://example.com/manifest.mpd', mpd_base_url='https://example.com/')
+        self.assertEqual([f['path'] for f in formats[0]['fragments']], ['init', 's-0', 's-1', 's-2', 's-3'])
+
     def test_mpd_segment_addressing_override(self):
         doc = xml.etree.ElementTree.fromstring(
             '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" mediaPresentationDuration="PT2S">'

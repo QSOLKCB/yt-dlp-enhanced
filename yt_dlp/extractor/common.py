@@ -2872,21 +2872,21 @@ class InfoExtractor:
         # Decide whether a metadata group is ambiguous across the entire
         # manifest, not separately in each period. A transient alternative
         # must not change the key of an already connected representation.
-        ranged = any('byte_range' in fragment for period in periods
-                     for f in period['formats'] for fragment in f.get('fragments', []))
-
-        def metadata_key(f):
+        def metadata_key(f, period):
             exclude = {'format_id', 'fragments', 'manifest_stream_number', 'is_dash_periods'}
-            if ranged and f.get('protocol') == 'http_dash_segments' and 'fragments' in f:
+            ranged = f.get('protocol') == 'http_dash_segments' and any(
+                'byte_range' in fragment for fragment in f.get('fragments', []))
+            if ranged:
                 exclude.add('fragment_base_url')
-            return tuple((k, v) for k, v in f.items() if k not in exclude)
+            lane, _, _ = period.get('representation_lanes', {}).get(id(f), (None, None, None))
+            return (ranged, lane, tuple((k, v) for k, v in f.items() if k not in exclude))
 
         groups_by_period = []
         ambiguous = set()
         for period in periods:
             groups = collections.defaultdict(list)
             for f in period['formats']:
-                groups[metadata_key(f)].append(f)
+                groups[metadata_key(f, period)].append(f)
             ambiguous.update(key for key, group in groups.items() if len(group) > 1)
             groups_by_period.append(groups)
 
@@ -2896,20 +2896,30 @@ class InfoExtractor:
                      if not fragment.get('url') else fragment)
                     for fragment in f['fragments']]
 
+        chains = {}
         for period_idx, (period, groups) in enumerate(zip(periods, groups_by_period, strict=True)):
             for format_key, group in groups.items():
                 ids = collections.Counter(f.get('format_id') for f in group)
                 for occurrence, f in enumerate(group):
                     assert 'is_dash_periods' not in f, 'format already processed'
                     f['is_dash_periods'] = True
+                    _, rep_id, connections = period.get('representation_lanes', {}).get(
+                        id(f), (None, f.get('format_id'), ()))
                     if format_key not in ambiguous:
-                        key = (format_key, None)
-                    elif f.get('format_id') and ids[f['format_id']] == 1:
-                        key = (format_key, f['format_id'])
+                        lane_key = (format_key, None)
+                    elif rep_id is not None and ids[f['format_id']] == 1:
+                        lane_key = (format_key, rep_id)
                     else:
                         # Duplicate or missing identifiers cannot safely pair
                         # ambiguous alternatives across periods.
-                        key = (format_key, period_idx, occurrence)
+                        lane_key = (format_key, period_idx, occurrence)
+                    chain = chains.get(lane_key)
+                    if chain is not None and (format_key[0] or format_key in ambiguous):
+                        last_idx, last_id, _ = chain
+                        if last_idx != period_idx - 1 and last_id not in connections:
+                            chain = None
+                    key = chain[2] if chain is not None else (lane_key, period_idx, occurrence)
+                    chains[lane_key] = (period_idx, period['id'], key)
                     if key not in formats:
                         formats[key] = f
                     elif 'fragments' in f:
@@ -2957,7 +2967,16 @@ class InfoExtractor:
             ms_info = ms_parent_info.copy()
             segment_list = element.find(_add_ns('SegmentList'))
             segment_template = element.find(_add_ns('SegmentTemplate'))
-            mode = 'list' if segment_list is not None else 'template' if segment_template is not None else None
+            segment_base = element.find(_add_ns('SegmentBase'))
+            modes = [name for name, node in (
+                ('list', segment_list), ('template', segment_template), ('base', segment_base)) if node is not None]
+            if len(modes) > 1:
+                ms_info['invalid'] = True
+                return ms_info
+            mode = modes[0] if modes else None
+            if mode == 'base' and ms_info.get('mode') in ('list', 'template'):
+                # SegmentBase/SIDX expansion is not implemented here.
+                return {'invalid': True}
             if mode is not None and mode != ms_info.get('mode'):
                 # An addressing-method change must not inherit a competing
                 # list, template, timeline or initialization descriptor.
@@ -2975,6 +2994,8 @@ class InfoExtractor:
                         ms_info['s'] = []
                         for s in s_e:
                             r = int(s.get('r', 0))
+                            if int(s.attrib['d']) <= 0:
+                                raise ValueError('Invalid DASH timeline duration')
                             ms_info['total_number'] += 1 + r
                             ms_info['s'].append({
                                 't': int(s.get('t')) if s.get('t') is not None else None,
@@ -2996,6 +3017,8 @@ class InfoExtractor:
                 segment_duration = source.get('duration')
                 if segment_duration:
                     ms_info['segment_duration'] = float(segment_duration)
+                    if not math.isfinite(ms_info['segment_duration']) or ms_info['segment_duration'] <= 0:
+                        raise ValueError('Invalid DASH segment duration')
 
             def extract_Initialization(source):
                 initialization = source.find(_add_ns('Initialization'))
@@ -3029,8 +3052,25 @@ class InfoExtractor:
             return ms_info
 
         def exact_duration(value):
+            if value is None:
+                return None
+            # Parse XML elapsed-time components before any float conversion.
+            match = re.fullmatch(
+                r'P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?', value.strip())
+            if match and any(part is not None for part in match.groups()):
+                return sum(Fraction(part or '0') * multiplier
+                           for part, multiplier in zip(match.groups(), (86400, 3600, 60, 1), strict=True))
             parsed = parse_duration(value)
             return Fraction(str(parsed)) if parsed is not None else None
+
+        def resolve_reference(base, reference):
+            # urllib.urljoin retains the inherited query for a bare "?",
+            # although an explicitly empty query replaces it (RFC 3986).
+            reference = reference.strip()
+            resolved = urllib.parse.urljoin(base, reference)
+            if reference.startswith('?') and not reference.split('#', 1)[0][1:]:
+                resolved = urllib.parse.urlunsplit(urllib.parse.urlsplit(resolved)._replace(query=''))
+            return resolved
 
         mpd_duration = exact_duration(mpd_doc.get('mediaPresentationDuration'))
         stream_numbers = collections.defaultdict(int)
@@ -3041,6 +3081,7 @@ class InfoExtractor:
                 'id': period.get('id', f'period-{period_idx}'),
                 'formats': [],
                 'subtitles': collections.defaultdict(list),
+                'representation_lanes': {},
             }
             start = exact_duration(period.get('start'))
             if start is None:
@@ -3097,10 +3138,12 @@ class InfoExtractor:
                     for element in (mpd_doc, period, adaptation_set, representation):
                         base_url_e = element.find(_add_ns('BaseURL'))
                         if base_url_e is not None and base_url_e.text:
-                            reference = base_url_e.text
+                            reference = base_url_e.text.strip()
+                            if not reference:
+                                continue
                             if not explicit_base and reference.startswith(('?', '#')) and mpd_url:
                                 base_url = mpd_url
-                            base_url = urllib.parse.urljoin(base_url, reference)
+                            base_url = resolve_reference(base_url, reference)
                             explicit_base = True
                     representation_id = representation_attrib.get('id')
                     lang = representation_attrib.get('lang')
@@ -3217,12 +3260,32 @@ class InfoExtractor:
                         continue
 
                     def make_fragment(location, byte_range):
-                        if not explicit_base and mpd_url and location.startswith(('?', '#')):
-                            location = urllib.parse.urljoin(mpd_url, location)
+                        location = location.strip()
+                        if location.startswith(('?', '#')):
+                            location = resolve_reference(base_url if explicit_base else mpd_url or base_url, location)
                         fragment = {location_key(location): location}
                         if byte_range is not None:
                             fragment['byte_range'] = byte_range
                         return fragment
+
+                    def timeline_count(timeline, idx, segment_time, remaining=None):
+                        s = timeline[idx]
+                        if s['d'] <= 0:
+                            return 0
+                        if s['r'] >= 0:
+                            return s['r'] + 1
+                        if idx + 1 < len(timeline):
+                            boundary = timeline[idx + 1]['t']
+                            return math.ceil(Fraction(boundary - segment_time, s['d'])) if boundary is not None else 0
+                        if duration is not None:
+                            end = (duration * representation_ms_info['timescale']
+                                   + representation_ms_info.get('presentation_offset', 0))
+                            return math.ceil((end - segment_time) / s['d'])
+                        return remaining or 0
+
+                    if representation_ms_info.get('mode') == 'list' and not segment_urls:
+                        self.report_warning(f'Ignoring DASH representation {format_id} without media segments')
+                        continue
 
                     if 'segment_urls' not in representation_ms_info and 'media' in representation_ms_info:
 
@@ -3264,17 +3327,23 @@ class InfoExtractor:
                                     'duration': float_or_none(segment_d, representation_ms_info['timescale']),
                                 })
 
-                            for s in representation_ms_info['s']:
+                            timeline = representation_ms_info.get('s') or []
+                            invalid_timeline = not timeline
+                            for idx, s in enumerate(timeline):
                                 if s['t'] is not None:
                                     segment_time = s['t']
                                 segment_d = s['d']
-                                add_segment_url()
-                                segment_number += 1
-                                for _ in range(s.get('r', 0)):
-                                    segment_time += segment_d
+                                count = timeline_count(timeline, idx, segment_time)
+                                if count <= 0:
+                                    invalid_timeline = True
+                                    break
+                                for _ in range(count):
                                     add_segment_url()
                                     segment_number += 1
-                                segment_time += segment_d
+                                    segment_time += segment_d
+                            if invalid_timeline:
+                                self.report_warning(f'Ignoring DASH representation {format_id} with unbounded or invalid timeline')
+                                continue
                     elif 'segment_urls' in representation_ms_info and 's' in representation_ms_info:
                         # No media template,
                         # e.g. https://www.youtube.com/watch?v=iXZV5uAYMJI
@@ -3289,20 +3358,8 @@ class InfoExtractor:
                             if s['t'] is not None:
                                 segment_time = s['t']
                             segment_duration = float_or_none(s['d'], timescale)
-                            repeat = s.get('r', 0)
                             remaining = len(segment_urls) - segment_index
-                            if repeat < 0 and s['d'] > 0:
-                                if idx + 1 < len(timeline):
-                                    boundary = timeline[idx + 1].get('t')
-                                    count = math.ceil(Fraction(boundary - segment_time, s['d'])) if boundary is not None else -1
-                                elif duration is not None and timescale:
-                                    end = duration * timescale + representation_ms_info.get('presentation_offset', 0)
-                                    count = math.ceil((end - segment_time) / s['d'])
-                                else:
-                                    # The finite SegmentURL list bounds a final open repeat.
-                                    count = remaining
-                            else:
-                                count = repeat + 1
+                            count = timeline_count(timeline, idx, segment_time, remaining)
                             if not 0 < count <= remaining or s['d'] <= 0:
                                 invalid_timeline = True
                                 break
@@ -3366,6 +3423,17 @@ class InfoExtractor:
                     if content_type in ('video', 'audio', 'image/avif', 'image/jpeg'):
                         f['manifest_stream_number'] = stream_numbers[f['url']]
                         stream_numbers[f['url']] += 1
+                        # Keep adaptation identity separate from representation
+                        # metadata; an unrelated ranged track cannot alter a
+                        # different lane's matching rule.
+                        lane = (adaptation_set.get('id'), tuple(
+                            (tag, node.get('schemeIdUri'), node.get('value'), (node.text or '').strip())
+                            for tag in ('Role', 'Label', 'Viewpoint')
+                            for node in adaptation_set.findall(_add_ns(tag))))
+                        connections = tuple(
+                            node.get('value') for node in adaptation_set.findall(_add_ns('SupplementalProperty'))
+                            if node.get('schemeIdUri') == 'urn:mpeg:dash:period-connectivity:2015')
+                        period_entry['representation_lanes'][id(f)] = (lane, representation_id, connections)
                         period_entry['formats'].append(f)
                     elif content_type == 'text':
                         period_entry['subtitles'][lang or 'und'].append(f)
