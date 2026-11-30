@@ -3014,6 +3014,7 @@ class InfoExtractor:
     # Keep a single generated representation within the existing 100k-media limit.
     # The manifest-wide allowance includes initialization and inherited list copies.
     _MPD_GENERATED_DESCRIPTOR_LIMIT = 131_072
+    _MPD_INHERITED_TIMELINE_LIMIT = 131_072
 
     def _parse_mpd_periods(self, mpd_doc, mpd_id=None, mpd_base_url='', mpd_url=None):
         """
@@ -3038,6 +3039,8 @@ class InfoExtractor:
         max_fragments = 100_000
         remaining_generated = self._MPD_GENERATED_DESCRIPTOR_LIMIT
         materialized_lists = set()
+        visited_timelines = set()
+        remaining_timeline_visits = self._MPD_INHERITED_TIMELINE_LIMIT
 
         def reserve_descriptors(count):
             nonlocal remaining_generated
@@ -3081,6 +3084,7 @@ class InfoExtractor:
                     if len(s_e) > max_fragments:
                         raise ValueError('DASH timeline exceeds fragment budget')
                     if s_e:
+                        ms_info['timeline_source'] = segment_timeline
                         ms_info['total_number'] = 0
                         ms_info['s'] = []
                         for s in s_e:
@@ -3455,6 +3459,17 @@ class InfoExtractor:
                     if representation_ms_info.get('mode') == 'list' and not segment_urls:
                         self.report_warning(f'Ignoring DASH representation {format_id} without media segments')
                         continue
+
+                    # Invalid inherited timelines can consume planning work
+                    # without yielding a single descriptor. Reserve a full pass
+                    # before scanning, including passes that stop at an error.
+                    if 's' in representation_ms_info:
+                        source = representation_ms_info['timeline_source']
+                        if source in visited_timelines:
+                            remaining_timeline_visits -= len(representation_ms_info['s'])
+                            if remaining_timeline_visits < 0:
+                                raise ExtractorError('DASH manifest exceeds the inherited timeline scan budget', expected=True)
+                        visited_timelines.add(source)
 
                     template_plan = None
                     if 'segment_urls' not in representation_ms_info and 'media' in representation_ms_info:

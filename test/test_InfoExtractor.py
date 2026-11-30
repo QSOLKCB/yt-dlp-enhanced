@@ -1181,6 +1181,23 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
         with self.assertRaisesRegex(ExtractorError, 'generated fragment budget'):
             parse(explicit + '<Representation id="a"/><Representation id="b"/>')
 
+    def test_mpd_inherited_invalid_timeline_planning_budget(self):
+        self.ie._MPD_INHERITED_TIMELINE_LIMIT = 2
+        template = ('<SegmentTemplate media="s-$Time$"><SegmentTimeline><S d="1"/>'
+                    '<S d="1" r="-2"/></SegmentTimeline></SegmentTemplate>')
+
+        def parse(count):
+            reps = ''.join(f'<Representation id="v{i}"/>' for i in range(count))
+            doc = xml.etree.ElementTree.fromstring(
+                f'<MPD><Period><AdaptationSet mimeType="video/mp4">{template}{reps}</AdaptationSet>'
+                '<AdaptationSet mimeType="video/mp4"><Representation id="good"><BaseURL>good.mp4</BaseURL>'
+                '</Representation></AdaptationSet></Period></MPD>')
+            return self.ie._parse_mpd_formats(doc)
+
+        self.assertEqual([f['format_id'] for f in parse(2)], ['good'])
+        with self.assertRaisesRegex(ExtractorError, 'inherited timeline scan budget'):
+            parse(3)
+
     def test_mpd_plans_all_periods_before_expansion(self):
         self.ie._MPD_GENERATED_DESCRIPTOR_LIMIT = 3
         period = ('<Period duration="PT2S"><AdaptationSet mimeType="video/mp4"><Representation id="v">'
