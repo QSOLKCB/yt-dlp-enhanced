@@ -6,7 +6,7 @@ import math
 import re
 import urllib.parse
 
-from ._helper import InstanceStoreMixin
+from ._helper import InstanceStoreMixin, close_http_resource
 from ..utils.networking import select_proxy
 from .common import (
     Features,
@@ -70,7 +70,6 @@ class CurlCFFIResponseReader(io.IOBase):
         return True
 
     def read(self, size=None):
-        exception_raised = True
         try:
             while self._iterator and (size is None or len(self._buffer) < size):
                 chunk = next(self._iterator, None)
@@ -85,21 +84,23 @@ class CurlCFFIResponseReader(io.IOBase):
             data = self._buffer[:size]
             self._buffer = self._buffer[size:]
 
-            # "free" the curl instance if the response is fully read.
-            # curl_cffi doesn't do this automatically and only allows one open response per thread
-            if not self._iterator and not self._buffer:
-                self.close()
-            exception_raised = False
-            return data
-        finally:
-            if exception_raised:
-                self.close()
+        except BaseException as err:
+            close_http_resource(self, err)
+            raise
+
+        # Release the curl instance when the response is fully read. curl_cffi
+        # only allows one open response per thread.
+        if not self._iterator and not self._buffer:
+            self.close()
+        return data
 
     def close(self):
         if not self.closed:
-            self._response.close()
-            self._buffer = b''
-        super().close()
+            try:
+                self._response.close()
+            finally:
+                self._buffer = b''
+                super().close()
 
 
 class CurlCFFIResponseAdapter(Response):
@@ -380,8 +381,9 @@ class CurlCFFIRH(ImpersonateRequestHandler, InstanceStoreMixin):
             if has_empty_query(location) or (location.startswith('#') and has_empty_query(previous.url)):
                 invalid_query |= not has_empty_query(following.url)
         if invalid_query:
-            response.close()
-            raise RequestError('curl_cffi could not preserve an empty query in a redirect')
+            error = RequestError('curl_cffi could not preserve an empty query in a redirect')
+            close_http_resource(response, error)
+            raise error
 
         return response
 

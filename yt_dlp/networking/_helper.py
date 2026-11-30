@@ -20,6 +20,15 @@ if typing.TYPE_CHECKING:
     from ..utils.networking import HTTPHeaderDict
 
 
+def close_http_resource(resource, primary=None):
+    try:
+        resource.close()
+    except Exception as err:
+        if primary is None:
+            raise
+        primary.add_note(f'HTTP resource cleanup also failed: {type(err).__name__}')
+
+
 def ssl_load_certs(context: ssl.SSLContext, use_certifi=True):
     if certifi and use_certifi:
         context.load_verify_locations(cafile=certifi.where())

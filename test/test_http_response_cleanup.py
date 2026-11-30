@@ -2,11 +2,14 @@ import email.message
 import pathlib
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
+
+import pytest
 
 from yt_dlp import YoutubeDL
 from yt_dlp.downloader.http import HttpFD
-from yt_dlp.networking.exceptions import TransportError
+from yt_dlp.networking import Request
+from yt_dlp.networking.exceptions import RequestError, TransportError
 from yt_dlp.utils import DownloadError
 from yt_dlp.utils._utils import _YDLLogger as FakeLogger
 
@@ -46,3 +49,67 @@ class TestHTTPResponseCleanup(unittest.TestCase):
                 if mode == 'both':
                     output.close.assert_called_once_with()
                 self.assertFalse(path.exists())
+
+
+def test_requests_adapter_read_and_close_failure():
+    adapter = pytest.importorskip('yt_dlp.networking._requests')
+    native = adapter.requests.Response()
+    native.raw = Mock(closed=False, headers={})
+    native.raw.close.side_effect = [OSError('close failed'), None]
+    primary = adapter.urllib3.exceptions.TimeoutError('read failed')
+    native.raw.read.side_effect = primary
+    response = adapter.RequestsResponseAdapter(native)
+    with pytest.raises(TransportError) as caught:
+        response.read()
+    native.raw.close.assert_called_once_with()
+    assert caught.value.cause is primary
+    assert 'OSError' in primary.__notes__[0]
+    response.close()
+
+
+def test_curl_adapter_read_and_close_failure():
+    adapter = pytest.importorskip('yt_dlp.networking._curlcffi')
+    native = adapter.curl_cffi.requests.Response()
+    primary = adapter.curl_cffi.requests.errors.RequestsError('read failed', code=adapter.CurlECode.RECV_ERROR)
+
+    def chunks():
+        yield b'x'
+        raise primary
+
+    native.iter_content = chunks
+    native.close = Mock(side_effect=OSError('close failed'))
+    response = adapter.CurlCFFIResponseAdapter(native)
+    with pytest.raises(TransportError) as caught:
+        response.read()
+    native.close.assert_called_once_with()
+    assert caught.value.cause is primary
+    assert 'OSError' in primary.__notes__[0]
+    assert response.fp.closed
+
+
+def test_requests_unrepresentable_redirect_and_close_failure():
+    adapter = pytest.importorskip('yt_dlp.networking._requests')
+    native = adapter.requests.Response()
+    native.status_code = 302
+    native.headers['Location'] = '/item?'
+    native.close = Mock(side_effect=OSError('close failed'))
+    with adapter.RequestsSession() as session, pytest.raises(RequestError, match='empty query') as caught:
+        session.get_redirect_target(native)
+    native.close.assert_called_once_with()
+    assert 'OSError' in caught.value.__notes__[0]
+
+
+def test_curl_unrepresentable_redirect_and_close_failure(monkeypatch):
+    adapter = pytest.importorskip('yt_dlp.networking._curlcffi')
+    native = adapter.curl_cffi.requests.Response()
+    native.status_code = 200
+    native.unverified_query_redirect = True
+    native.close = Mock(side_effect=OSError('close failed'))
+    session = MagicMock()
+    session.request.return_value = native
+    with adapter.CurlCFFIRH(logger=FakeLogger()) as handler:
+        monkeypatch.setattr(handler, '_get_instance', lambda **_: session)
+        with pytest.raises(RequestError, match='empty query') as caught:
+            handler.send(Request('http://fixture.invalid/item'))
+    native.close.assert_called_once_with()
+    assert 'OSError' in caught.value.__notes__[0]

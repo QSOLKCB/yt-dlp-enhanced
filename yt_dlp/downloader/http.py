@@ -7,6 +7,7 @@ import time
 
 from .common import FileDownloader
 from ..networking import Request
+from ..networking._helper import close_http_resource
 from ..networking.exceptions import (
     CertificateVerifyError,
     HTTPError,
@@ -77,15 +78,6 @@ def dash_response_validator(response):
     tags = response.headers.get_all('ETag', [])
     if len(tags) == 1 and re.fullmatch(r'"[\x21\x23-\x7e\x80-\xff]*"', tags[0]):
         return [dash_resource_key(response.url), hashlib.sha256(tags[0].encode('latin-1')).hexdigest()]
-
-
-def _close_http_resource(resource, primary=None):
-    try:
-        resource.close()
-    except Exception as err:
-        if primary is None:
-            raise
-        primary.add_note(f'HTTP resource cleanup also failed: {err}')
 
 
 class HttpFD(FileDownloader):
@@ -284,7 +276,7 @@ class HttpFD(FileDownloader):
                     ctx.open_mode = 'wb'
                 ctx.data_len = ctx.content_len = int_or_none(ctx.data.headers.get('Content-length', None))
             except HTTPError as err:
-                _close_http_resource(err, err)
+                close_http_resource(err, err)
                 if strict_range:
                     if 500 <= err.status < 600:
                         raise RetryDownload(err)
@@ -303,7 +295,7 @@ class HttpFD(FileDownloader):
                             Request(url, request_data, fallback_headers, extensions=request_extensions))
                         content_length = ctx.data.headers.get('Content-Length')
                     except HTTPError as fallback_err:
-                        _close_http_resource(fallback_err, fallback_err)
+                        close_http_resource(fallback_err, fallback_err)
                         if 500 <= fallback_err.status < 600:
                             raise RetryDownload(fallback_err)
                         raise
@@ -342,12 +334,12 @@ class HttpFD(FileDownloader):
         def close_stream(primary=None):
             stream, ctx.stream = ctx.stream, None
             if stream is not None and ctx.tmpfilename != '-':
-                _close_http_resource(stream, primary)
+                close_http_resource(stream, primary)
 
         def close_response(primary=None):
             if ctx.data is not None and not ctx.response_closed:
                 ctx.response_closed = True
-                _close_http_resource(ctx.data, primary)
+                close_http_resource(ctx.data, primary)
 
         def download():
             data_len = ctx.data.headers.get('Content-length')

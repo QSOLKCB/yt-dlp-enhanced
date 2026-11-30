@@ -36,6 +36,7 @@ import urllib3.util
 from ._helper import (
     InstanceStoreMixin,
     add_accept_encoding_header,
+    close_http_resource,
     create_connection,
     create_socks_proxy_socket,
     get_redirect_method,
@@ -141,14 +142,17 @@ class RequestsResponseAdapter(Response):
             if amt < 0:
                 amt = None
         try:
-            data = self._real_read(amt)
+            try:
+                data = self._real_read(amt)
+            except urllib3.exceptions.HTTPError as e:
+                close_http_resource(self, e)
+                raise
             # A closed raw stream may still return decoded data.
             if amt is None or (amt and not data):
                 self.close()
             return data
         # See urllib3.response.HTTPResponse.read() for exceptions raised on read
         except urllib3.exceptions.HTTPError as e:
-            self.close()
             if isinstance(e, urllib3.exceptions.SSLError):
                 raise SSLError(cause=e) from e
 
@@ -208,8 +212,9 @@ class RequestsSession(requests.sessions.Session):
     def get_redirect_target(self, response):
         target = super().get_redirect_target(response)
         if target and has_empty_query(target):
-            response.close()
-            raise RequestError('Requests cannot preserve an empty query in a redirect')
+            error = RequestError('Requests cannot preserve an empty query in a redirect')
+            close_http_resource(response, error)
+            raise error
         return target
 
     def rebuild_method(self, prepared_request, response):
