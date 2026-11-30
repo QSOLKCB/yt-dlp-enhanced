@@ -1173,7 +1173,7 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
                     {'url': 'https://example.com/other.mp4', 'byte_range': {'start': 3, 'end': 6}, 'duration': 2.0},
                 ])
 
-    def test_mpd_range_activation_is_private(self):
+    def test_mpd_range_activation(self):
         doc = xml.etree.ElementTree.fromstring(
             '<MPD><Period><AdaptationSet mimeType="video/mp4">'
             '<Representation id="ranged"><BaseURL>media.bin</BaseURL><SegmentList>'
@@ -1182,7 +1182,7 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
             '</AdaptationSet></Period></MPD>')
         formats = DummyIE(FakeYDL())._parse_mpd_formats(
             doc, mpd_url='https://example.com/manifest.mpd')
-        self.assertEqual([f['format_id'] for f in formats], ['ordinary'])
+        self.assertEqual([f['format_id'] for f in formats], ['ranged', 'ordinary'])
 
     def test_mpd_ranged_alternatives_and_open_repeat(self):
         doc = xml.etree.ElementTree.fromstring(

@@ -2864,7 +2864,7 @@ class InfoExtractor:
     # Transport activation is a separate contribution. Tests may opt in to
     # inspect the complete planner contract without exposing ranged formats to
     # a downloader that cannot yet validate and stage them safely.
-    _allow_native_dash_ranges = False
+    _allow_native_dash_ranges = True
 
     @staticmethod
     def _mpd_adaptation_id(value):

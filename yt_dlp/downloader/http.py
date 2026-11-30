@@ -66,6 +66,7 @@ class HttpFD(FileDownloader):
         # may be widened while chunking or resuming an unrelated partial file.
         caller_range = headers.get('Range')
         single_range = re.fullmatch(r'bytes=([0-9]*)-([0-9]*)', caller_range or '', re.I)
+        strict_range = info_dict.get('_strict_byte_range') is True
         req_start = req_end = None
         if single_range:
             req_start = int_or_none(single_range[1])
@@ -74,6 +75,10 @@ class HttpFD(FileDownloader):
                     or (req_start is not None and req_end is not None and req_start > req_end)):
                 self.report_error('Invalid HTTP byte selection')
                 return False
+        if strict_range and (not single_range or req_start is None or req_end is None
+                             or req_end >= (1 << 63)):
+            self.report_error('Invalid bounded DASH HTTP range')
+            return False
 
         if ctx.tmpfilename != '-' and caller_range is None and self.params.get('continuedl', True):
             # Bind any existing regular staging to the length used for resume.
@@ -141,10 +146,42 @@ class HttpFD(FileDownloader):
             request = Request(url, request_data, HTTPHeaderDict(headers), extensions=request_extensions)
             has_range = caller_range is not None or range_start is not None
             if caller_range is None and has_range:
-                request.headers['Range'] = f'bytes={int(range_start)}-{int_or_none(range_end) or ""}'
+                range_end = int_or_none(range_end)
+                request.headers['Range'] = f'bytes={int(range_start)}-{range_end if range_end is not None else ""}'
             # Establish connection
             try:
                 ctx.data = self.ydl.urlopen(request)
+                if info_dict.get('_dash_guarded') and not strict_range:
+                    if (ctx.data.status != 200 or ctx.resume_len
+                            or ctx.data.headers.get_all('Content-Range', [])
+                            or ctx.data.headers.get('Content-Encoding', 'identity').lower() != 'identity'
+                            or len(ctx.data.headers.get_all('Content-Encoding', [])) > 1
+                            or len(ctx.data.headers.get_all('Content-Length', [])) > 1):
+                        self.report_error('Invalid whole native DASH response')
+                        return
+                if strict_range:
+                    values = {name: ctx.data.headers.get_all(name, []) for name in (
+                        'Content-Range', 'Content-Length', 'Content-Encoding', 'Transfer-Encoding')}
+                    match = re.fullmatch(
+                        r'bytes ([0-9]+)-([0-9]+)/([0-9]+)', ctx.data.headers.get('Content-Range', ''), re.I)
+                    length = int_or_none(ctx.data.headers.get('Content-Length'))
+                    invalid_response = (ctx.data.status != 206 or not match
+                                        or any(len(items) > 1 for items in values.values())
+                                        or tuple(map(int, match.groups()[:2])) != (req_start, req_end)
+                                        or int(match[3]) <= req_end
+                                        or length != req_end - req_start + 1
+                                        or ctx.data.headers.get('Content-Encoding', 'identity').lower() != 'identity'
+                                        or ctx.data.headers.get('Transfer-Encoding'))
+                    if invalid_response:
+                        self.report_error(
+                            'Server did not return the requested DASH byte range '
+                            f'(status {ctx.data.status}; Content-Range '
+                            f'{ctx.data.headers.get("Content-Range")!r}; Content-Length {length!r})')
+                        return
+                    ctx.data_len = req_end - req_start + 1
+                    ctx.dash_total = int(match[3])
+                    ctx.response_validated = True
+                    return
                 if single_range:
                     content_range = ctx.data.headers.get('Content-Range', '')
                     match = re.fullmatch(r'bytes ([0-9]+)-([0-9]+)/([0-9]+|\*)', content_range, re.I)
@@ -166,7 +203,9 @@ class HttpFD(FileDownloader):
                         self.report_error('Server did not return the caller-selected HTTP byte range')
                         return
                     ctx.data_len = end - start + 1
+                    ctx.response_validated = True
                     return
+                ctx.response_validated = True
                 # When trying to resume, Content-Range HTTP header of response has to be checked
                 # to match the value of requested Range HTTP header. This is due to a webservers
                 # that don't support resuming and serve a whole file with no Content-Range
@@ -198,8 +237,12 @@ class HttpFD(FileDownloader):
                 ctx.data_len = ctx.content_len = int_or_none(ctx.data.headers.get('Content-length', None))
             except HTTPError as err:
                 close_http_resource(err, err)
+                if strict_range:
+                    if 500 <= err.status < 600:
+                        raise RetryDownload(err)
+                    raise
                 if err.status == 416:
-                    if caller_range is not None or not ctx.resume_len:
+                    if caller_range is not None or info_dict.get('_dash_guarded') or not ctx.resume_len:
                         raise
                     # Unable to resume (requested range not satisfiable)
                     try:
@@ -233,6 +276,7 @@ class HttpFD(FileDownloader):
                             }, info_dict)
                             raise SucceedDownload
                         prepare_whole_replacement()
+                        ctx.response_validated = True
                         return
                 elif err.status < 500 or err.status >= 600:
                     # Unexpected HTTP error
@@ -334,7 +378,8 @@ class HttpFD(FileDownloader):
             # block size when downloading a file.
             if single_range:
                 data_len = ctx.data_len
-            if is_test and (data_len is None or int(data_len) > self._TEST_FILE_SIZE):
+            if (not strict_range and is_test
+                    and (data_len is None or int(data_len) > self._TEST_FILE_SIZE)):
                 data_len = self._TEST_FILE_SIZE
 
             if data_len is not None:
@@ -439,7 +484,9 @@ class HttpFD(FileDownloader):
                         return False
 
                 try:
-                    ctx.stream.write(data_block)
+                    written = ctx.stream.write(data_block)
+                    if written != len(data_block):
+                        raise OSError('Incomplete HTTP body write')
                 except OSError as err:
                     self.to_stderr('\n')
                     self.report_error(f'unable to write data: {err}')
@@ -511,6 +558,19 @@ class HttpFD(FileDownloader):
             if not publish_output():
                 return False
 
+            if strict_range or info_dict.get('_dash_guarded'):
+                tags = ctx.data.headers.get_all('ETag', [])
+                validator = tags[0] if len(tags) == 1 and re.fullmatch(
+                    r'"[\x21\x23-\x7e\x80-\xff]*"', tags[0]) else None
+                info_dict['_dash_observation'] = {
+                    'requested_url': url,
+                    'effective_url': ctx.data.url,
+                    'validator': validator,
+                    'total': ctx.dash_total if strict_range else byte_counter,
+                    'start': req_start if strict_range else 0,
+                    'end': req_end + 1 if strict_range else byte_counter,
+                }
+
             # Update file modification time
             if self.params.get('updatetime'):
                 info_dict['filetime'] = self.try_utime(ctx.filename, ctx.data.headers.get('last-modified', None))
@@ -528,8 +588,12 @@ class HttpFD(FileDownloader):
 
         for retry in RetryManager(self.params.get('retries'), self.report_retry):
             ctx.response_closed = False
+            ctx.response_validated = False
+            ctx.data_len = ctx.dash_total = None
+            info_dict.pop('_dash_observation', None)
             try:
-                if establish_connection() is False:
+                if establish_connection() is False or not ctx.response_validated:
+                    close_stream()
                     return False
                 result = download()
                 if not result:

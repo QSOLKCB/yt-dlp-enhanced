@@ -9,13 +9,16 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 import http.server
-import tempfile
 import pathlib
 import re
+import tempfile
 import threading
+import xml.etree.ElementTree
 
 from test.helper import http_server_port, try_rm
 from yt_dlp import YoutubeDL
+from yt_dlp.downloader import get_suitable_downloader
+from yt_dlp.downloader.dash import DashSegmentsFD
 from yt_dlp.downloader.http import HttpFD
 from yt_dlp.networking.exceptions import HTTPError
 from yt_dlp.utils import DownloadError
@@ -691,6 +694,360 @@ class TestHttpFD(unittest.TestCase):
             }))
         with open(filename, 'rb') as stream:
             self.assertEqual(stream.read(), b'CD')
+
+
+class DASHRangeHandler(http.server.BaseHTTPRequestHandler):
+    data = b'ABCDEFGHIJ'
+
+    def log_message(self, format, *args):
+        pass
+
+    def do_GET(self):
+        requested = self.headers.get('Range')
+        self.server.requests.append((self.path, requested))
+        match = re.fullmatch(r'bytes=(\d+)-(\d+)', requested or '')
+        if self.path == '/ignore' or not match:
+            tag = self.server.tags.pop(0) if self.server.tags else self.server.etag
+            self.send_response(200)
+            if tag is not None:
+                self.send_header('ETag', tag)
+            self.send_header('Content-Length', len(self.data))
+            self.end_headers()
+            self.wfile.write(self.data)
+            return
+        start, end = map(int, match.groups())
+        if self.path == '/unsatisfiable' or not 0 <= start <= end < len(self.data):
+            self.send_response(416)
+            self.send_header('Content-Range', f'bytes */{len(self.data)}')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
+        tag = self.server.tags.pop(0) if self.server.tags else self.server.etag
+        source = self.data if self.path != '/other' else self.data.lower()
+        selected = source[start:end + 1]
+        self.send_response(206)
+        range_start, range_end = (start + 1, end + 1) if self.path == '/wrong' else (start, end)
+        self.send_header('Content-Range', f'bytes {range_start}-{range_end}/{len(source)}')
+        self.send_header('Content-Length', len(selected))
+        if tag is not None:
+            self.send_header('ETag', tag)
+        self.end_headers()
+        self.wfile.write(selected)
+
+
+class TestNativeDASHActivation(unittest.TestCase):
+    def setUp(self):
+        self.server = http.server.HTTPServer(('127.0.0.1', 0), DASHRangeHandler)
+        self.server.requests = []
+        self.server.etag = '"fixture-v1"'
+        self.server.tags = []
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.thread.join)
+        self.addCleanup(self.server.shutdown)
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = pathlib.Path(self.directory.name)
+        self.url = f'http://127.0.0.1:{http_server_port(self.server)}'
+        self.params = {
+            'quiet': True,
+            'noprogress': True,
+            'cachedir': False,
+            'logger': FakeLogger(),
+            'proxy': '',
+            'retries': 0,
+            'fragment_retries': 0,
+            'skip_unavailable_fragments': False,
+        }
+
+    def info(self, fragments):
+        return {
+            'url': f'{self.url}/manifest.mpd',
+            'protocol': 'http_dash_segments',
+            'fragment_base_url': f'{self.url}/',
+            'fragments': fragments,
+            'ext': 'mp4',
+        }
+
+    def download(self, info, name, **params):
+        options = {**self.params, **params}
+        path = self.root / name
+        with YoutubeDL(options, auto_init=False) as ydl:
+            fd = get_suitable_downloader(info, options)
+            self.assertIs(fd, DashSegmentsFD)
+            return fd(ydl, options).download(str(path), info)[0]
+
+    def test_exact_ranges_are_native_ordered_and_restart_from_zero(self):
+        info = self.info([
+            {'path': 'data', 'byte_range': {'start': 0, 'end': 1}},
+            {'path': 'data', 'byte_range': {'start': 4, 'end': 6}},
+            {'path': 'data', 'byte_range': {'start': 2, 'end': 4}},
+        ])
+        path = self.root / 'ordered'
+        path.with_suffix('.part').write_bytes(b'STALE')
+        self.assertTrue(self.download(info, path.name, external_downloader='ffmpeg'))
+        self.assertEqual(path.read_bytes(), b'AEFCD')
+        self.assertEqual(self.server.requests, [
+            ('/data', 'bytes=0-0'), ('/data', 'bytes=4-5'), ('/data', 'bytes=2-3')])
+
+    def test_nested_lazy_and_sectioned_ranges_cannot_escape_native_dispatch(self):
+        ranged = self.info([{'path': 'data', 'byte_range': {'start': 0, 'end': 1}}])
+        cases = [
+            {**ranged, 'section_start': 1},
+            {**ranged, 'fragments': 'needs re-extraction'},
+            {
+                'url': ranged['url'],
+                'protocol': 'http_dash_segments',
+                'requested_formats': [ranged],
+                'fragments': [],
+            },
+        ]
+        for info in cases:
+            with self.subTest(info=info):
+                self.assertIs(get_suitable_downloader(
+                    info, {'external_downloader': 'ffmpeg'}), DashSegmentsFD)
+
+    def test_failure_preserves_existing_destination(self):
+        path = self.root / 'staged'
+        path.write_bytes(b'OLD')
+        info = self.info([
+            {'path': 'data', 'byte_range': {'start': 0, 'end': 1}},
+            {'path': 'wrong', 'byte_range': {'start': 1, 'end': 2}},
+        ])
+        with self.assertRaises(DownloadError):
+            self.download(info, path.name, continuedl=False)
+        self.assertEqual(path.read_bytes(), b'OLD')
+
+    def test_repeated_untagged_and_changed_resources_are_refused(self):
+        info = self.info([
+            {'path': 'data', 'byte_range': {'start': 0, 'end': 1}},
+            {'path': 'data', 'byte_range': {'start': 1, 'end': 2}},
+        ])
+        for name, tags in (('untagged', [None, None]), ('changed', ['"v1"', '"v2"'])):
+            with self.subTest(name=name):
+                self.server.tags = tags
+                with self.assertRaises(DownloadError):
+                    self.download(info, name)
+                self.assertFalse((self.root / name).exists())
+
+    def test_distinct_untagged_resources_are_allowed(self):
+        self.server.etag = None
+        info = self.info([
+            {'path': 'data', 'byte_range': {'start': 0, 'end': 1}},
+            {'path': 'other', 'byte_range': {'start': 1, 'end': 3}},
+        ])
+        self.assertTrue(self.download(info, 'distinct'))
+        self.assertEqual((self.root / 'distinct').read_bytes(), b'Abc')
+
+    def test_fragment_aliases_preserve_resource_continuity(self):
+        info = self.info([
+            {'path': 'data#0', 'byte_range': {'start': 0, 'end': 1}},
+            {'path': 'data#1', 'byte_range': {'start': 1, 'end': 2}},
+        ])
+        self.server.tags = ['"v1"', '"v2"']
+        with self.assertRaises(DownloadError):
+            self.download(info, 'aliases')
+        self.assertFalse((self.root / 'aliases').exists())
+        self.server.tags = ['"v1"', '"v1"']
+        self.assertTrue(self.download(info, 'equivalent'))
+        self.assertEqual((self.root / 'equivalent').read_bytes(), b'AB')
+
+    def test_guarded_whole_response_observations(self):
+        for reverse in (False, True):
+            fragments = [
+                {'path': 'data'},
+                {'path': 'other', 'byte_range': {'start': 0, 'end': 1}},
+            ]
+            if reverse:
+                fragments.reverse()
+            name = f'mixed-{reverse}'
+            self.assertTrue(self.download(self.info(fragments), name))
+            self.assertEqual((self.root / name).read_bytes(),
+                             b'aABCDEFGHIJ' if reverse else b'ABCDEFGHIJa')
+        self.server.tags = ['"v1"', '"v2"']
+        with self.assertRaises(DownloadError):
+            self.download(self.info([
+                {'path': 'data'},
+                {'path': 'data', 'byte_range': {'start': 0, 'end': 1}},
+            ]), 'whole-changed')
+        self.assertFalse((self.root / 'whole-changed').exists())
+
+    def test_failed_guarded_reset_never_publishes(self):
+        from unittest.mock import patch
+
+        info = self.info([{'path': 'data', 'byte_range': {'start': 0, 'end': 2}}])
+        for ignoreerrors in (False, True):
+            path = self.root / f'reset-{ignoreerrors}'
+            part = pathlib.Path(f'{path}.part')
+            part.write_bytes(b'OLD')
+            remove = os.remove
+
+            def denied(filename, *args, **kwargs):
+                if str(filename) == str(part):
+                    raise PermissionError('injected aggregate removal failure')
+                return remove(filename, *args, **kwargs)
+
+            with patch('os.remove', denied), self.assertRaises(DownloadError):
+                self.download(info, path.name, ignoreerrors=ignoreerrors)
+            self.assertFalse(path.exists())
+            self.assertEqual(part.read_bytes(), b'OLD')
+        self.assertTrue(self.download(info, 'healthy'))
+        self.assertEqual((self.root / 'healthy').read_bytes(), b'AB')
+
+    def test_identity_whole_short_read_never_receives_observation(self):
+        import email.message
+        from unittest.mock import Mock
+
+        for healthy in (False, True):
+            with self.subTest(healthy=healthy):
+                headers = email.message.Message()
+                headers['Content-Length'] = '2'
+                headers['Content-Encoding'] = 'identity'
+                headers['ETag'] = '"whole"'
+                response = Mock(status=200, url=f'{self.url}/whole', headers=headers)
+                response.read.side_effect = [b'AB' if healthy else b'A', b'']
+                path = self.root / f'whole-{healthy}'
+                info = {'url': response.url, '_dash_guarded': True, '_dash_observation': {'stale': True}}
+                with YoutubeDL(self.params, auto_init=False) as ydl:
+                    ydl.urlopen = Mock(return_value=response)
+                    fd = HttpFD(ydl, self.params)
+                    if healthy:
+                        self.assertTrue(fd.real_download(str(path), info))
+                        self.assertEqual(path.read_bytes(), b'AB')
+                        self.assertEqual(info['_dash_observation']['total'], 2)
+                    else:
+                        with self.assertRaises(DownloadError):
+                            fd.real_download(str(path), info)
+                        self.assertNotIn('_dash_observation', info)
+                        self.assertFalse(path.exists())
+                response.close.assert_called_once()
+
+    def test_rejected_retry_cannot_read_or_publish(self):
+        import email.message
+        from unittest.mock import Mock
+
+        for exact, ignoreerrors in ((True, False), (False, False), (False, True)):
+            with self.subTest(exact=exact, ignoreerrors=ignoreerrors):
+                responses = []
+                for interval, body, tag in (
+                        ('2-3', b'C', '"first"'),
+                        ('2-3' if exact else '0-1', b'CD' if exact else b'AB', '"retry"')):
+                    headers = email.message.Message()
+                    headers['Content-Range'] = f'bytes {interval}/4'
+                    headers['Content-Length'] = '2'
+                    headers['ETag'] = tag
+                    response = Mock(status=206, url=f'{self.url}/clip', headers=headers)
+                    response.read.side_effect = [body, b'']
+                    responses.append(response)
+                options = {**self.params, 'retries': 1, 'ignoreerrors': ignoreerrors}
+                path = self.root / f'validated-{exact}-{ignoreerrors}'
+                info = {'url': responses[0].url, '_strict_byte_range': True,
+                        '_dash_observation': {'stale': True}, 'http_headers': {'Range': 'bytes=2-3'}}
+                with YoutubeDL(options, auto_init=False) as ydl:
+                    ydl.urlopen = Mock(side_effect=responses)
+                    try:
+                        result = HttpFD(ydl, options).real_download(str(path), info)
+                    except DownloadError:
+                        result = False
+                    self.assertEqual(result, exact)
+                    self.assertEqual(ydl.urlopen.call_count, 2)
+                if exact:
+                    self.assertEqual(path.read_bytes(), b'CD')
+                    self.assertEqual(info['_dash_observation']['start'], 2)
+                    self.assertEqual(info['_dash_observation']['end'], 4)
+                    self.assertEqual(info['_dash_observation']['validator'], '"retry"')
+                else:
+                    responses[1].read.assert_not_called()
+                    self.assertFalse(path.exists())
+                    self.assertNotIn('_dash_observation', info)
+                for response in responses:
+                    response.close.assert_called_once()
+
+    def test_ordinary_416_fallback_still_restarts(self):
+        import email.message
+        from unittest.mock import Mock
+
+        rejected = Mock(status=416, reason='Range Not Satisfiable')
+        headers = email.message.Message()
+        headers['Content-Length'] = '200'
+        response = Mock(status=200, headers=headers)
+        response.read.side_effect = [b'x' * 200, b'']
+        path = self.root / 'fallback'
+        pathlib.Path(f'{path}.part').write_bytes(b'OLD')
+        with YoutubeDL(self.params, auto_init=False) as ydl:
+            ydl.urlopen = Mock(side_effect=[HTTPError(rejected), response])
+            self.assertTrue(HttpFD(ydl, self.params).real_download(str(path), {'url': f'{self.url}/fallback'}))
+            self.assertEqual(ydl.urlopen.call_count, 2)
+        self.assertEqual(path.read_bytes(), b'x' * 200)
+        rejected.close.assert_called_once()
+        response.close.assert_called_once()
+
+    def test_ordinary_compressed_response_ignores_encoded_length(self):
+        import email.message
+        from unittest.mock import Mock
+
+        headers = email.message.Message()
+        headers['Content-Length'] = '2'
+        headers['Content-Encoding'] = 'gzip'
+        response = Mock(status=200, headers=headers)
+        response.read.side_effect = [b'ABCD', b'']
+        path = self.root / 'ordinary-decoded'
+        with YoutubeDL(self.params, auto_init=False) as ydl:
+            ydl.urlopen = Mock(return_value=response)
+            self.assertTrue(HttpFD(ydl, self.params).real_download(str(path), {'url': f'{self.url}/compressed'}))
+        self.assertEqual(path.read_bytes(), b'ABCD')
+
+    def test_guarded_416_refuses_before_fallback_or_sidefile_publication(self):
+        import email.message
+        from unittest.mock import Mock
+
+        for strict in (False, True):
+            for ignoreerrors in (False, True):
+                with self.subTest(strict=strict, ignoreerrors=ignoreerrors):
+                    headers = email.message.Message()
+                    headers['Content-Range'] = 'bytes */3'
+                    response = Mock(status=416, reason='fixture', headers=headers)
+                    options = {**self.params, 'ignoreerrors': ignoreerrors}
+                    path = self.root / f'guard-416-{strict}-{ignoreerrors}'
+                    pathlib.Path(f'{path}.part').write_bytes(b'OLD')
+                    info = {'url': f'{self.url}/guarded', '_dash_guarded': True,
+                            '_dash_observation': {'stale': True}}
+                    if strict:
+                        info.update(_strict_byte_range=True, http_headers={'Range': 'bytes=0-2'})
+                    with YoutubeDL(options, auto_init=False) as ydl:
+                        ydl.urlopen = Mock(side_effect=HTTPError(response))
+                        with self.assertRaises(HTTPError):
+                            HttpFD(ydl, options).real_download(str(path), info)
+                        ydl.urlopen.assert_called_once()
+                    response.read.assert_not_called()
+                    response.close.assert_called_once()
+                    self.assertNotIn('_dash_observation', info)
+                    self.assertFalse(path.exists())
+                    self.assertEqual(pathlib.Path(f'{path}.part').read_bytes(), b'OLD')
+
+    def test_mismatched_range_responses_are_refused(self):
+        for endpoint in ('ignore', 'wrong', 'unsatisfiable'):
+            with self.subTest(endpoint=endpoint):
+                info = self.info([{'path': endpoint, 'byte_range': {'start': 2, 'end': 5}}])
+                with self.assertRaises(DownloadError):
+                    self.download(info, endpoint)
+                self.assertFalse((self.root / endpoint).exists())
+
+    def test_parser_to_wire_inclusive_conversion(self):
+        doc = xml.etree.ElementTree.fromstring(
+            '<MPD mediaPresentationDuration="PT1S"><Period><AdaptationSet mimeType="video/mp4">'
+            '<Representation id="v"><BaseURL>data</BaseURL><SegmentList>'
+            '<Initialization range="0-0"/><SegmentURL mediaRange="2-4"/>'
+            '</SegmentList></Representation></AdaptationSet></Period></MPD>')
+        from yt_dlp.extractor.common import InfoExtractor
+
+        with YoutubeDL(self.params, auto_init=False) as ydl:
+            fmt, = InfoExtractor(ydl)._parse_mpd_formats(
+                doc, mpd_url=f'{self.url}/manifest.mpd')
+        self.assertTrue(self.download(fmt, 'converted'))
+        self.assertEqual((self.root / 'converted').read_bytes(), b'ACDE')
+        self.assertEqual(self.server.requests[-2:], [('/data', 'bytes=0-0'), ('/data', 'bytes=2-4')])
 
 
 if __name__ == '__main__':
