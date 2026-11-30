@@ -295,6 +295,10 @@ class FragmentFD(FileDownloader):
             ctx['committed_fragment_index'] = ctx['fragment_index']
         was_disabled = ctx.get('dash_resume_disabled', False)
         guarded = ctx.get('dash_resume_guard')
+        keep = self.params.get('keep_fragments', False)
+        # Only a successful unlink (or explicit retention) lets the checkpoint
+        # authorize skipping this owned sidefile on restart.
+        cleaned = not guarded or keep or self.try_remove(ctx['fragment_filename_sanitized'])
         if guarded and not was_disabled:
             ctx['dash_content_hash'].update(frag_content)
             ctx['dash_committed_bytes'] += len(frag_content)
@@ -307,7 +311,7 @@ class FragmentFD(FileDownloader):
             receipt = ctx.get('dash_receipt')
             if receipt is not None:
                 key, effective, validator, total = receipt
-            if (receipt is None or validator is None or total is None or not 0 <= total <= DASH_MAX_RESOURCE_SIZE
+            if (not cleaned or receipt is None or validator is None or total is None or not 0 <= total <= DASH_MAX_RESOURCE_SIZE
                     or (key in validators and validators[key] != validator)
                     or (key not in validators and len(validators) >= 256)
                     or (effective in totals and totals[effective] != total)):
@@ -331,14 +335,10 @@ class FragmentFD(FileDownloader):
                     'resource_count': len(validators),
                 }
         journal = self.__do_ytdl_file(ctx)
-        if journal and not guarded:
+        if journal and not (guarded and was_disabled):
             self._write_ytdl_file(ctx)
-        if not self.params.get('keep_fragments', False):
+        if not guarded and not keep:
             self.try_remove(ctx['fragment_filename_sanitized'])
-        # A verified prefix skips this fragment on restart. Finish its owned
-        # cleanup before publishing the checkpoint that can authorize the skip.
-        if journal and guarded and not was_disabled:
-            self._write_ytdl_file(ctx)
         del ctx['fragment_filename_sanitized']
 
     @staticmethod

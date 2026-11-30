@@ -9,6 +9,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 import contextlib
+import errno
 import http.server
 import itertools
 import json
@@ -694,6 +695,38 @@ class TestDASHByteRanges(unittest.TestCase):
                 self.assertEqual((self.root / name).read_bytes(), b'CAB')
                 self.assertEqual(self.server.requests, [('/data', 'bytes=1-1')])
                 self.assertEqual(sidefile.exists(), keep)
+
+    def test_checkpoint_disabled_after_suppressed_sidefile_error(self):
+        info = self.info([
+            {'path': 'data', 'byte_range': {'start': 2, 'end': 3}},
+            {'path': 'data', 'byte_range': {'start': 0, 'end': 1}},
+            {'path': 'unsatisfiable', 'byte_range': {'start': 1, 'end': 2}},
+        ])
+        sidefile = self.root / 'owned.part-Frag2'
+        lookalike = self.root / 'owned.part-Frag2.keep'
+        lookalike.write_bytes(b'keep')
+        remove = os.remove
+
+        def deny(path):
+            if pathlib.Path(path) == sidefile:
+                raise PermissionError(errno.EACCES, 'denied', path)
+            return remove(path)
+
+        params = {**self.params, 'ignoreerrors': True, 'file_access_retries': 0}
+        with patch('os.remove', deny), YoutubeDL(params, auto_init=False) as ydl:
+            self.assertFalse(DashSegmentsFD(ydl, params).download(str(self.root / 'owned'), info)[0])
+            self.assertEqual(ydl._download_retcode, 1)
+        state = json.loads((self.root / 'owned.ytdl').read_text())['downloader']['extra_state']
+        self.assertEqual(state, {'dash_resume_version': 6, 'disabled': True})
+        self.assertEqual(sidefile.read_bytes(), b'A')
+        info['fragments'][-1]['path'] = 'data'
+        self.server.requests.clear()
+        self.assertTrue(self.download(info, 'owned'))
+        self.assertEqual((self.root / 'owned').read_bytes(), b'CAB')
+        self.assertEqual(self.server.requests, [('/data', r) for r in ('bytes=2-2', 'bytes=0-0', 'bytes=1-1')])
+        self.assertFalse(self.server.head_requests)
+        self.assertFalse(sidefile.exists())
+        self.assertEqual(lookalike.read_bytes(), b'keep')
 
     def test_corrupt_checkpoint_rejected_before_head(self):
         for mode in ('old-version', 'oversized', 'partial-json', 'invalid-digest', 'count'):

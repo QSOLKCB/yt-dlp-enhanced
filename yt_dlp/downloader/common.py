@@ -260,6 +260,7 @@ class FileDownloader:
     def try_remove(self, filename):
         if os.path.isfile(filename):
             os.remove(filename)
+            return True
 
     @wrap_file_access('rename')
     def try_rename(self, old_filename, new_filename):
