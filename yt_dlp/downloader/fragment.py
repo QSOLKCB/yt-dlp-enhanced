@@ -524,7 +524,7 @@ class FragmentFD(FileDownloader):
 
         result = True
         try:
-            for tpe, job in spins:
+            for _, job in spins:
                 try:
                     result = future_result(job) and result
                 except KeyboardInterrupt:
@@ -533,7 +533,7 @@ class FragmentFD(FileDownloader):
             interrupt_trigger[0] = False
             raise
         finally:
-            for tpe, job in spins:
+            for tpe, _ in spins:
                 tpe.shutdown(wait=True)
         if not interrupt_trigger[0] and not is_live:
             raise KeyboardInterrupt
