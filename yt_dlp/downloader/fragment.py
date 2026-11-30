@@ -456,7 +456,15 @@ class FragmentFD(FileDownloader):
         # so returning a intermediate result here instead of KeyboardInterrupt on live
         return result
 
-    def download_and_append_fragments(
+    def download_and_append_fragments(self, ctx, fragments, info_dict, **kwargs):
+        try:
+            return self._download_and_append_fragments(ctx, fragments, info_dict, **kwargs)
+        finally:
+            # The aggregate belongs to the writer, even when a fragment worker fails.
+            if ctx['tmpfilename'] != '-' and not ctx['dest_stream'].closed:
+                ctx['dest_stream'].close()
+
+    def _download_and_append_fragments(
             self, ctx, fragments, info_dict, *, is_fatal=(lambda idx: False),
             pack_func=(lambda content, idx: content), finish_func=None,
             tpe=None, interrupt_trigger=(True, )):
@@ -479,8 +487,6 @@ class FragmentFD(FileDownloader):
             fatal = fragment.get('_strict_byte_range') or is_fatal(fragment.get('index') or (frag_index - 1))
 
             def error_callback(err, count, retries):
-                if fatal and count > retries:
-                    ctx['dest_stream'].close()
                 self.report_retry(err, count, retries, frag_index, fatal)
                 ctx['last_error'] = err
 
@@ -506,7 +512,6 @@ class FragmentFD(FileDownloader):
             elif not fragment.get('_strict_byte_range') and not is_fatal(frag_index - 1):
                 self.report_skip_fragment(frag_index, 'fragment not found')
             else:
-                ctx['dest_stream'].close()
                 self.report_error(f'fragment {frag_index} not found, unable to continue')
                 return False
             return True

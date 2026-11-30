@@ -224,6 +224,25 @@ class TestDASHByteRanges(unittest.TestCase):
         self.assertEqual(path.read_bytes(), b'AEFG')
         self.assertEqual(self.server.requests, [('/data', 'bytes=5-6')])
 
+    def test_rejected_range_preserves_completed_fragments(self):
+        for workers in (1, 2):
+            with self.subTest(workers=workers):
+                path = self.root / f'retry-{workers}'
+                info = self.info([
+                    {'path': 'data', 'byte_range': {'start': 0, 'end': 1}},
+                    {'path': 'unsatisfiable', 'byte_range': {'start': 4, 'end': 7}},
+                ])
+                with self.assertRaises(DownloadError):
+                    self.download(info, path.name, concurrent_fragment_downloads=workers)
+                self.assertFalse(path.exists())
+                self.assertEqual(path.with_suffix('.part').read_bytes(), b'A')
+
+                self.server.requests.clear()
+                info['fragments'][1]['path'] = 'data'
+                self.assertTrue(self.download(info, path.name, concurrent_fragment_downloads=workers))
+                self.assertEqual(self.server.requests, [('/data', 'bytes=4-6')])
+                self.assertEqual(path.read_bytes(), b'AEFG')
+
     def test_legacy_range_resume_restarts(self):
         path = self.root / 'legacy'
         (self.root / 'legacy.part').write_bytes(DASHRangeHandler.data)
