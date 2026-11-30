@@ -2954,21 +2954,22 @@ class InfoExtractor:
         for track, members in records.items():
             if track in explicit or not all(track) or len(members) < 2:
                 continue
-            # A shared asset and named rendition can identify a show without
-            # explicit edges. Preserve boundaries between different assets/views.
-            for (_, _, assets), group in itertools.groupby(members, key=lambda m: m[1][:3]):
-                if not assets or not all(scheme and value for scheme, value in assets):
-                    continue
-                rows = list(group)
+            # An asset can recur after an interlude. Match exclusions on its
+            # identifier and view, independently of the document order.
+            by_asset = collections.defaultdict(list)
+            for idx, lane, _, f in members:
+                if lane[2] and all(scheme and value for scheme, value in lane[2]):
+                    by_asset[lane[:3]].append((idx, lane, f))
+            for rows in by_asset.values():
                 if len(rows) < 2 or any(periods[i]['adaptation_counts'][track[0]] != 1 for i, *_ in rows):
                     continue
-                available = [(lane, f) for _, lane, _, f in rows if f is not None]
+                available = [(lane, f) for _, lane, f in rows if f is not None]
                 if len(available) == len(rows):
                     first = rows[0][0]
                     # Without explicit edges, competing renditions, gaps and
                     # non-fragmented media retain their ordinary selection rules.
                     if any(i != first + n or len(declared[i, track[0]]) != 1 or f.get('protocol') != 'http_dash_segments'
-                           for n, (i, _, _, f) in enumerate(rows)):
+                           for n, (i, _, f) in enumerate(rows)):
                         continue
                     if len({media_config(lane, f) for lane, f in available}) == 1:
                         for _, f in available:

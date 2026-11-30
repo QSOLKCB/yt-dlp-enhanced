@@ -1306,6 +1306,7 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
                 self.assertEqual(paths(*(period(i, invalid=i == rejected) for i in range(3)),
                                        period(3, asset='other')), [['s3']])
         self.assertEqual(paths(*(period(i) for i in range(3))), [['s0', 's1', 's2']])
+        self.assertEqual(paths(period(0, invalid=True), period(1, asset='other'), period(2)), [['s1']])
 
     def test_mpd_connected_sar(self):
         def period(idx, sar):
