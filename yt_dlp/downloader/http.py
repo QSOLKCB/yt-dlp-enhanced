@@ -3,6 +3,7 @@ import os
 import random
 import re
 import time
+import urllib.parse
 
 from .common import FileDownloader
 from ..networking import Request
@@ -23,7 +24,7 @@ from ..utils.networking import HTTPHeaderDict
 
 
 def dash_resource_key(url):
-    return hashlib.sha256(url.encode()).hexdigest()
+    return hashlib.sha256(urllib.parse.urldefrag(url)[0].encode()).hexdigest()
 
 
 def dash_response_validator(response):
@@ -69,6 +70,9 @@ class HttpFD(FileDownloader):
         req_start, req_end, _ = parse_http_range(headers.get('Range'))
         strict_range = info_dict.get('_strict_byte_range')
         validators = info_dict.get('_dash_resource_validators')
+        effective_validators = info_dict.get('_dash_effective_validators')
+        if validators is not None:
+            headers['Accept-Encoding'] = 'identity'
         if strict_range:
             if req_start is None or req_end is None or not 0 <= req_start <= req_end:
                 self.report_error('Invalid bounded DASH HTTP range')
@@ -148,6 +152,7 @@ class HttpFD(FileDownloader):
                     if (ctx.data.status != 206 or not match
                             or any(len(ctx.data.headers.get_all(name, [])) > 1 for name in (
                                 'Content-Range', 'Content-Length', 'Content-Encoding', 'Transfer-Encoding'))
+                            or (ctx.data.headers.get('Transfer-Encoding', '').lower() not in ('', 'chunked'))
                             or (length is not None and ctx.data.headers.get('Transfer-Encoding'))
                             or int_or_none(match[1]) != range_start or int_or_none(match[2]) != range_end
                             or (match[3] != '*' and (int_or_none(match[3]) or 0) <= range_end)
@@ -170,6 +175,7 @@ class HttpFD(FileDownloader):
                             ctx.data_len = None
                             self.report_error('Inconsistent DASH resource length')
                             return
+                    ctx.dash_total = total
                     ctx.data_len = expected_length
                     return
                 # When trying to resume, Content-Range HTTP header of response has to be checked
@@ -201,8 +207,8 @@ class HttpFD(FileDownloader):
                     ctx.open_mode = 'wb'
                 ctx.data_len = ctx.content_len = int_or_none(ctx.data.headers.get('Content-length', None))
             except HTTPError as err:
+                err.close()
                 if strict_range:
-                    err.close()
                     if 500 <= err.status < 600:
                         raise RetryDownload(err)
                     raise
@@ -214,6 +220,7 @@ class HttpFD(FileDownloader):
                             Request(url, request_data, headers))
                         content_length = ctx.data.headers['Content-Length']
                     except HTTPError as err:
+                        err.close()
                         if err.status < 500 or err.status >= 600:
                             raise
                     else:
@@ -228,7 +235,8 @@ class HttpFD(FileDownloader):
                             # completely downloaded if the file size differs less than 100 bytes from
                             # the one in the hard drive.
                             self.report_file_already_downloaded(ctx.filename)
-                            self.try_rename(ctx.tmpfilename, ctx.filename)
+                            if not self.try_rename(ctx.tmpfilename, ctx.filename):
+                                raise RetryDownload(OSError('Unable to publish downloaded file'))
                             self._hook_progress({
                                 'filename': ctx.filename,
                                 'status': 'finished',
@@ -409,7 +417,8 @@ class HttpFD(FileDownloader):
                 err = ContentTooShortError(byte_counter, int(data_len))
                 retry(err)
 
-            self.try_rename(ctx.tmpfilename, ctx.filename)
+            if ctx.tmpfilename != '-' and not self.try_rename(ctx.tmpfilename, ctx.filename):
+                return False
 
             # Update file modification time
             if self.params.get('updatetime'):
@@ -435,12 +444,25 @@ class HttpFD(FileDownloader):
                     return False
                 if validators is not None:
                     key = dash_resource_key(url)
+                    effective = dash_resource_key(ctx.data.url)
                     validator = dash_response_validator(ctx.data)
                     with info_dict['_dash_range_lock']:
-                        previous = validators.setdefault(key, validator)
-                    if previous is not None and previous != validator:
-                        self.report_error('DASH resource validator changed')
+                        # Distinguish an unseen resource from one observed
+                        # without a usable strong validator. Different request
+                        # aliases can converge on the same effective resource.
+                        mismatch = (
+                            (key in validators and (validator is None or validators[key] != validator))
+                            or (effective in effective_validators and (
+                                validator is None or effective_validators[effective] != validator)))
+                        if not mismatch:
+                            validators[key] = effective_validators[effective] = validator
+                    if mismatch:
+                        self.report_error('DASH resource continuity cannot be established')
                         return False
+                    # This receipt is private to the fragment worker. The
+                    # writer persists it only after the corresponding append.
+                    total = ctx.dash_total if strict_range else int_or_none(ctx.data.headers.get('Content-Length'))
+                    info_dict['_dash_receipt'] = (key, effective, validator, total)
                 return download()
             except RetryDownload as err:
                 if strict_range:
@@ -461,7 +483,7 @@ class HttpFD(FileDownloader):
                 close_stream()
                 raise
             finally:
-                if (strict_range or validators is not None) and ctx.data is not None:
+                if ctx.data is not None:
                     ctx.data.close()
                     ctx.data = None
         return False

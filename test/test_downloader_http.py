@@ -119,16 +119,30 @@ class DASHRangeHandler(http.server.BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.server.head_requests.append(self.path)
         self.send_response(200)
-        self.send_header('ETag', self.server.etag)
+        if self.server.etag:
+            self.send_header('ETag', self.server.etag)
         self.send_header('Content-Length', str(len(self.data)))
         self.end_headers()
 
     def do_GET(self):
         self.server.requests.append((self.path, self.headers.get('Range')))
+        if self.path in ('/alias1', '/alias2'):
+            self.send_response(302)
+            self.send_header('Location', '/versioned')
+            self.end_headers()
+            return
+        if self.path == '/ordinary-error':
+            self.send_error(404)
+            return
+        tag = self.server.etag
+        source = self.data
+        if self.path == '/versioned':
+            version = self.server.versions.pop(0)
+            tag, source = version
         requested = re.fullmatch(r'bytes=([0-9]+)-([0-9]+)', self.headers.get('Range', ''))
         if self.path == '/ignore' or not requested:
             self.send_response(200)
-            data = self.data
+            data = source
         else:
             start, end = map(int, requested.groups())
             if self.path == '/unsatisfiable' or not 0 <= start <= end < len(self.data):
@@ -138,7 +152,7 @@ class DASHRangeHandler(http.server.BaseHTTPRequestHandler):
                 self.end_headers()
                 return
             self.send_response(206)
-            data = self.data[start:end + 1]
+            data = source[start:end + 1]
             content_range = f'bytes {start}-{end}/{len(self.data)}'
             if self.path == '/wrong-start':
                 content_range = f'bytes {start + 1}-{end + 1}/{len(self.data)}'
@@ -153,8 +167,8 @@ class DASHRangeHandler(http.server.BaseHTTPRequestHandler):
             self.send_header('Content-Range', content_range)
         if self.path not in ('/short', '/long'):
             self.send_header('Content-Length', str(len(data)))
-        if self.server.etag:
-            self.send_header('ETag', self.server.etag)
+        if tag:
+            self.send_header('ETag', tag)
         self.end_headers()
         with contextlib.suppress(BrokenPipeError, ConnectionResetError):
             self.wfile.write(data)
@@ -166,6 +180,7 @@ class TestDASHByteRanges(unittest.TestCase):
         self.server.requests = []
         self.server.head_requests = []
         self.server.etag = '"fixture-v1"'
+        self.server.versions = []
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.addCleanup(self.server.server_close)
@@ -293,13 +308,60 @@ class TestDASHByteRanges(unittest.TestCase):
                 ])
                 with self.assertRaises(DownloadError):
                     self.download(info, mode)
-                if mode == 'changed-etag':
-                    self.server.etag = '"fixture-v2"'
+                # Even if the next attempt has a valid tag, the old
+                # unvalidated prefix must not be reused.
+                self.server.etag = '"fixture-v2"'
                 info['fragments'][1]['path'] = 'data'
                 self.server.requests.clear()
                 self.assertTrue(self.download(info, mode))
                 self.assertEqual((self.root / mode).read_bytes(), b'AEFG')
                 self.assertEqual(self.server.requests, [('/data', 'bytes=0-0'), ('/data', 'bytes=4-6')])
+
+    def test_effective_resource_continuity(self):
+        for workers in (1, 2):
+            for first, second in ((None, '"v2"'), ('W/"v1"', '"v2"'),
+                                  ('"v1"', '"v2"'), ('"v1"', None), (None, None)):
+                with self.subTest(workers=workers, first=first, second=second):
+                    self.server.versions = [(first, DASHRangeHandler.data),
+                                            (second, DASHRangeHandler.data.lower())]
+                    name = f'version-{workers}-{len(self.server.requests)}'
+                    info = self.info([
+                        {'path': 'alias1', 'byte_range': {'start': 0, 'end': 1}},
+                        {'path': 'alias2', 'byte_range': {'start': 4, 'end': 6}},
+                    ])
+                    with self.assertRaises(DownloadError):
+                        self.download(info, name, concurrent_fragment_downloads=workers)
+                    self.assertFalse((self.root / name).exists())
+
+    def test_wrong_persisted_total_restarts(self):
+        info = self.info([
+            {'path': 'data', 'byte_range': {'start': 0, 'end': 1}},
+            {'path': 'unsatisfiable', 'byte_range': {'start': 4, 'end': 7}},
+        ])
+        with self.assertRaises(DownloadError):
+            self.download(info, 'total')
+        journal = self.root / 'total.ytdl'
+        state = json.loads(journal.read_text(encoding='utf-8'))
+        totals = state['downloader']['extra_state']['totals']
+        self.assertEqual(list(totals.values()), [10])
+        totals[next(iter(totals))] = 999
+        journal.write_text(json.dumps(state), encoding='utf-8')
+        info['fragments'][1]['path'] = 'data'
+        self.server.requests.clear()
+        self.assertTrue(self.download(info, 'total'))
+        self.assertEqual((self.root / 'total').read_bytes(), b'AEFG')
+        self.assertEqual(self.server.requests, [('/data', 'bytes=0-0'), ('/data', 'bytes=4-6')])
+
+    def test_ordinary_resume_without_etag(self):
+        self.server.etag = None
+        info = self.info([{'path': 'data'}, {'path': 'ordinary-error'}])
+        with self.assertRaises(DownloadError):
+            self.download(info, 'ordinary')
+        info['fragments'][1]['path'] = 'data2'
+        self.server.requests.clear()
+        self.assertTrue(self.download(info, 'ordinary'))
+        self.assertEqual((self.root / 'ordinary').read_bytes(), DASHRangeHandler.data * 2)
+        self.assertEqual(self.server.requests, [('/data2', None)])
 
     def test_legacy_range_resume_restarts(self):
         path = self.root / 'legacy'

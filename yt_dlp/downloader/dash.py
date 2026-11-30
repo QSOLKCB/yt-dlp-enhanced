@@ -60,9 +60,12 @@ class DashSegmentsFD(FragmentFD):
                 'live': 'is_from_start' if fmt.get('is_from_start') else fmt.get('is_live'),
                 'total_frags': fragment_count,
                 'dash_byte_ranges': requires_native_dash(fmt),
-                'dash_resume_guard': not real_downloader,
+                'dash_resume_guard': requires_native_dash(fmt),
                 'dash_range_totals': {},
                 'dash_resource_validators': {},
+                'dash_effective_validators': {},
+                'dash_committed_validators': {},
+                'dash_committed_totals': {},
                 'dash_range_lock': threading.Lock(),
             }
 
@@ -135,8 +138,9 @@ class DashSegmentsFD(FragmentFD):
                 continue
             fragment_url = fragment.get('url')
             if not fragment_url:
-                assert fragment_base_url
-                fragment_url = urljoin(fragment_base_url, fragment['path'])
+                fragment_url = urljoin(fragment_base_url, fragment.get('path'))
+            if not fragment_url:
+                raise DownloadError('DASH fragment has no resolvable locator')
             if extra_query:
                 fragment_url = update_url_query(fragment_url, extra_query)
 
