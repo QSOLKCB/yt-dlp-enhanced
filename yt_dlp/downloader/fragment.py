@@ -294,7 +294,8 @@ class FragmentFD(FileDownloader):
         if 'committed_fragment_index' in ctx:
             ctx['committed_fragment_index'] = ctx['fragment_index']
         was_disabled = ctx.get('dash_resume_disabled', False)
-        if ctx.get('dash_resume_guard') and not was_disabled:
+        guarded = ctx.get('dash_resume_guard')
+        if guarded and not was_disabled:
             ctx['dash_content_hash'].update(frag_content)
             ctx['dash_committed_bytes'] += len(frag_content)
             index = ctx['fragment_index']
@@ -329,10 +330,15 @@ class FragmentFD(FileDownloader):
                     'receipts_sha256': ctx['dash_receipts_hash'].hexdigest(),
                     'resource_count': len(validators),
                 }
-        if self.__do_ytdl_file(ctx) and not (ctx.get('dash_resume_guard') and was_disabled):
+        journal = self.__do_ytdl_file(ctx)
+        if journal and not guarded:
             self._write_ytdl_file(ctx)
         if not self.params.get('keep_fragments', False):
             self.try_remove(ctx['fragment_filename_sanitized'])
+        # A verified prefix skips this fragment on restart. Finish its owned
+        # cleanup before publishing the checkpoint that can authorize the skip.
+        if journal and guarded and not was_disabled:
+            self._write_ytdl_file(ctx)
         del ctx['fragment_filename_sanitized']
 
     @staticmethod

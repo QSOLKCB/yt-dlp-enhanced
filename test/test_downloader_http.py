@@ -17,6 +17,7 @@ import re
 import tempfile
 import threading
 import xml.etree.ElementTree
+from unittest.mock import patch
 
 from test.helper import http_server_port, try_rm
 from yt_dlp import YoutubeDL
@@ -669,6 +670,30 @@ class TestDASHByteRanges(unittest.TestCase):
         self.assertEqual(self.server.head_requests, ['/versioned'])
         self.assertEqual(self.server.requests, [('/versioned', 'bytes=4-6')])
         self.assertFalse((self.root / 'raced').exists())
+
+    def test_sidefile_cleanup_at_checkpoint_replacement(self):
+        info = self.info([
+            {'path': 'data', 'byte_range': {'start': i, 'end': i + 1}} for i in (2, 0, 1)])
+        write = DashSegmentsFD._write_ytdl_file
+
+        def interrupt(fd, ctx):
+            write(fd, ctx)
+            if ctx.get('committed_fragment_index') == 2:
+                raise OSError('after checkpoint replacement')
+
+        for keep in (False, True):
+            with self.subTest(keep=keep):
+                name = f'cleanup-{keep}'
+                sidefile = self.root / f'{name}.part-Frag2'
+                with patch.object(DashSegmentsFD, '_write_ytdl_file', interrupt), self.assertRaisesRegex(
+                        OSError, 'after checkpoint replacement'):
+                    self.download(info, name, keep_fragments=keep)
+                self.assertEqual(sidefile.exists(), keep)
+                self.server.requests.clear()
+                self.assertTrue(self.download(info, name, keep_fragments=keep))
+                self.assertEqual((self.root / name).read_bytes(), b'CAB')
+                self.assertEqual(self.server.requests, [('/data', 'bytes=1-1')])
+                self.assertEqual(sidefile.exists(), keep)
 
     def test_corrupt_checkpoint_rejected_before_head(self):
         for mode in ('old-version', 'oversized', 'partial-json', 'invalid-digest', 'count'):
