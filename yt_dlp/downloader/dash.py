@@ -76,6 +76,8 @@ class DashSegmentsFD(FragmentFD):
                 'dash_resource_validators': {},
                 'dash_effective_validators': {},
                 'dash_strict_resources': set(),
+                'dash_alias_targets': {},
+                'dash_conflicting_resources': set(),
                 'dash_committed_validators': {},
                 'dash_committed_totals': {},
                 'dash_range_lock': threading.Lock(),

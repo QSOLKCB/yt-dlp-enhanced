@@ -5,6 +5,7 @@ import json
 import math
 import os
 import struct
+import sys
 import tempfile
 import time
 
@@ -128,6 +129,8 @@ class FragmentFD(FileDownloader):
             fragment_info_dict['_dash_range_lock'] = ctx['dash_range_lock']
             fragment_info_dict['_dash_range_totals'] = ctx['dash_range_totals']
             fragment_info_dict['_dash_strict_resources'] = ctx['dash_strict_resources']
+            fragment_info_dict['_dash_alias_targets'] = ctx['dash_alias_targets']
+            fragment_info_dict['_dash_conflicting_resources'] = ctx['dash_conflicting_resources']
             fragment_info_dict['_dash_guarded_ranges'] = ctx.get('dash_byte_ranges')
             # Sidefiles have no committed identity/content receipt. This also
             # covers a formerly ranged sidefile now used by an ordinary segment.
@@ -162,7 +165,12 @@ class FragmentFD(FileDownloader):
         # Bootstrap once, even with concurrent workers. Tagged responses
         # need no snapshot; release the lock before their later downloads.
         with cover['lock']:
+            if cover['mode'] == 'failed':
+                return False
             if cover['mode'] is None:
+                # A failed bootstrap is terminal for this download, not a
+                # fresh retry budget for every waiting worker.
+                cover['mode'] = 'failed'
                 success, _ = ctx['dl'].download(filename, info)
                 if not success:
                     return False
@@ -174,6 +182,10 @@ class FragmentFD(FileDownloader):
                     cover['mode'] = 'tagged'
                     return True
 
+                self.try_remove(filename)
+                if os.path.lexists(filename):
+                    self.report_error('Unable to discard DASH probe sidefile')
+                    return False
                 # Discard the probe's observations as well as its bytes.
                 # The cover lock owns bootstrap and no snapshot fragment has
                 # been committed; a failed covering request may be retried.
@@ -182,6 +194,8 @@ class FragmentFD(FileDownloader):
                     ctx['dash_effective_validators'].clear()
                     ctx['dash_range_totals'].clear()
                     ctx['dash_strict_resources'].clear()
+                    ctx['dash_alias_targets'].clear()
+                    ctx['dash_conflicting_resources'].clear()
                 # Every contributing byte now comes from one response.
                 headers = HTTPHeaderDict(info['http_headers'])
                 headers['Range'] = 'bytes=%d-%d' % (cover['start'], cover['end'] - 1)
@@ -375,6 +389,7 @@ class FragmentFD(FileDownloader):
         ctx['dash_committed_totals'].update(verified_totals)
         ctx['dash_strict_resources'].update(verified)
         ctx['dash_strict_resources'].update(verified_effective)
+        ctx['dash_alias_targets'].update((key, {value[0]}) for key, value in verified.items())
         ctx.update(dash_prefix_hash=prefix, dash_content_hash=content, dash_committed_bytes=resume_len or 0)
         return True
 
@@ -427,6 +442,9 @@ class FragmentFD(FileDownloader):
                 ctx['dash_range_totals'].clear()
                 ctx['dash_committed_validators'].clear()
                 ctx['dash_committed_totals'].clear()
+                ctx['dash_strict_resources'].clear()
+                ctx['dash_alias_targets'].clear()
+                ctx['dash_conflicting_resources'].clear()
             if journal:
                 self._write_ytdl_file(ctx)
         elif self.__do_ytdl_file(ctx):
@@ -698,7 +716,12 @@ class FragmentFD(FileDownloader):
         finally:
             # The aggregate belongs to the writer, even when a fragment worker fails.
             if ctx['tmpfilename'] != '-' and not ctx['dest_stream'].closed:
-                ctx['dest_stream'].close()
+                primary_error = sys.exc_info()[0] is not None
+                try:
+                    ctx['dest_stream'].close()
+                except BaseException:
+                    if not primary_error:
+                        raise
 
     def _download_and_append_fragments(
             self, ctx, fragments, info_dict, *, is_fatal=(lambda idx: False),
@@ -723,7 +746,7 @@ class FragmentFD(FileDownloader):
                 headers['Range'] = 'bytes=%d-%d' % (byte_range['start'], byte_range['end'] - 1)
 
             # Never skip the first fragment
-            fatal = ctx.get('dash_byte_ranges') or fragment.get('_strict_byte_range') or is_fatal(fragment.get('index') or (frag_index - 1))
+            fatal = ctx.get('dash_resume_guard') or fragment.get('_strict_byte_range') or is_fatal(fragment.get('index') or (frag_index - 1))
 
             def error_callback(err, count, retries):
                 self.report_retry(err, count, retries, frag_index, fatal)
@@ -751,7 +774,7 @@ class FragmentFD(FileDownloader):
                 return False
             if frag_content:
                 self._append_fragment(ctx, pack_func(frag_content, frag_index))
-            elif not ctx.get('dash_byte_ranges') and not fragment.get('_strict_byte_range') and not is_fatal(frag_index - 1):
+            elif not ctx.get('dash_resume_guard') and not fragment.get('_strict_byte_range') and not is_fatal(frag_index - 1):
                 self.report_skip_fragment(frag_index, 'fragment not found')
             else:
                 self.report_error(f'fragment {frag_index} not found, unable to continue')

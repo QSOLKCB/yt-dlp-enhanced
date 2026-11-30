@@ -87,7 +87,8 @@ class HttpFD(FileDownloader):
         ctx.start_time = time.time()
 
         # parse given Range
-        req_start, req_end, _ = parse_http_range(headers.get('Range'))
+        caller_range = headers.get('Range')
+        req_start, req_end, _ = parse_http_range(caller_range)
         strict_range = info_dict.get('_strict_byte_range')
         validators = info_dict.get('_dash_resource_validators')
         effective_validators = info_dict.get('_dash_effective_validators')
@@ -113,7 +114,7 @@ class HttpFD(FileDownloader):
             if os.path.isfile(ctx.tmpfilename):
                 ctx.resume_len = os.path.getsize(ctx.tmpfilename)
 
-        if strict_range and ctx.resume_len >= expected_length:
+        if strict_range or validators is not None:
             ctx.resume_len = 0
         ctx.is_resume = ctx.resume_len > 0
 
@@ -244,6 +245,10 @@ class HttpFD(FileDownloader):
                         raise RetryDownload(err)
                     raise
                 if err.status == 416:
+                    # Only a synthesized whole-file resume range may be
+                    # removed. Never widen caller-selected or guarded requests.
+                    if caller_range is not None or validators is not None or not ctx.resume_len:
+                        raise
                     # Unable to resume (requested range not satisfiable)
                     try:
                         # Open the connection again without the range header
@@ -347,7 +352,7 @@ class HttpFD(FileDownloader):
             while True:
                 try:
                     # Download and write
-                    data_block = ctx.data.read(block_size if not is_test else min(block_size, data_len - byte_counter))
+                    data_block = ctx.data.read(block_size if not is_test or validators is not None else min(block_size, data_len - byte_counter))
                 except TransportError as err:
                     retry(err)
 
@@ -419,7 +424,7 @@ class HttpFD(FileDownloader):
                     'ctx_id': info_dict.get('ctx_id'),
                 }, info_dict)
 
-                if not strict_range and data_len is not None and byte_counter == data_len:
+                if not strict_range and validators is None and data_len is not None and byte_counter == data_len:
                     break
 
                 if speed and speed < (self.params.get('throttledratelimit') or 0):
@@ -495,13 +500,22 @@ class HttpFD(FileDownloader):
                         # attempt discarded by retry must not poison a later
                         # complete response. Ordinary lazy delivery keeps its
                         # legacy policy until a resource participates in ranges.
-                        required = strict_range or (
-                            strict_resources is not None and (key in strict_resources or effective in strict_resources))
+                        # Preserve redirect history even for ordinary fragments:
+                        # later ranged observations may make it relevant.
+                        aliases = info_dict['_dash_alias_targets']
+                        conflicts = info_dict['_dash_conflicting_resources']
+                        targets = aliases.setdefault(key, set())
+                        targets.add(effective)
+                        affected = targets | {key}
+                        if len(targets) > 1 or (key in validators and validators[key] != validator):
+                            conflicts.update(affected)
+                        required = strict_range or bool(affected & strict_resources)
                         extent = dash_merge_extent(totals.get(effective), total, lower) if totals is not None else None
                         mismatch = required and (
                             (key in validators and (validator is None or validators[key] != validator))
                             or (effective in effective_validators and (
                                 validator is None or effective_validators[effective] != validator))
+                            or bool(affected & conflicts)
                             or extent == 0)
                         if not mismatch:
                             for mapping, resource in ((validators, key), (effective_validators, effective)):
@@ -509,7 +523,7 @@ class HttpFD(FileDownloader):
                             if totals is not None:
                                 totals[effective] = extent
                             if required and strict_resources is not None:
-                                strict_resources.update((key, effective))
+                                strict_resources.update(affected)
                     if mismatch:
                         info_dict['_dash_integrity_failure'] = True
                         if ctx.tmpfilename != '-':

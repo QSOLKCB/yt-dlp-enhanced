@@ -2882,6 +2882,22 @@ class InfoExtractor:
             lane, _, _ = period.get('representation_lanes', {}).get(id(f), (None, None, None))
             return (ranged, lane, tuple((k, v) for k, v in f.items() if k not in exclude))
 
+        # Addressing mode is not a camera identity. Count simultaneous
+        # alternatives before partitioning by ranged/whole addressing.
+        def identity_group(f, period):
+            _, lane, metadata = metadata_key(f, period)
+            return lane, tuple((k, v) for k, v in metadata if k != 'fragment_base_url')
+
+        simultaneous = set()
+        for period in periods:
+            counts = collections.Counter(identity_group(f, period) for f in period['formats'])
+            simultaneous.update(key for key, count in counts.items() if count > 1)
+        period_ids = collections.Counter(period['id'] for period in periods)
+        for period in periods:
+            for _, _, sources in period.get('representation_lanes', {}).values():
+                if any(period_ids[source] != 1 for source in sources):
+                    raise ExtractorError('Ambiguous or missing DASH period connectivity source', expected=True)
+
         groups_by_period = []
         ambiguous = set()
         for period in periods:
@@ -2917,27 +2933,27 @@ class InfoExtractor:
                     f['is_dash_periods'] = True
                     _, rep_id, connections = period.get('representation_lanes', {}).get(
                         id(f), (None, f.get('format_id'), ()))
-                    if format_key not in ambiguous:
+                    identity_ambiguous = identity_group(f, period) in simultaneous
+                    if format_key not in ambiguous and not identity_ambiguous:
                         lane_key = (format_key, None)
-                    elif rep_id is not None and ids[f['format_id']] == 1:
+                    elif (rep_id is not None and ids[f['format_id']] == 1
+                          and connection_counts[connection_key(f, period)] == 1):
                         lane_key = (format_key, rep_id)
                     else:
                         # Duplicate or missing identifiers cannot safely pair
                         # ambiguous alternatives across periods.
                         lane_key = (format_key, period_idx, occurrence)
                     chain = chains.get(lane_key)
-                    if chain is not None and (format_key[0] or format_key in ambiguous):
+                    if chain is not None and (format_key[0] or format_key in ambiguous or identity_ambiguous):
                         last_idx, last_id, _ = chain
                         if last_idx != period_idx - 1 and last_id not in connections:
                             chain = None
                     connected_key = connection_key(f, period)
                     if connections and connected_key is not None:
-                        matches = {
-                            connected_chains[(source, connected_key)]
-                            for source in connections if (source, connected_key) in connected_chains
-                        }
-                        if connection_counts[connected_key] == 1 and len(matches) == 1:
-                            chain = next(iter(matches))
+                        matches = [connected_chains.get((source, connected_key)) for source in connections]
+                        if (connection_counts[connected_key] == 1 and all(matches)
+                                and len({match[2] for match in matches}) == 1):
+                            chain = max(matches, key=lambda match: match[0])
                         else:
                             chain = None
                     key = chain[2] if chain is not None else (lane_key, period_idx, occurrence)
@@ -2987,6 +3003,8 @@ class InfoExtractor:
         def is_drm_protected(element):
             return element.find(_add_ns('ContentProtection')) is not None
 
+        max_fragments = 100_000
+
         def extract_multisegment_info(element, ms_parent_info):
             ms_info = ms_parent_info.copy()
             segment_list = element.find(_add_ns('SegmentList'))
@@ -3013,6 +3031,8 @@ class InfoExtractor:
                 segment_timeline = source.find(_add_ns('SegmentTimeline'))
                 if segment_timeline is not None:
                     s_e = segment_timeline.findall(_add_ns('S'))
+                    if len(s_e) > max_fragments:
+                        raise ValueError('DASH timeline exceeds fragment budget')
                     if s_e:
                         ms_info['total_number'] = 0
                         ms_info['s'] = []
@@ -3039,9 +3059,11 @@ class InfoExtractor:
                 if presentation_offset is not None:
                     ms_info['presentation_offset'] = int(presentation_offset)
                 segment_duration = source.get('duration')
-                if segment_duration:
+                if segment_duration is not None:
+                    if not re.fullmatch(r'[0-9]{1,19}(?:\.[0-9]{1,19})?', segment_duration):
+                        raise ValueError('Invalid DASH segment duration')
                     ms_info['segment_duration'] = Fraction(segment_duration)
-                    if not math.isfinite(ms_info['segment_duration']) or ms_info['segment_duration'] <= 0:
+                    if not 0 < ms_info['segment_duration'] <= (1 << 63) - 1:
                         raise ValueError('Invalid DASH segment duration')
 
             def extract_Initialization(source):
@@ -3079,8 +3101,11 @@ class InfoExtractor:
             if value is None:
                 return None
             # Parse XML elapsed-time components before any float conversion.
+            value = value.strip()
+            if len(value) > 128:
+                raise ExtractorError('DASH duration exceeds supported precision', expected=True)
             match = re.fullmatch(
-                r'P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?', value.strip())
+                r'P(?:0+Y)?(?:0+M)?(?:([0-9]+)D)?(?:T(?:([0-9]+)H)?(?:([0-9]+)M)?(?:([0-9]+(?:\.[0-9]+)?)S)?)?', value)
             if match and any(part is not None for part in match.groups()):
                 return sum(Fraction(part or '0') * multiplier
                            for part, multiplier in zip(match.groups(), (86400, 3600, 60, 1), strict=True))
@@ -3096,7 +3121,7 @@ class InfoExtractor:
             # urljoin filters empty segments in relative paths. Merge the
             # path first so interior empty segments remain significant.
             if (not parsed.scheme and not parsed.netloc and not parsed.path.startswith('/')
-                    and '//' in parsed.path and base_parts.netloc):
+                    and parsed.path and ('//' in parsed.path or '//' in base_parts.path) and base_parts.netloc):
                 reference = base_parts.path.rpartition('/')[0] + '/' + reference
             resolved = urllib.parse.urljoin(base, reference)
             if reference.startswith('?') and not reference.split('#', 1)[0][1:]:
@@ -3297,7 +3322,8 @@ class InfoExtractor:
                         location = location.strip() or implicit_url
                         if location.startswith(('?', '#')):
                             location = resolve_reference(implicit_url, location)
-                        elif '//' in urllib.parse.urlsplit(location).path:
+                        elif ('//' in urllib.parse.urlsplit(location).path
+                              or '//' in urllib.parse.urlsplit(base_url).path):
                             location = resolve_reference(base_url, location)
                         fragment = {location_key(location): location}
                         if byte_range is not None:
@@ -3335,7 +3361,7 @@ class InfoExtractor:
                                 exact_period = duration if duration is not None else Fraction(str(period_duration or 0))
                                 representation_ms_info['total_number'] = math.ceil(
                                     exact_period * representation_ms_info['timescale'] / representation_ms_info['segment_duration'])
-                            if representation_ms_info.get('total_number', 0) <= 0:
+                            if not 0 < representation_ms_info.get('total_number', 0) <= max_fragments:
                                 self.report_warning(f'Ignoring DASH representation {format_id} with invalid template duration')
                                 continue
                             representation_ms_info['fragments'] = [{
@@ -3373,7 +3399,7 @@ class InfoExtractor:
                                     segment_time = s['t']
                                 segment_d = s['d']
                                 count = timeline_count(timeline, idx, segment_time)
-                                if count <= 0:
+                                if not 0 < count <= max_fragments - len(representation_ms_info['fragments']):
                                     invalid_timeline = True
                                     break
                                 for _ in range(count):
@@ -3471,7 +3497,8 @@ class InfoExtractor:
                             for node in adaptation_set.findall(_add_ns(tag))), key=repr)))
                         connections = tuple(
                             node.get('value') for node in adaptation_set.findall(_add_ns('SupplementalProperty'))
-                            if node.get('schemeIdUri') == 'urn:mpeg:dash:period-connectivity:2015')
+                            if node.get('schemeIdUri') in ('urn:mpeg:dash:period-connectivity:2015',
+                                                           'urn:mpeg:dash:period-continuity:2015'))
                         period_entry['representation_lanes'][id(f)] = (lane, representation_id, connections)
                         period_entry['formats'].append(f)
                     elif content_type == 'text':

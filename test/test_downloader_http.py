@@ -23,7 +23,7 @@ from yt_dlp.downloader import get_suitable_downloader
 from yt_dlp.downloader.dash import DashSegmentsFD
 from yt_dlp.downloader.http import HttpFD
 from yt_dlp.extractor.common import InfoExtractor
-from yt_dlp.utils import DownloadError
+from yt_dlp.utils import DownloadError, ExtractorError
 from yt_dlp.utils._utils import _YDLLogger as FakeLogger
 
 TEST_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -258,6 +258,57 @@ class TestDASHByteRanges(unittest.TestCase):
         self.assertEqual(len(formats), 1)
         self.assertEqual([f['url'] for f in formats[0]['fragments']], [
             f'{self.url}/asset/live.mpd?chunk={i}&sig=a%2Fb' for i in range(1, 8)])
+
+    def test_round_v_period_connectivity(self):
+        def period(pid, connections, media):
+            descriptors = ''.join(
+                f'<SupplementalProperty schemeIdUri="urn:mpeg:dash:period-continuity:2015" value="{source}"/>'
+                for source in connections)
+            return (f'<Period id="{pid}" duration="PT1S"><AdaptationSet id="1" mimeType="video/mp4">'
+                    f'{descriptors}<Representation id="v"><SegmentList>{media}</SegmentList>'
+                    '</Representation></AdaptationSet></Period>')
+
+        def parse(periods):
+            doc = xml.etree.ElementTree.fromstring('<MPD>' + ''.join(periods) + '</MPD>')
+            with YoutubeDL(self.params, auto_init=False) as ydl:
+                return InfoExtractor(ydl)._parse_mpd_formats_and_subtitles(
+                    doc, mpd_url=self.url + '/manifest.mpd', mpd_base_url=self.url + '/')[0]
+
+        a = period('p0', [], '<SegmentURL media="data" mediaRange="0-0"/>')
+        b = period('p1', ['p0'], '<SegmentURL media="data2"/>')
+        c = period('p2', ['p0', 'p1'], '<SegmentURL media="data" mediaRange="2-2"/>')
+        formats = parse([a, b, c])
+        self.assertEqual(len(formats), 1)
+        self.assertTrue(self.download(formats[0], 'continuity'))
+        self.assertEqual((self.root / 'continuity').read_bytes(), b'AABCDEFGHIJC')
+        with self.assertRaises(ExtractorError):
+            parse([a, a, b])
+
+    def test_round_v_lazy_failure_is_fatal(self):
+        for workers in (1, 3):
+            with self.subTest(workers=workers):
+                info = self.info(lambda ctx: iter([
+                    {'path': 'data'}, {'path': 'ordinary-error'},
+                    {'path': 'data', 'byte_range': {'start': 0, 'end': 1}},
+                ]))
+                name = f'lazy-failure-{workers}'
+                with self.assertRaises(DownloadError):
+                    self.download(info, name, skip_unavailable_fragments=True,
+                                  concurrent_fragment_downloads=workers)
+                self.assertFalse((self.root / name).exists())
+
+    def test_round_v_bounded_decimal_duration(self):
+        for duration, expected in (('1e-100000000', 0), ('0.000000000000000001', 0), ('1.0', 8)):
+            with self.subTest(duration=duration):
+                doc = xml.etree.ElementTree.fromstring(
+                    '<MPD mediaPresentationDuration="P0Y0M0DT0H0M0.070000000000000001S">'
+                    '<Period><AdaptationSet mimeType="video/mp4"><Representation id="v">'
+                    f'<SegmentTemplate timescale="100" duration="{duration}" media="s-$Number$"/>'
+                    '</Representation></AdaptationSet></Period></MPD>')
+                with YoutubeDL(self.params, auto_init=False) as ydl:
+                    formats, _ = InfoExtractor(ydl)._parse_mpd_formats_and_subtitles(
+                        doc, mpd_url=self.url + '/manifest.mpd', mpd_base_url=self.url + '/')
+                self.assertEqual(sum(len(f['fragments']) for f in formats), expected)
 
     def test_range_response_rejection(self):
         for mode in ('ignore', 'wrong-start', 'wrong-end', 'junk', 'short', 'long', 'unsatisfiable'):
