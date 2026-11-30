@@ -17,6 +17,7 @@ from yt_dlp.extractor import YoutubeIE, get_info_extractor
 from yt_dlp.extractor.common import InfoExtractor
 from yt_dlp.utils import (
     ExtractorError,
+    LazyList,
     RegexNotFoundError,
     encode_data_uri,
     strip_jsonp,
@@ -61,6 +62,95 @@ class DummyIE(InfoExtractor):
 class TestInfoExtractor(unittest.TestCase):
     def setUp(self):
         self.ie = DummyIE(FakeYDL())
+
+    def test_publication_date_compatibility(self):
+        from yt_dlp.extractor.generic import GenericIE
+        from yt_dlp.extractor.voicy import VoicyIE
+
+        rss_url = 'https://example.com/feed.xml'
+        generic = GenericIE(FakeYDL())
+        for date, expected in (
+            ('Fri, 01 Mar 2024 00:15:00 (local) +0530', 1709232300),
+            ('Fri, 01 Mar 2024 00:15:00 +0530 (local)', 1709232300),
+            ('Fri, 01 Mar 2024 00:15:00 (local) +0530 UTC', None),
+            ('Fri Mar  1 03:30:00 +03 2024', 1709253000),
+            ('Thu Feb 29 21:30:00 -03 2024', 1709253000),
+            ('Fri Mar  1 03:30:00 +24 2024', None),
+        ):
+            with self.subTest(date=date):
+                doc = xml.etree.ElementTree.fromstring(
+                    '<rss><channel><title>Fixture</title><item><title>Episode</title>'
+                    '<enclosure url="https://example.com/episode.mp3"/>'
+                    f'<pubDate>{date}</pubDate></item></channel></rss>')
+                result = generic._extract_rss(rss_url, 'fixture', doc)
+                self.assertEqual(result['entries'][0]['timestamp'], expected)
+
+        voicy = VoicyIE(FakeYDL())
+        for date, expected in (
+            ('Sun Nov  6 08:49:37 UTC 1994', '19941106'),
+            ('Sun Nov  6 23:49:37 PST 1994', '19941106'),
+            ('Sun Nov  6 08:49:37 UTC PST 1994', None),
+            ('Fri Mar  1 03:30:00 +03 2024', '20240301'),
+            ('Thu Feb 29 21:30:00 -03 2024', '20240229'),
+            ('Fri Mar  1 03:30:00 +24 2024', None),
+        ):
+            with self.subTest(date=date):
+                result = voicy._extract_from_playlist_data({
+                    'PlaylistId': 1, 'PlaylistName': 'Fixture', 'Published': date, 'VoiceData': []})
+                self.assertEqual(result['upload_date'], expected)
+
+    def test_rss_publication_date_wire_folding(self):
+        from yt_dlp.extractor.generic import GenericIE
+        from yt_dlp.utils import unified_timestamp
+
+        generic = GenericIE(FakeYDL())
+        rss_url = 'https://example.com/feed.xml'
+        prefix = b'Fri, 01 Mar 2024 00:15:00 (local)'
+        for separator, parsed, expected in (
+            (b' ', ' ', 1709232300),
+            (b'\r\n ', '\n ', 1709232300),
+            (b'\r\n\t', '\n\t', 1709232300),
+            (b'\n ', '\n ', 1709232300),
+            (b'\r ', '\n ', 1709232300),
+            (b'&#13;&#10; ', '\r\n ', 1709232300),
+            (b'&#10;\t', '\n\t', 1709232300),
+            (b'\r\n', '\n', None),
+            (b'\r\n\r\n ', '\n\n ', None),
+            (b'&#13; ', '\r ', None),
+            (b'&#13;&#13;&#10; ', '\r\r\n ', None),
+            (b'\r\n&#160;', '\n\xa0', None),
+        ):
+            with self.subTest(separator=separator):
+                doc = xml.etree.ElementTree.fromstring(
+                    b'<rss><channel><item><enclosure url="https://example.com/episode.mp3"/>'
+                    b'<pubDate>' + prefix + separator + b'+0530</pubDate></item></channel></rss>')
+                self.assertEqual(doc.find('./channel/item/pubDate').text,
+                                 prefix.decode() + parsed + '+0530')
+                result = generic._extract_rss(rss_url, 'fixture', doc)
+                self.assertEqual(result['entries'][0]['timestamp'], expected)
+
+        for date, expected in (
+            (b'Fri, 01 Mar 2024 00:15:00 (a\r\n b) +0530', 1709232300),
+            (b'Fri, 01 Mar 2024 00:15:00 +0530\r\n (local)', 1709232300),
+            (prefix + b'\r\n +0530 UTC', None),
+            (prefix + b'\r\n +05\r\n 30', None),
+            (b'Fri, 01 Mar 2024 00:15:00 (local\r\n +0530', None),
+            (b'', None),
+        ):
+            with self.subTest(date=date):
+                doc = xml.etree.ElementTree.fromstring(
+                    b'<rss><channel><item><enclosure url="https://example.com/episode.mp3"/>'
+                    b'<pubDate>' + date + b'</pubDate></item></channel></rss>')
+                result = generic._extract_rss(rss_url, 'fixture', doc)
+                self.assertEqual(result['entries'][0]['timestamp'], expected)
+
+        doc = xml.etree.ElementTree.fromstring(
+            b'<rss><channel><item><enclosure url="https://example.com/episode.mp3"/></item></channel></rss>')
+        self.assertIsNone(generic._extract_rss(rss_url, 'fixture', doc)['entries'][0]['timestamp'])
+
+        # Raw date helpers must still reject bare LF even with indentation.
+        self.assertIsNone(unified_timestamp(prefix.decode() + '\n +0530'))
+        self.assertEqual(unified_timestamp(prefix.decode() + '\r\n +0530'), 1709232300)
 
     def test_ie_key(self):
         self.assertEqual(get_info_extractor(YoutubeIE.ie_key()), YoutubeIE)
@@ -657,6 +747,522 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
                     'ext': 'mp4',
                 }],
             })
+
+    def test_remove_duplicate_formats_ordered_fragments(self):
+        base = 'https://example.com/'
+        a, b = {'url': base + 'a'}, {'url': base + 'b'}
+
+        def fmt(fragments, **kwargs):
+            return {'url': base + 'manifest', 'protocol': 'http_dash_segments', 'fragments': fragments, **kwargs}
+
+        expected = [
+            fmt([a, b]),
+            fmt([b, a]),
+            fmt([a, a, b]),
+            fmt([{**a, 'byte_range': {'start': 0, 'end': 10}}, b]),
+            fmt([{**a, 'byte_range': {'start': 10, 'end': 20}}, b]),
+            fmt([a, b], http_headers={'Referer': base}),
+            fmt([a, b], protocol='m3u8_native'),
+            fmt([{**a, 'duration': 1}, b]),
+        ]
+        relative = fmt([{'path': 'a'}, {'path': 'b'}], fragment_base_url=base)
+        formats = [*expected, relative, *expected]
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(formats, expected)
+
+        malformed = fmt([{**a, 'byte_range': {'start': 0}}])
+        lazy = fmt(lambda ctx: iter([a]))
+        ordinary = {'url': base + 'file'}
+        formats = [malformed, malformed, lazy, lazy, ordinary, ordinary]
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(formats, [malformed, malformed, lazy, lazy, ordinary])
+
+    def test_remove_duplicate_formats_request_identity(self):
+        url = 'https://example.com/data'
+        base = {'url': url, 'fragments': [{'url': url}]}
+        for field, left, right in (
+            ('request_data', b'A', b'B'),
+            ('hls_media_playlist_data', 'a', 'b'),
+            ('has_drm', True, False),
+            ('manifest_stream_number', 0, 1),
+            ('unknown_option', {'x': [1]}, {'x': [2]}),
+        ):
+            with self.subTest(field=field):
+                a, b = {**base, field: left}, {**base, field: right}
+                formats = [a, b, a.copy(), b.copy()]
+                self.ie._remove_duplicate_formats(formats)
+                self.assertEqual(formats, [a, b])
+
+        formats = [base, {**base, 'url': url + '.m3u8'}]
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(len(formats), 2)
+
+    def test_remove_duplicate_formats_uncertain_identity(self):
+        url = 'https://example.com/data'
+
+        def broken():
+            self.fail('lazy fragment source was evaluated')
+            yield None
+
+        for fragments in (LazyList(broken()), {}, '', 0, [{'url': 'not a URL'}],
+                          [{'path': 'x'}], [{'path': url}]):
+            with self.subTest(kind=type(fragments)):
+                f = {'url': url, 'fragments': fragments, 'fragment_base_url': 'https://['}
+                formats = [f, f.copy()]
+                self.ie._remove_duplicate_formats(formats)
+                self.assertEqual(len(formats), 2)
+
+        cyclic = {}
+        cyclic['self'] = cyclic
+        f = {'url': url, 'fragments': [{'url': url}], 'option': cyclic}
+        formats = [f, f.copy()]
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(len(formats), 2)
+
+        formats = [{'url': url, 'fragments': [{'url': url, 'byte_range': r}]}
+                   for r in ({}, None)]
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(len(formats), 1)
+
+    def test_remove_duplicate_formats_distinct_metadata(self):
+        url = 'https://example.com/data'
+        formats = [{'url': url, 'fragments': [{'url': url, 'duration': i}]}
+                   for i in range(1024)]
+        expected = formats.copy()
+        formats.extend(f.copy() for f in expected)
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(formats, expected)
+
+    def test_remove_duplicate_formats_header_order_and_lazy_locator(self):
+        from yt_dlp.utils.networking import HTTPHeaderDict
+
+        url = 'https://example.com/data'
+        base = {'url': url, 'protocol': 'http_dash_segments', 'fragments': [{'url': url}]}
+        pairs = [('X-Edition', 'A'), ('x-edition', 'B')]
+        a, b = ({**base, 'http_headers': dict(p)} for p in (pairs, pairs[::-1]))
+        self.assertNotEqual(HTTPHeaderDict(a['http_headers'])['X-Edition'],
+                            HTTPHeaderDict(b['http_headers'])['X-Edition'])
+        formats = [a, b, a.copy(), b.copy()]
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(formats, [a, b])
+
+        formats = [{**base, 'http_headers': HTTPHeaderDict({'X': 'A'})} for _ in range(2)]
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(len(formats), 1)
+
+        def broken():
+            self.fail('lazy locator was evaluated')
+            yield None
+
+        for locator in (LazyList(broken()), 'https://host\x00/path'):
+            f = {**base, 'fragments': [{'url': locator}]}
+            formats = [f, f.copy()]
+            self.ie._remove_duplicate_formats(formats)
+            self.assertEqual(len(formats), 2)
+
+    def test_remove_duplicate_formats_shared_graph(self):
+        url = 'https://example.com/data'
+        base = {'url': url, 'fragments': [{'url': url}]}
+        value = 0
+        other = 0
+        for _ in range(64):
+            value = [value, value]
+            other = [other, other]
+        formats = [{**base, 'option': value}, {**base, 'option': other}]
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(len(formats), 1)
+
+        formats = [{**base, 'option': i * sys.hash_info.modulus} for i in range(1024)]
+        expected = formats.copy()
+        formats.extend(f.copy() for f in expected)
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(formats, expected)
+
+    def test_remove_duplicate_formats_native_relative_locators(self):
+        url = 'https://example.com/'
+        for protocol in ('http_dash_segments_generator', 'mhtml', 'ism'):
+            with self.subTest(protocol=protocol):
+                base = {'url': url + 'manifest', 'protocol': protocol}
+                a = {**base, 'fragment_base_url': url, 'fragments': [{'path': 'image'}]}
+                b = {**base, 'fragments': [{'url': url + 'image'}]}
+                formats = [a, b]
+                self.ie._remove_duplicate_formats(formats)
+                self.assertEqual(len(formats), 2 if protocol == 'ism' else 1)
+
+        formats = [{'url': url, 'fragments': [], 'request_data': b'A'},
+                   {'url': url, 'fragments': [], 'request_data': b'B'}]
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(len(formats), 2)
+
+    def test_remove_duplicate_formats_implicit_protocol_and_bad_paths(self):
+        base = 'https://example.com/'
+        for primary in ('ism://example.com/manifest', base + 'manifest'):
+            relative = {'url': primary, 'fragment_base_url': base, 'fragments': [{'path': 'pic'}]}
+            absolute = {'url': primary, 'fragments': [{'url': base + 'pic'}]}
+            formats = [relative, absolute]
+            self.ie._remove_duplicate_formats(formats)
+            self.assertEqual(len(formats), 2)
+            self.assertIs(formats[1], absolute)
+
+        for path in ('pi\tc', 'p\nic', '\x00pic', 'x\x00y', '\rpic'):
+            relative = {'url': base, 'protocol': 'http_dash_segments',
+                        'fragment_base_url': base, 'fragments': [{'path': path}]}
+            absolute = {'url': base, 'protocol': 'http_dash_segments',
+                        'fragments': [{'url': base + 'pic'}]}
+            formats = [relative, absolute, relative.copy()]
+            self.ie._remove_duplicate_formats(formats)
+            self.assertEqual(len(formats), 3)
+
+    def test_remove_duplicate_formats_unsupported_keys(self):
+        class Key(str):
+            __hash__ = str.__hash__
+
+            def __eq__(self, other):
+                raise AssertionError('unsupported key compared')
+
+            def __ne__(self, other):
+                raise AssertionError('unsupported key compared')
+
+        url = 'https://example.com/data'
+        for level in ('format', 'fragment', 'range'):
+            fragment = {'url': url}
+            f = {'url': url, 'fragments': [fragment]}
+            if level == 'format':
+                target = f
+            elif level == 'fragment':
+                target = fragment
+            else:
+                target = fragment['byte_range'] = {'start': 0, 'end': 1}
+            target[Key('optional')] = 1
+            formats = [f, f.copy()]
+            self.ie._remove_duplicate_formats(formats)
+            self.assertEqual(len(formats), 2)
+
+    def test_remove_duplicate_formats_failed_prefix_and_shared_metadata(self):
+        url = 'https://example.com/data'
+        shared = {'payload': 'x' * 4096, 'nested': [1, 2, 3]}
+        good = {'url': url, 'fragments': [{'url': url}], 'option': shared}
+        bad = {'url': url, 'fragments': [{'url': url + str(i)} for i in range(256)]
+               + [{'url': 'bad'}], 'option': {'other': shared}}
+        different = {**good, 'option': {'payload': 'y' * 4096}}
+        formats = [bad, good, bad.copy(), different, good.copy(), different.copy()]
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(formats, [bad, good, bad.copy(), different])
+
+    @unittest.skipUnless(sys.implementation.name == 'cpython', 'CPython allocation tracing required')
+    def test_remove_duplicate_formats_releases_intern_tables(self):
+        import gc
+        import tracemalloc
+
+        if tracemalloc.is_tracing():
+            self.skipTest('Independent allocation trace required')
+        source = {'url': 'https://example.com/manifest',
+                  'fragments': [{'url': f'https://example.com/{i}'} for i in range(3000)]}
+        gc_enabled = gc.isenabled()
+        gc.disable()
+        tracemalloc.start()
+        try:
+            before, _ = tracemalloc.get_traced_memory()
+            for _ in range(4):
+                formats = [source, {**source, 'format_id': 'other'}]
+                self.ie._remove_duplicate_formats(formats)
+                self.assertEqual(len(formats), 2)
+            after, _ = tracemalloc.get_traced_memory()
+            # Allow interpreter/cache noise, but not multiple live intern tables.
+            self.assertLess(after - before, 512 * 1024)
+        finally:
+            tracemalloc.stop()
+            if gc_enabled:
+                gc.enable()
+
+    def test_remove_duplicate_formats_preselected_inputs(self):
+        url = 'https://example.com/manifest'
+        pairs = [('X-Audio', 'A'), ('x-audio', 'B')]
+        formats = [
+            {'url': url, 'protocol': 'http_dash_segments', 'fragments': [{'url': url}],
+             'requested_formats': [{'url': url, 'http_headers': dict(headers)}]}
+            for headers in (pairs, pairs[::-1])]
+        expected = formats.copy()
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(formats, expected)
+
+    def test_remove_duplicate_formats_preselected_child_only(self):
+        url = 'https://example.com/manifest'
+        child = {'url': url, 'protocol': 'http_dash_segments', 'fragments': [{'url': url}]}
+        for outer in ({}, {'fragments': None}, {'fragments': []},
+                      {'fragments': [{'url': url}]}):
+            with self.subTest(outer=outer):
+                formats = [{'url': url, **outer, 'requested_formats': [
+                    {**child, 'http_headers': {'X-Audio': value}}]} for value in ('A', 'B')]
+                expected = formats.copy()
+                self.ie._remove_duplicate_formats(formats)
+                self.assertEqual(formats, expected)
+
+        # The actual merged selector shape need not contain a top-level URL.
+        from yt_dlp import YoutubeDL
+
+        video = {**child, 'id': 'x', 'format_id': 'v', 'ext': 'mp4', 'vcodec': 'avc1', 'acodec': 'none'}
+        audio = {'id': 'x', 'format_id': 'a', 'url': url + '/audio', 'protocol': 'https',
+                 'ext': 'm4a', 'vcodec': 'none', 'acodec': 'mp4a'}
+        with YoutubeDL({'quiet': True, 'cachedir': False}, auto_init=False) as ydl:
+            merged, = ydl.build_format_selector('bv+ba')({
+                'formats': [audio, video], 'has_merged_format': False, 'incomplete_formats': False})
+        self.assertNotIn('url', merged)
+        formats = [merged, merged.copy()]
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(len(formats), 2)
+
+    def test_remove_duplicate_formats_inconsistent_native_headers(self):
+        from yt_dlp.utils.networking import HTTPHeaderDict
+
+        url = 'https://example.com/data'
+        base = {'url': url, 'fragments': [{'url': url}]}
+        headers = HTTPHeaderDict({'X-Control': 'B'})
+        headers._HTTPHeaderDict__sensitive_map['X-Control'] = 'X-Audio'
+        a, b = ({**base, 'http_headers': h} for h in (headers, {'X-Audio': 'B'}))
+        formats = [a, b]
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(len(formats), 2)
+
+        headers = HTTPHeaderDict({'X-Control': 'B'})
+
+        def unexpected():
+            self.fail('instance checker invoked')
+
+        headers._identity_items = unexpected
+        a = {**base, 'http_headers': headers}
+        formats = [a, a.copy()]
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(len(formats), 1)
+
+    def test_remove_duplicate_formats_shadowed_native_headers(self):
+        from yt_dlp.utils.networking import HTTPHeaderDict
+
+        url = 'https://example.com/data'
+        base = {'url': url, 'fragments': [{'url': url}]}
+
+        def unexpected():
+            self.fail('public header callback invoked during deduplication')
+
+        for method in ('sensitive', 'items', 'keys', 'get', 'copy'):
+            with self.subTest(method=method):
+                headers = HTTPHeaderDict({'X-Edition': 'A'})
+                setattr(headers, method, unexpected)
+                a = {**base, 'http_headers': headers}
+                b = {**base, 'http_headers': HTTPHeaderDict({'X-Edition': 'A'})}
+                formats = [a, b, a.copy()]
+                self.ie._remove_duplicate_formats(formats)
+                self.assertEqual(len(formats), 3)
+                self.assertIs(formats[0], a)
+                self.assertIs(formats[1], b)
+
+        incomplete = HTTPHeaderDict({'X-Edition': 'A'})
+        del incomplete._HTTPHeaderDict__sensitive_map
+        a = {**base, 'http_headers': incomplete}
+        formats = [a, a.copy(), b]
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(len(formats), 3)
+
+    def test_remove_duplicate_formats_header_spelling_hooks(self):
+        from yt_dlp.utils.networking import HTTPHeaderDict
+
+        class Key(str):
+            armed = False
+
+            def __hash__(self):
+                if self.armed:
+                    raise AssertionError('unsupported header spelling hashed')
+                return super().__hash__()
+
+        key = Key('X-Test')
+        headers = HTTPHeaderDict()
+        headers[key] = 'value'
+        url = 'https://example.com/data'
+        f = {'url': url, 'fragments': [{'url': url}], 'http_headers': headers}
+        formats = [f, f.copy()]
+        key.armed = True
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(len(formats), 2)
+
+    def test_remove_duplicate_formats_unsupported_type_hooks(self):
+        class Meta(type):
+            def __eq__(cls, other):
+                raise AssertionError('unsupported type compared')
+
+            def __ne__(cls, other):
+                raise AssertionError('unsupported type compared')
+
+        class Value(metaclass=Meta):
+            pass
+
+        url = 'https://example.com/data'
+        for f in ({'url': url, 'fragments': [{'url': url}], 'option': Value()},
+                  {'url': url, 'fragments': Value()},
+                  {'url': url, 'fragments': [{'url': url}], 'http_headers': {'X': Value()}}):
+            formats = [f, f.copy()]
+            self.ie._remove_duplicate_formats(formats)
+            self.assertEqual(len(formats), 2)
+
+        class Unstable(list):
+            def __iter__(self):
+                raise AssertionError('unsupported outer iterator invoked')
+
+        formats = Unstable([{'url': url}, {'url': url}])
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(len(formats), 2)
+
+    def test_remove_duplicate_formats_shared_sequence_context(self):
+        url = 'https://example.com/'
+        shared = [{'path': 'seg'}]
+        base = {'url': url + 'manifest', 'protocol': 'http_dash_segments', 'fragments': shared}
+        a = {**base, 'fragment_base_url': url + 'a/'}
+        b = {**base, 'fragment_base_url': url + 'b/'}
+        equivalent = {**base, 'fragments': [{'url': url + 'a/seg'}]}
+        bad = {**base, 'fragment_base_url': 'invalid'}
+        formats = [bad, a, b, equivalent, a.copy(), bad.copy(), b.copy()]
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(formats, [bad, a, b, bad.copy()])
+
+    def test_remove_duplicate_formats_shared_sequence_work(self):
+        from unittest.mock import patch
+
+        from yt_dlp.utils import urljoin
+
+        url = 'https://example.com/'
+        for malformed in (False, True):
+            fragments = [{'path': f'{n}.m4s'} for n in range(64)]
+            if malformed:
+                fragments.append({'path': chr(0) + 'bad'})
+            formats = [{'url': url + 'manifest', 'protocol': 'http_dash_segments',
+                        'fragment_base_url': url, 'fragments': fragments, 'format_id': str(n)}
+                       for n in range(16)]
+            with patch('yt_dlp.extractor.common.urljoin', wraps=urljoin) as join:
+                self.ie._remove_duplicate_formats(formats)
+            self.assertEqual(len(formats), 16)
+            self.assertEqual(join.call_count, 64)
+
+    def test_remove_duplicate_formats_duplicate_first_sequence_work(self):
+        from unittest.mock import patch
+
+        from yt_dlp.utils import urljoin
+
+        url = 'https://example.com/'
+        shared = [{'path': f'{n}.m4s'} for n in range(128)]
+        seed = {'url': url + 'manifest', 'protocol': 'http_dash_segments',
+                'fragment_base_url': url, 'fragments': [f.copy() for f in shared]}
+        formats = [seed, *({**seed, 'fragments': shared} for _ in range(64))]
+        with patch('yt_dlp.extractor.common.urljoin', wraps=urljoin) as join:
+            self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(len(formats), 1)
+        self.assertIs(formats[0], seed)
+        self.assertEqual(join.call_count, 256)
+
+    def test_remove_duplicate_formats_negative_cache_bound(self):
+        url = 'https://example.com/'
+        # Distinct malformed sequences may evict negative entries, but cannot
+        # suppress a valid alternative or change its first-seen ordering.
+        bad = [{'url': url, 'fragments': [{'url': 'invalid'}]} for _ in range(300)]
+        good = {'url': url, 'fragments': [{'url': url}]}
+        formats = [bad[0], good, *bad[1:], bad[0].copy(), good.copy()]
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(formats, [bad[0], good, *bad[1:], bad[0].copy()])
+
+    def test_remove_duplicate_formats_unchanged_and_filtered_order(self):
+        url = 'https://example.com/'
+        first = {'url': url + 'first'}
+        second = {'url': url + 'second'}
+        preselected = {'requested_formats': [first]}
+        fragmented = {'url': url + 'manifest', 'fragments': [{'url': url + 'segment'}]}
+        expected = [first, preselected, fragmented, second]
+        formats = expected.copy()
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(len(formats), len(expected))
+        for actual, original in zip(formats, expected, strict=True):
+            self.assertIs(actual, original)
+
+        formats.extend((first.copy(), fragmented.copy(), second.copy()))
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(len(formats), len(expected))
+        for actual, original in zip(formats, expected, strict=True):
+            self.assertIs(actual, original)
+
+    def test_remove_duplicate_formats_distinct_discriminators(self):
+        from unittest.mock import patch
+
+        from yt_dlp.utils import urljoin
+
+        url = 'https://example.com/'
+        base = {'url': url + 'manifest', 'protocol': 'http_dash_segments',
+                'fragment_base_url': url, 'fragments': [{'path': 'seg'}]}
+        a = {**base, 'format_id': 'same', 'ext': 'mp4'}
+        b = {**base, 'format_id': 'same', 'ext': 'm4a'}
+        c = {**base, 'format_id': 'other', 'ext': 'mp4'}
+        with patch('yt_dlp.extractor.common.urljoin', wraps=urljoin) as join:
+            formats = [a, b, c]
+            self.ie._remove_duplicate_formats(formats)
+            self.assertEqual(join.call_count, 0)
+            self.assertEqual(formats, [a, b, c])
+
+        # Repeated discriminators still need full identity; interleaving direct,
+        # preselected and uncertain descriptors must preserve survivor order.
+        distinct = {**a, 'fragments': [{'path': 'different'}]}
+        direct = {'url': url}
+        preselected = {'requested_formats': [a]}
+        unknown = {**base, 'format_id': 1, 'ext': 'mp4'}
+        formats = [a, direct, b, preselected, distinct, a.copy(), unknown,
+                   direct.copy(), c, unknown.copy(), distinct.copy()]
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(formats, [a, direct, b, preselected, distinct, unknown, c])
+
+    def test_remove_duplicate_formats_alternating_duplicate_sequences(self):
+        from unittest.mock import patch
+
+        from yt_dlp.utils import urljoin
+
+        url = 'https://example.com/'
+        first = [{'path': f'{n}.m4s'} for n in range(128)]
+        second = [fragment.copy() for fragment in first]
+        seed = {'url': url + 'manifest', 'protocol': 'http_dash_segments',
+                'fragment_base_url': url, 'fragments': [f.copy() for f in first]}
+        formats = [seed, *({**seed, 'fragments': (first, second)[i % 2]} for i in range(64))]
+        with patch('yt_dlp.extractor.common.urljoin', wraps=urljoin) as join:
+            self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(len(formats), 1)
+        self.assertIs(formats[0], seed)
+        self.assertEqual(join.call_count, 384)
+
+    @unittest.skipUnless(sys.implementation.name == 'cpython', 'CPython allocation tracing required')
+    def test_remove_duplicate_formats_small_calls_release_helpers(self):
+        import gc
+        import tracemalloc
+
+        if tracemalloc.is_tracing():
+            self.skipTest('Independent allocation trace required')
+        url = 'https://example.com/data'
+        ordinary = {'url': url}
+        fragmented = {'url': url, 'fragments': [{'url': url}]}
+        gc_enabled = gc.isenabled()
+        gc.disable()
+        tracemalloc.start()
+        try:
+            before, _ = tracemalloc.get_traced_memory()
+            for _ in range(4000):
+                formats = [ordinary, ordinary.copy()]
+                self.ie._remove_duplicate_formats(formats)
+                self.assertEqual(len(formats), 1)
+            after, _ = tracemalloc.get_traced_memory()
+            self.assertLess(after - before, 256 * 1024)
+
+            for _ in range(1000):
+                formats = [fragmented, fragmented.copy()]
+                self.ie._remove_duplicate_formats(formats)
+                self.assertEqual(len(formats), 1)
+            after, _ = tracemalloc.get_traced_memory()
+            self.assertLess(after - before, 512 * 1024)
+        finally:
+            tracemalloc.stop()
+            if gc_enabled:
+                gc.enable()
 
     def test_parse_m3u8_formats(self):
         _TEST_CASES = [

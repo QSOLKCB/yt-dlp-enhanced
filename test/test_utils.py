@@ -489,7 +489,7 @@ class TestUtil(unittest.TestCase):
         self.assertEqual(unified_timestamp('28/01/2014 21:00:00 +0100'), 1390939200)
         self.assertEqual(
             unified_timestamp('11/26/2014 11:30:00 AM PST', day_first=False),
-            1417001400)
+            1417030200)
         self.assertEqual(
             unified_timestamp('2/2/2015 6:47:40 PM', day_first=False),
             1422902860)
@@ -504,7 +504,7 @@ class TestUtil(unittest.TestCase):
         self.assertEqual(unified_timestamp('December 15, 2017 at 7:49 am'), 1513324140)
         self.assertEqual(unified_timestamp('2018-03-14T08:32:43.1493874+00:00'), 1521016363)
         self.assertEqual(unified_timestamp('Sunday, 26 Nov 2006, 19:00'), 1164567600)
-        self.assertEqual(unified_timestamp('wed, aug 16, 2008, 12:00pm'), 1218931200)
+        self.assertEqual(unified_timestamp('wed, aug 16, 2008, 12:00pm'), 1218888000)
 
         self.assertEqual(unified_timestamp('December 31 1969 20:00:01 EDT'), 1)
         self.assertEqual(unified_timestamp('Wednesday 31 December 1969 18:01:26 MDT'), 86)
@@ -513,6 +513,236 @@ class TestUtil(unittest.TestCase):
         self.assertEqual(unified_timestamp('2026-01-01 00:00:00', tz_offset=0), 1767225600)
         self.assertEqual(unified_timestamp('2026-01-01 00:00:00', tz_offset=8), 1767196800)
         self.assertEqual(unified_timestamp('2026-01-01 00:00:00 +0800', tz_offset=-5), 1767196800)
+
+    def test_unified_timestamp_meridiem_and_timezone(self):
+        for source, expected, offset in (
+            ('2026-01-01 12:15 AM +0200', '2025-12-31T22:15:00', 0),
+            ('2026-01-01 12:15 PM +0200', '2026-01-01T10:15:00', 0),
+            ('Jan 1st 2026 12:15AM +0200', '2025-12-31T22:15:00', 0),
+            ('Jan 1st 2026 12:15PM +0200', '2026-01-01T10:15:00', 0),
+            (' 2026-01-01 12:00PM pst ', '2026-01-01T20:00:00', 0),
+            ('12:00 PM 01-Jan-2026 PST', '2026-01-01T20:00:00', 0),
+            ('2026-01-01T12:00:00Z', '2026-01-01T12:00:00', 2),
+            ('2026.01.01.Z', '2026-01-01T00:00:00', 2),
+            ('2024-02-29 12:00 AM +1030', '2024-02-28T13:30:00', 0),
+            ('2026-01-01 12:00 AM -03:30', '2026-01-01T03:30:00', 0),
+            ('2026-01-01 12:00 XYZ', '2026-01-01T10:00:00', 2),
+            ('2026-01-01 1:00 PMT', '2025-12-31T23:00:00', 2),
+        ):
+            with self.subTest(source=source):
+                oracle = dt.datetime.fromisoformat(expected).replace(tzinfo=dt.UTC)
+                self.assertEqual(unified_timestamp(source, tz_offset=offset), int(oracle.timestamp()))
+
+        for invalid in ('2026-01-01 00:15 AM', '2026-01-01 13:15 PM',
+                        '2026-01-01 12:00 Z_', '2025-02-29 12:00 PM'):
+            with self.subTest(invalid=invalid):
+                self.assertIsNone(unified_timestamp(invalid))
+
+    def test_unified_gnu_date_zone_before_year(self):
+        for source, local, offset in (
+            ('Sun Nov  6 08:49:37 UTC 1994', dt.datetime(1994, 11, 6, 8, 49, 37), 0),
+            ('Sun Nov  6 08:49:37 GMT 1994', dt.datetime(1994, 11, 6, 8, 49, 37), 0),
+            ('Thu Feb 29 22:50:00 UTC 2024', dt.datetime(2024, 2, 29, 22, 50), 0),
+            ('Sun Nov  6 23:49:37 PST 1994', dt.datetime(1994, 11, 6, 23, 49, 37), -8),
+            ('Fri Mar  1 00:15:00 +0530 2024', dt.datetime(2024, 3, 1, 0, 15), 5.5),
+            ('Mon Jan  1 00:00:00 UTC 0001', dt.datetime(1, 1, 1), 0),
+        ):
+            with self.subTest(source=source):
+                expected = local.replace(tzinfo=dt.timezone(dt.timedelta(hours=offset)))
+                self.assertEqual(unified_timestamp(source, tz_offset=2), int(expected.timestamp()))
+                self.assertEqual(unified_strdate(source), f'{local.year:04d}{local.month:02d}{local.day:02d}')
+
+        for source in ('Nov 6 08:49:37 UTC PST 1994', 'Nov 6 08:49:37 UTC 1994 PST',
+                       'Nov 6 08:49:37 XYZ 1994', 'Nov 6 08:49:37 PſT 1994',
+                       'Nov 6 08:49:37 +2460 1994', 'Nov 6 08:49:37 UTC 1994 junk'):
+            with self.subTest(source=source):
+                self.assertIsNone(unified_timestamp(source))
+                self.assertIsNone(unified_strdate(source))
+
+    def test_unified_gnu_date_whole_hour_zones(self):
+        # Default GNU date output in Asia/Riyadh and America/Sao_Paulo
+        # represents the same instant but different local calendar dates.
+        for source, date in (
+            ('Fri Mar  1 03:30:00 +03 2024', '20240301'),
+            ('Thu Feb 29 21:30:00 -03 2024', '20240229'),
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(unified_timestamp(source, tz_offset=2), 1709253000)
+                self.assertEqual(unified_strdate(source), date)
+
+        local = dt.datetime(2024, 1, 1, 0, 15)
+        for hours in range(-23, 24):
+            source = f'Mon Jan 1 00:15:00 {hours:+03d} 2024'
+            expected = local.replace(tzinfo=dt.timezone(dt.timedelta(hours=hours)))
+            with self.subTest(source=source):
+                self.assertEqual(unified_timestamp(source), int(expected.timestamp()))
+                self.assertEqual(unified_strdate(source), '20240101')
+
+        for zone in ('+3', '-3', '+003', '+24', '-24', '+99', '-99', '+03:0',
+                     '+03 UTC', '+03-03', '+０３'):
+            source = f'Fri Mar 1 03:30:00 {zone} 2024'
+            with self.subTest(source=source):
+                self.assertIsNone(unified_timestamp(source))
+                self.assertIsNone(unified_strdate(source))
+
+        # Do not expand the short offset syntax to other date grammars.
+        for source in ('2024-03-01T03:30:00+03', 'Fri, 01 Mar 2024 03:30:00 +03',
+                       'Fri, 01 Mar 2024 03:30:00 (local) +03'):
+            with self.subTest(source=source):
+                self.assertIsNone(unified_timestamp(source))
+                self.assertIsNone(unified_strdate(source))
+        self.assertIsNone(parse_iso8601('2024-03-01T03:30:00+03'))
+
+    def test_unified_rfc_comment_before_zone(self):
+        prefix = 'Fri, 01 Mar 2024 00:15:00'
+        for comment in ('(local)', '(local (nested))', r'(escaped \) marker)',
+                        '(first) (second)', '(a\r\n b)'):
+            for zone, minutes in (('+0530', 330), ('-03:30', -210), ('UTC', 0), ('pst', -480)):
+                source = f'{prefix} {comment} {zone}'
+                expected = dt.datetime(2024, 3, 1, 0, 15,
+                                       tzinfo=dt.timezone(dt.timedelta(minutes=minutes)))
+                with self.subTest(source=source):
+                    self.assertEqual(unified_timestamp(source, tz_offset=2), int(expected.timestamp()))
+                    self.assertEqual(unified_strdate(source), '20240301')
+
+        self.assertEqual(unified_timestamp(prefix + ' (local) +0530 (IST)'), 1709232300)
+        for suffix in (' (local) +0530 junk', ' (local) +0530 UTC', ' UTC (local) PST',
+                       ' (local) XYZ', ' (local) PſT', ' (local) +2460', ' (local) +05(comment)30',
+                       ' (unbalanced +0530', ' (local) +0530 (unbalanced', ' (a\nb) +0530'):
+            source = prefix + suffix
+            with self.subTest(source=source):
+                self.assertIsNone(unified_timestamp(source))
+                self.assertIsNone(unified_strdate(source))
+        self.assertIsNone(unified_timestamp('Fri, 01 (local) Mar 2024 00:15:00 +0530'))
+
+    def test_unified_timestamp_clock_forms(self):
+        for date in (dt.date(2024, 2, 29), dt.date(2026, 1, 1)):
+            for hour in range(24):
+                h = hour % 12 or 12
+                marker = 'PM' if hour >= 12 else 'AM'
+                for zone, minutes in (('Z', 0), ('pst', -480), ('+05:45', 345), ('-03:30', -210)):
+                    expected = dt.datetime(date.year, date.month, date.day, hour, 5,
+                                           tzinfo=dt.timezone(dt.timedelta(minutes=minutes)))
+                    for prefix in (f'{date} {h}:05', f'{date}T{h:02d}:05',
+                                   f'{date:%d.%m.%Y} {h:02d}.05', f'{date} {h}:5',
+                                   f'{date:%b} {date.day}{"st" if date.day == 1 else "th"} {date.year} {h}:05',
+                                   f'{date:%a, %d %b %Y} {h:02d}:05:00'):
+                        source = f'{prefix} {marker} {zone}'
+                        with self.subTest(source=source):
+                            self.assertEqual(unified_timestamp(source, tz_offset=2), int(expected.timestamp()))
+
+    def test_unified_timestamp_rejects_ambiguous_suffixes(self):
+        for source in (
+            '2026-01-01T00:00:00Z PST',
+            '2026-01-01 1:00 PM PST +0200',
+            '2026-01-01 1:00 PM AM',
+            '2026-01-01 1:00 PM PM',
+            '2026-01-01 trailing',
+            '2026-01-01PM',
+            '2026-01-01T13:15 PM',
+            '2026-01-01T00:00:00+02:60',
+            '2026-01-01T00:00:00+24:00',
+            '01 Jan 2026 01:00:00 +0x99',
+            '01 Jan 2026 01:00:00 +0200 junk',
+            '01 Jan 2026 01:00:00 Z_',
+        ):
+            with self.subTest(source=source):
+                self.assertIsNone(unified_timestamp(source))
+                self.assertIsNone(unified_strdate(source))
+
+        expected = dt.datetime(2025, 12, 31, 19, 30, tzinfo=dt.UTC)
+        self.assertEqual(unified_timestamp('Thu, 01 Jan 2026 01:00:00 +0530 (IST)', tz_offset=2),
+                         int(expected.timestamp()))
+        self.assertEqual(unified_strdate('Thu, 01 Jan 2026 01:00:00 +0530 (IST)'), '20260101')
+        self.assertEqual(unified_timestamp('Sat, 31 Dec 2016 23:59:60 +0000'), 1483228800)
+        for source in ('2026-01-01T00:00:00+02:60', '2026-01-01T00:00:00+24:00',
+                       '0001-01-01T00:00:00+01:00'):
+            self.assertIsNone(parse_iso8601(source))
+
+    def test_unified_rejects_compound_tokens_and_misplaced_weekdays(self):
+        zones = ('UT', 'UTC', 'GMT', 'Z', 'AST', 'ADT', 'EST', 'EDT',
+                 'CST', 'CDT', 'MST', 'MDT', 'PST', 'PDT')
+        markers = ('AM', 'PM')
+        compounds = [a + b for a in zones for b in (*zones, *markers)]
+        compounds.extend(a + b for a in markers for b in markers)
+        compounds.extend(('PMUTCUTC', 'PMPSTUTC'))
+        for token in compounds:
+            for separator in ('', ' '):
+                source = f'2026-01-01 01:00{separator}{token}'
+                with self.subTest(source=source):
+                    self.assertIsNone(unified_timestamp(source))
+                    self.assertIsNone(unified_strdate(source))
+
+        for source in ('01 Jan 2026 01:00:00 Thu Thu Z', 'Thu Thu 01 Jan 2026 01:00:00 Z',
+                       '01 Jan 2026 01:00:00 Thu'):
+            self.assertIsNone(unified_timestamp(source))
+            self.assertIsNone(unified_strdate(source))
+        for token in ('PMT', 'XYZ'):
+            self.assertEqual(unified_timestamp(f'2026-01-01 01:00 {token}'), 1767229200)
+
+    def test_unified_rfc_comment_controls(self):
+        prefix = 'Thu, 01 Jan 2026 01:00:00 +0530'
+        for comment in ('(a\x00b)', '(a\nb)', '(a\rb)', '(a\r\nb)', '(a\x7fb)'):
+            with self.subTest(comment=comment):
+                self.assertIsNone(unified_timestamp(prefix + comment))
+                self.assertIsNone(unified_strdate(prefix + comment))
+        for comment in ('(a\r\n b)', '(a\tb)', r'(escaped \) marker)'):
+            self.assertEqual(unified_timestamp(prefix + comment), 1767209400)
+            self.assertEqual(unified_strdate(prefix + comment), '20260101')
+
+    def test_unified_compact_calendar_dates(self):
+        for year in (2024, 2025):
+            date = dt.date(year, 1, 1)
+            while date.year == year:
+                expected = dt.datetime.combine(date, dt.time(), tzinfo=dt.UTC)
+                source = date.strftime('%Y%m%d')
+                with self.subTest(source=source):
+                    self.assertEqual(unified_strdate(source), source)
+                    self.assertEqual(unified_timestamp(source), int(expected.timestamp()))
+                date += dt.timedelta(days=1)
+
+        for source in ('Dec 31,2025', '2025,12,31'):
+            self.assertEqual(unified_strdate(source), '20251231')
+        self.assertEqual(unified_timestamp('202512312359'), 1767225540)
+        self.assertEqual(unified_timestamp('20251231235959'), 1767225599)
+        self.assertIsNone(unified_timestamp('20250230'))
+
+    def test_unified_compact_meridiem_and_rfc_comments(self):
+        for date in (dt.date(2024, 2, 29), dt.date(2026, 1, 1)):
+            for hour in range(24):
+                marker = 'PM' if hour >= 12 else 'AM'
+                for zone, minutes in (('Z', 0), ('UTC', 0), ('PST', -480), ('+05:45', 345)):
+                    expected = dt.datetime(date.year, date.month, date.day, hour, 5,
+                                           tzinfo=dt.timezone(dt.timedelta(minutes=minutes)))
+                    source = f'{date} {hour % 12 or 12}:05{marker}{zone}'
+                    with self.subTest(source=source):
+                        self.assertEqual(unified_timestamp(source, tz_offset=2), int(expected.timestamp()))
+                        self.assertEqual(unified_strdate(source), date.strftime('%Y%m%d'))
+
+        for comment in ('(AM)', '(local (zone))', '(IST) (India)', r'(escaped \) marker)'):
+            source = 'Thu, 01 Jan 2026 01:00:00 +0530' + comment
+            with self.subTest(source=source):
+                self.assertEqual(unified_timestamp(source, tz_offset=2), 1767209400)
+                self.assertEqual(unified_strdate(source), '20260101')
+
+    def test_unified_rfc_layouts_and_invalid_default_offset(self):
+        for hour in range(24):
+            expected = dt.datetime(2026, 1, 1, hour, 5, 12, tzinfo=dt.UTC)
+            source = expected.ctime()
+            self.assertEqual(unified_timestamp(source), int(expected.timestamp()))
+            self.assertEqual(unified_strdate(source), '20260101')
+
+        for source in ('01 Jan 2026 01:00:00 PST GMT 03:00', '01 Jan 2026 01:00:00 03:00',
+                       '01 Jan 2026 01:00:00 +0200 03:00', '01 Jan 2026 01:00:00 +0530 (AM',
+                       '01 Jan 2026 01:00:00 +0530 (AM) junk'):
+            with self.subTest(source=source):
+                self.assertIsNone(unified_timestamp(source))
+                self.assertIsNone(unified_strdate(source))
+
+        for offset in (24, -24, 99, -99, float('inf'), float('nan'), '2'):
+            with self.subTest(offset=offset):
+                self.assertIsNone(unified_timestamp('2026-01-01 00:00', tz_offset=offset))
+                self.assertEqual(unified_timestamp('2026-01-01T00:00:00Z', tz_offset=offset), 1767225600)
 
     def test_determine_ext(self):
         self.assertEqual(determine_ext('http://example.com/foo/bar.mp4/?download'), 'mp4')
@@ -625,6 +855,28 @@ class TestUtil(unittest.TestCase):
         res_url, res_data = unsmuggle_url(smug_smug_url)
         self.assertEqual(res_url, url)
         self.assertEqual(res_data, {'a': 'b', 'c': 'd'})
+
+    def test_smuggle_url_preserves_input_and_precedence(self):
+        url = 'https://example.com/video#original'
+        original = smuggle_url(url, {'shared': 'old', 'nested': [1]})
+        data = {'shared': 'new', 'extra': [2]}
+        expected = {'shared': 'old', 'nested': [1], 'extra': [2]}
+        for _ in range(2):
+            self.assertEqual(unsmuggle_url(smuggle_url(original, data)), (url, expected))
+            self.assertEqual(data, {'shared': 'new', 'extra': [2]})
+
+        self.assertEqual(unsmuggle_url(smuggle_url(url, data)), (url, data))
+        empty = {}
+        self.assertEqual(unsmuggle_url(smuggle_url(original, empty)),
+                         (url, {'shared': 'old', 'nested': [1]}))
+        self.assertEqual(empty, {})
+
+    def test_smuggle_url_legacy_pairs(self):
+        url = 'https://example.com/video'
+        legacy = url + '#__youtubedl_smuggle=%5B%5B%22a%22%2C1%5D%5D'
+        data = {'a': 2}
+        self.assertEqual(unsmuggle_url(smuggle_url(legacy, data)), (url, {'a': 1}))
+        self.assertEqual(data, {'a': 2})
 
     @unittest.mock.patch('ctypes.cdll.LoadLibrary')
     def test_setproctitle(self, load_library):
@@ -901,9 +1153,121 @@ class TestUtil(unittest.TestCase):
         self.assertEqual(parse_iso8601('2014-03-23T23:04:26-07:00', timezone=dt.timedelta(hours=-10)), 1395641066)
         self.assertEqual(parse_iso8601('2014-03-23T22:04:26+0000'), 1395612266)
         self.assertEqual(parse_iso8601('2014-03-23T22:04:26Z'), 1395612266)
+        self.assertEqual(parse_iso8601('2014-03-23T22:04:26Z', timezone=NO_DEFAULT), 1395612266)
+        self.assertEqual(parse_iso8601('2014-03-23T22:04:26 UTC', timezone=dt.timedelta(hours=-7)), 1395612266)
+        self.assertIsNone(parse_iso8601('2014-03-23T22:04:26Z_'))
         self.assertEqual(parse_iso8601('2014-03-23T22:04:26.1234Z'), 1395612266)
         self.assertEqual(parse_iso8601('2015-09-29T08:27:31.727'), 1443515251)
         self.assertEqual(parse_iso8601('2015-09-29T08-27-31.727'), None)
+
+    def test_parse_iso8601_fraction_and_default_bounds(self):
+        for source in ('1994-11-06T08:49:37Z.1', '2026-01-01T12.5:00:00Z',
+                       '2026-01-01T00:00:00+05:30.1', '2026-01-01T00:00:00.1Z.2'):
+            with self.subTest(source=source):
+                self.assertIsNone(parse_iso8601(source, timezone=NO_DEFAULT))
+                self.assertIsNone(parse_iso8601(source))
+
+        self.assertEqual(parse_iso8601('1994-11-06T08:49:37.123456789Z', timezone=NO_DEFAULT), 784111777)
+        self.assertEqual(parse_iso8601('2026-01-01 00:00:00.125+00:00', delimiter=' '), 1767225600)
+        for offset in (dt.timedelta(days=1), dt.timedelta(days=-1), dt.timedelta(days=2)):
+            self.assertIsNone(parse_iso8601('2026-01-01T00:00:00', timezone=offset))
+            self.assertEqual(parse_iso8601('2026-01-01T00:00:00Z', timezone=offset), 1767225600)
+
+    def test_parse_iso8601_fraction_width_and_delimiter_matrix(self):
+        for delimiter in ('T', 't'):
+            for width in range(10):
+                fraction = '.' + '1' * width if width else ''
+                for zone, minutes in (('Z', 0), ('UTC', 0), ('+05:30', 330),
+                                      ('+0000', 0), ('-03:30', -210)):
+                    expected = dt.datetime(2024, 3, 1, tzinfo=dt.timezone(dt.timedelta(minutes=minutes)))
+                    source = f'2024-03-01{delimiter}00:00:00{fraction}{zone}'
+                    with self.subTest(source=source):
+                        self.assertEqual(parse_iso8601(source, timezone=NO_DEFAULT), int(expected.timestamp()))
+        for timezone in (0, 0.0, False, -0.0):
+            self.assertEqual(parse_iso8601('2026-01-01T00:00:00', timezone=timezone), 1767225600)
+
+    def test_unified_iso_fraction_publication_matrix(self):
+        for date in (dt.date(2024, 3, 1), dt.date(2025, 12, 31)):
+            for delimiter in ('T', 't', ' '):
+                for width in range(10):
+                    fraction = '.' + '1' * width if width else ''
+                    for zone, minutes in (('Z', 0), ('UTC', 0), ('+05:30', 330),
+                                          ('+0000', 0), ('-03:30', -210), ('', 0)):
+                        source = f'{date}{delimiter}00:00:00{fraction}{zone}'
+                        expected = dt.datetime.combine(
+                            date, dt.time(), tzinfo=dt.timezone(dt.timedelta(minutes=minutes)))
+                        with self.subTest(source=source):
+                            self.assertEqual(unified_timestamp(source), int(expected.timestamp()))
+                            self.assertEqual(unified_strdate(source), date.strftime('%Y%m%d'))
+
+        source = '2024-03-01T00:00:00.12+05:30'
+        self.assertEqual(unified_timestamp(source), 1709231400)
+        self.assertEqual(unified_strdate(source), '20240301')
+
+    def test_unified_main_body_whitespace_and_zero_defaults(self):
+        for separator in ('\n', '\r', '\v', '\f', '\r\n', '\x00', '\x85', '\u00a0'):
+            for source in (f'2026-01-01{separator}00:02:03',
+                           f'Thu, 01 Jan 2026 01:00:00 +0530{separator}(foo)'):
+                with self.subTest(source=source):
+                    self.assertIsNone(unified_timestamp(source))
+                    self.assertIsNone(unified_strdate(source))
+        for separator in (' ', '\t', '\r\n ', '\r\n\t'):
+            self.assertEqual(unified_timestamp(f'2026-01-01{separator}00:02:03'), 1767225723)
+            self.assertEqual(unified_timestamp(f'Thu, 01 Jan 2026 01:00:00 +0530{separator}(foo)'),
+                             1767209400)
+
+        for offset in (0, 0.0, -0.0, False, None):
+            for source in ('2026-01-01 00:00:00', '2026-01-01 00:00'):
+                self.assertEqual(unified_timestamp(source, tz_offset=offset), 1767225600)
+
+    def test_parse_iso8601_literal_and_horizontal_delimiters(self):
+        for separator in ('\n', '\r', '\r\n', '\v', '\u00a0'):
+            self.assertIsNone(parse_iso8601(f'2024-03-01{separator}00:00:00+01:30', delimiter=' '))
+        for separator in (' ', '\t', ' \t'):
+            self.assertEqual(parse_iso8601(f'2024-03-01{separator}00:00:00+01:30', delimiter=' '),
+                             1709245800)
+        for delimiter in ('%Y', '%H'):
+            self.assertEqual(parse_iso8601(f'2026-01-01{delimiter}00:00:00Z', delimiter=delimiter),
+                             1767225600)
+
+    def test_temporal_ascii_zone_names_and_calendar_width(self):
+        for token in ('PſT', 'EſT', 'ſ', 'PſTPST', 'İST', 'KST'):
+            for clock in ('2024-03-01T00:00:00', '2024-03-01 00:00:00'):
+                with self.subTest(token=token, clock=clock):
+                    source = clock + token
+                    self.assertIsNone(unified_timestamp(source))
+                    self.assertIsNone(unified_strdate(source))
+                    self.assertIsNone(parse_iso8601(source, delimiter=clock[10]))
+
+        for token in ('pst', 'PST', 'pSt'):
+            source = '2024-03-01T00:00:00' + token
+            expected = dt.datetime(2024, 3, 1, 8, tzinfo=dt.UTC)
+            self.assertEqual(unified_timestamp(source), int(expected.timestamp()))
+            self.assertEqual(parse_iso8601(source), int(expected.timestamp()))
+            self.assertEqual(unified_strdate(source), '20240301')
+
+        for year in (1, 9, 99, 999, 1000, 9999):
+            source = f'{year:04d}-01-01T00:00:00Z'
+            self.assertEqual(unified_strdate(source), f'{year:04d}0101')
+
+    def test_unified_trailing_comment_whitespace(self):
+        prefix = 'Thu, 01 Jan 2026 01:00:00 +0530'
+        for separator in ('\n', '\r', '\v', '\r\n', '\x00', '\u00a0'):
+            source = prefix + ' (one)' + separator + '(two)'
+            with self.subTest(source=source):
+                self.assertIsNone(unified_timestamp(source))
+                self.assertIsNone(unified_strdate(source))
+        for separator in (' ', '\t', '\r\n ', '\r\n\t'):
+            source = prefix + ' (one)' + separator + '(two)'
+            self.assertEqual(unified_timestamp(source), 1767209400)
+            self.assertEqual(unified_strdate(source), '20260101')
+
+    def test_unified_long_compound_timezone(self):
+        prefix = '2026-01-01 01:00'
+        for token in ('UT' * 32768, 'Z' * 65536):
+            self.assertIsNone(unified_timestamp(prefix + token))
+            self.assertIsNone(unified_strdate(prefix + token))
+        self.assertEqual(unified_timestamp(prefix + 'UT' * 128 + 'X'), 1767229200)
 
     def test_LenientJSONDecoder(self):
         self.assertEqual(LenientJSONDecoder().decode('{"a": 1}'), {'a': 1})

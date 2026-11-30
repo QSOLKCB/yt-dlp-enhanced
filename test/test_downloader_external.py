@@ -9,13 +9,19 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import http.cookiejar
 import http.server
+import io
 import ipaddress
 import pytest
 import json
+import pathlib
+import subprocess
 import tempfile
 import threading
+import wave
 
 from test.helper import FakeYDL
+from yt_dlp import YoutubeDL
+from yt_dlp.extractor.common import InfoExtractor
 from yt_dlp.networking.common import HTTPHeaderDict
 from yt_dlp.downloader.external import (
     Aria2cFD,
@@ -198,6 +204,113 @@ class TestFFmpegFD(unittest.TestCase):
 
     def _test_cmd(self, args):
         self._args = args
+
+    def test_preselected_fragment_formats_preserve_download(self):
+        class AudioHandler(HTTPTestHandler):
+            def do_GET(self):
+                variant = self.headers.get('X-Audio', 'A')
+                payload = io.BytesIO()
+                with wave.open(payload, 'wb') as audio:
+                    audio.setparams((1, 2, 8000, 800, 'NONE', ''))
+                    audio.writeframes((200 if variant == 'B' else 100).to_bytes(2, 'little') * 800)
+                data = payload.getvalue()
+                self.send_response(200)
+                self.send_header('Content-Type', 'audio/wav')
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        with tempfile.TemporaryDirectory() as directory, HTTPTestServer(('127.0.0.1', 0), AudioHandler) as server:
+            url = f'{server.uri}/track.wav'
+            pairs = [('X-Audio', 'A'), ('x-audio', 'B')]
+
+            def formats(outer, child_fragmented):
+                return [
+                    {'url': url, 'id': 'x', 'ext': 'mkv', 'protocol': 'http_dash_segments',
+                     **outer, 'acodec': 'pcm_s16le', 'vcodec': 'none',
+                     'requested_formats': [
+                         {'url': url, 'id': 'x', 'format_id': 'audio', 'ext': 'wav',
+                          **({'protocol': 'http_dash_segments', 'fragments': [{'url': url}]}
+                             if child_fragmented else {'protocol': 'http'}),
+                          'http_headers': dict(headers), 'acodec': 'pcm_s16le', 'vcodec': 'none'}]}
+                    for headers in (pairs, pairs[::-1])]
+
+            def download(rows, name):
+                path = pathlib.Path(directory, f'{name}.mkv')
+                params = {'format': 'best*', 'outtmpl': str(path), 'quiet': True, 'cachedir': False,
+                          'noprogress': True, 'external_downloader': 'ffmpeg', 'fixup': 'never', 'proxy': ''}
+                with YoutubeDL(params, auto_init=False) as ydl:
+                    ydl.process_ie_result({'id': 'x', 'title': 'x', 'extractor': 'fixture',
+                                           'extractor_key': 'Fixture', 'webpage_url': url, 'formats': rows},
+                                          download=True)
+                return subprocess.run(['ffmpeg', '-v', 'error', '-i', str(path), '-f', 's16le', '-'],
+                                      capture_output=True, check=True, timeout=30).stdout
+
+            for name, outer, child_fragmented in (
+                ('original', {'fragments': [{'url': url}]}, False),
+                ('populated', {'fragments': [{'url': url}]}, True),
+                ('omitted', {}, True),
+                ('null', {'fragments': None}, True),
+                ('empty', {'fragments': []}, True),
+            ):
+                with self.subTest(layout=name):
+                    reference = download(formats(outer, child_fragmented), f'{name}-reference')
+                    rows = formats(outer, child_fragmented)
+                    InfoExtractor._remove_duplicate_formats(rows)
+                    self.assertEqual(len(rows), 2)
+                    self.assertEqual(reference, (200).to_bytes(2, 'little') * 800)
+                    self.assertEqual(download(rows, f'{name}-deduplicated'), reference)
+
+    def test_fragmented_formats_preserve_effective_native_headers(self):
+        class AudioHandler(HTTPTestHandler):
+            def do_GET(self):
+                variant = self.headers.get('X-Edition', 'A')
+                payload = io.BytesIO()
+                with wave.open(payload, 'wb') as audio:
+                    audio.setparams((1, 2, 8000, 640, 'NONE', ''))
+                    audio.writeframes((210 if variant == 'B' else 110).to_bytes(2, 'little') * 640)
+                data = payload.getvalue()
+                self.send_response(200)
+                self.send_header('Content-Type', 'audio/wav')
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        with tempfile.TemporaryDirectory() as directory, HTTPTestServer(('127.0.0.1', 0), AudioHandler) as server:
+            url = f'{server.uri}/audio.wav'
+
+            def formats(method):
+                rows = []
+                for value in ('A', 'B'):
+                    headers = HTTPHeaderDict({'X-Edition': 'A'})
+                    if method == 'sensitive':
+                        headers.sensitive = lambda value=value: {'X-Edition': value}
+                    else:
+                        headers.items = lambda value=value: [('X-Edition', value)]
+                    rows.append({'url': url, 'id': 'x', 'ext': 'wav', 'acodec': 'pcm_s16le',
+                                 'vcodec': 'none', 'protocol': 'http', 'fragments': [{'url': url}],
+                                 'http_headers': headers})
+                return rows
+
+            def download(rows, name):
+                path = pathlib.Path(directory, f'{name}.wav')
+                params = {'format': 'best*', 'outtmpl': str(path), 'quiet': True, 'cachedir': False,
+                          'noprogress': True, 'fixup': 'never', 'proxy': ''}
+                with YoutubeDL(params, auto_init=False) as ydl:
+                    ydl.process_ie_result({'id': 'x', 'title': 'x', 'extractor': 'fixture',
+                                           'extractor_key': 'Fixture', 'webpage_url': url, 'formats': rows},
+                                          download=True)
+                return subprocess.run(['ffmpeg', '-v', 'error', '-i', str(path), '-f', 's16le', '-'],
+                                      capture_output=True, check=True, timeout=30).stdout
+
+            for method in ('sensitive', 'items'):
+                with self.subTest(method=method):
+                    reference = download(formats(method), f'{method}-reference')
+                    rows = formats(method)
+                    InfoExtractor._remove_duplicate_formats(rows)
+                    self.assertEqual(len(rows), 2)
+                    self.assertEqual(reference, (210).to_bytes(2, 'little') * 640)
+                    self.assertEqual(download(rows, f'{method}-deduplicated'), reference)
 
     def test_make_cmd(self):
         with FakeYDL() as ydl:

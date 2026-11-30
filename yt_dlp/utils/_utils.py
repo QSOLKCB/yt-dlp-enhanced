@@ -1190,7 +1190,7 @@ def extract_timezone(date_str, default=None):
     m = re.search(
         r'''(?x)
             ^.{8,}?                                              # >=8 char non-TZ prefix, if present
-            (?P<tz>Z|                                            # just the UTC Z, or
+            (?P<tz>
                 (?:(?<=.\b\d{4}|\b\d{2}:\d\d)|                   # preceded by 4 digits or hh:mm or
                    (?<!.\b[a-zA-Z]{3}|[a-zA-Z]{4}|..\b\d\d))     # not preceded by 3 alpha word or >= 4 alpha or 2 digits
                    [ ]?                                          # optional space
@@ -1198,106 +1198,301 @@ def extract_timezone(date_str, default=None):
                 (?P<hours>[0-9]{2}):?(?P<minutes>[0-9]{2})       # hh[:]mm
             $)
         ''', date_str)
-    timezone = None
-
-    if not m:
-        m = re.search(r'\d{1,2}:\d{1,2}(?:\.\d+)?(?P<tz>\s*[A-Z]+)$', date_str)
-        timezone = TIMEZONE_NAMES.get(m and m.group('tz').strip())
-        if timezone is not None:
-            date_str = date_str[:-len(m.group('tz'))]
-            timezone = dt.timedelta(hours=timezone)
+    if m:
+        hours, minutes = int(m.group('hours')), int(m.group('minutes'))
+        if hours >= 24 or minutes >= 60:
+            return None, date_str
+        sign = 1 if m.group('sign') == '+' else -1
+        timezone = dt.timedelta(hours=sign * hours, minutes=sign * minutes)
     else:
-        date_str = date_str[:-len(m.group('tz'))]
-        if m.group('sign'):
-            sign = 1 if m.group('sign') == '+' else -1
-            timezone = dt.timedelta(
-                hours=sign * int(m.group('hours')),
-                minutes=sign * int(m.group('minutes')))
+        m = re.search(r'(?P<tz>(?<=[\d\s])(?ai:[A-Za-z]+)|(?<=\.)(?ai:Z))$', date_str)
+        offset = TIMEZONE_NAMES.get(m.group('tz').upper()) if m else None
+        timezone = dt.timedelta(hours=offset) if offset is not None else None
 
-    if timezone is None and default is not NO_DEFAULT:
+    if timezone is not None:
+        date_str = date_str[:m.start('tz')].rstrip()
+    elif default is not NO_DEFAULT:
         timezone = default or dt.timedelta()
 
     return timezone, date_str
+
+
+def _parse_iso8601_datetime(date_str, delimiter):
+    """Return a source-local clock and its explicit offset, if present."""
+    # Capture the full clock, fraction and zone together. General-purpose
+    # timezone heuristics must not see a seconds fraction.
+    separator = r'[ \t]+' if delimiter == ' ' else re.escape(delimiter)
+    m = re.fullmatch(
+        rf'(?P<clock>[0-9]{{4}}-[0-9]{{1,2}}-[0-9]{{1,2}}{separator}'
+        r'[0-9]{1,2}:[0-9]{1,2}:[0-9]{1,2})(?:\.[0-9]+)?'
+        r'(?:[ \t]*(?:(?P<sign>[+-])(?P<hours>[0-9]{2}):?(?P<minutes>[0-9]{2})|'
+        r'(?P<name>(?a:[A-Za-z]+))))?', date_str, re.IGNORECASE)
+    if not m:
+        return None
+
+    timezone = None
+    if m.group('sign'):
+        hours, minutes = int(m.group('hours')), int(m.group('minutes'))
+        if hours >= 24 or minutes >= 60:
+            return None
+        sign = 1 if m.group('sign') == '+' else -1
+        timezone = dt.timedelta(minutes=sign * (hours * 60 + minutes))
+    elif m.group('name'):
+        offset = TIMEZONE_NAMES.get(m.group('name').upper())
+        if offset is None:
+            return None
+        timezone = dt.timedelta(hours=offset)
+
+    with contextlib.suppress(ValueError, TypeError, OverflowError):
+        literal_delimiter = delimiter.replace('%', '%%')
+        date_format = f'%Y-%m-%d{literal_delimiter}%H:%M:%S'
+        return dt.datetime.strptime(m.group('clock'), date_format), timezone
 
 
 @partial_application
 def parse_iso8601(date_str, delimiter='T', timezone=None):
     """ Return a UNIX timestamp from the given date """
 
-    if date_str is None:
+    if not isinstance(date_str, str) or not isinstance(delimiter, str):
+        return None
+    parsed = _parse_iso8601_datetime(date_str, delimiter)
+    if parsed is None:
+        return None
+    date, explicit = parsed
+    if explicit is not None:
+        timezone = explicit
+    elif timezone is None or ((type(timezone) is int or type(timezone) is float or type(timezone) is bool)
+                              and timezone == 0):
+        timezone = dt.timedelta()
+    if not isinstance(timezone, dt.timedelta) or not -dt.timedelta(days=1) < timezone < dt.timedelta(days=1):
         return None
 
-    date_str = re.sub(r'\.[0-9]+', '', date_str)
-
-    timezone, date_str = extract_timezone(date_str, timezone)
-
-    with contextlib.suppress(ValueError, TypeError):
-        date_format = f'%Y-%m-%d{delimiter}%H:%M:%S'
-        dt_ = dt.datetime.strptime(date_str, date_format) - timezone
-        return calendar.timegm(dt_.timetuple())
+    with contextlib.suppress(ValueError, TypeError, OverflowError):
+        return calendar.timegm((date - timezone).timetuple())
 
 
 def date_formats(day_first=True):
     return DATE_FORMATS_DAY_FIRST if day_first else DATE_FORMATS_MONTH_FIRST
 
 
-def unified_strdate(date_str, day_first=True):
-    """Return a string with the date in the format YYYYMMDD"""
-
-    if date_str is None:
-        return None
-    upload_date = None
-    # Replace commas
-    date_str = date_str.replace(',', ' ')
-    # Remove AM/PM + timezone
-    date_str = re.sub(r'(?i)\s*(?:AM|PM)(?:\s+[A-Z]+)?', '', date_str)
-    _, date_str = extract_timezone(date_str)
-
-    for expression in date_formats(day_first):
-        with contextlib.suppress(ValueError):
-            upload_date = dt.datetime.strptime(date_str, expression).strftime('%Y%m%d')
-    if upload_date is None:
-        timetuple = email.utils.parsedate_tz(date_str)
-        if timetuple:
-            with contextlib.suppress(ValueError):
-                upload_date = dt.datetime(*timetuple[:6]).strftime('%Y%m%d')
-    if upload_date is not None:
-        return str(upload_date)
-
-
-@partial_application
-def unified_timestamp(date_str, day_first=True, tz_offset=0):
+def _unified_datetime(date_str, day_first, tz_offset):
     if not isinstance(date_str, str):
         return None
 
-    date_str = re.sub(r'\s+', ' ', re.sub(
-        r'(?i)[,|]|(mon|tues?|wed(nes)?|thu(rs)?|fri|sat(ur)?|sun)(day)?', '', date_str))
+    # Collect text outside balanced RFC comments without joining adjacent
+    # tokens. Validate the permitted comment boundary after this scan.
+    comment_parts = []
+    comment_end = 0
+    depth = 0
+    escaped = False
+    for i, char in enumerate(date_str):
+        # Validate folding and controls throughout, before generic whitespace
+        # normalization can erase malformed separators.
+        if char == '\r':
+            if date_str[i + 1:i + 2] != '\n' or date_str[i + 2:i + 3] not in (' ', '\t'):
+                return None
+        elif char == '\n':
+            if i == 0 or date_str[i - 1] != '\r':
+                return None
+        elif ((ord(char) < 32 or 127 <= ord(char) <= 159 or char.isspace())
+              and char not in ' \t'):
+            return None
+        if depth:
+            if escaped:
+                escaped = False
+            elif char == '\\':
+                escaped = True
+            elif char == '(':
+                depth += 1
+            elif char == ')':
+                depth -= 1
+                if not depth:
+                    comment_end = i + 1
+        elif char == '(':
+            comment_parts.append(date_str[comment_end:i])
+            depth = 1
+        elif char == ')':
+            return None
+    if depth:
+        return None
 
-    pm_delta = 12 if re.search(r'(?i)PM', date_str) else 0
-    timezone, date_str = extract_timezone(
-        date_str, default=dt.timedelta(hours=tz_offset) if tz_offset else None)
+    month = r'[A-Za-z]{3,9}'
+    year = r'(?:[0-9]{2}|[0-9]{4})'
+    day = r'[0-9]{1,2}'
+    time = r'[0-9]{1,2}:[0-9]{1,2}(?::[0-9]{1,2})?'
+    zone = r'(?:[A-Za-z]+|[+-][0-9]{2}:?[0-9]{2})'
 
-    # Remove AM/PM + timezone
-    date_str = re.sub(r'(?i)\s*(?:AM|PM)(?:\s+[A-Z]+)?', '', date_str)
+    comment_zone = ''
+    if comment_parts:
+        comment_zone = ' '.join((*comment_parts[1:], date_str[comment_end:])).strip()
+        if comment_zone and not re.fullmatch(zone, comment_zone):
+            return None
+        date_str = f'{comment_parts[0]} {comment_zone}'
 
-    # Remove unrecognized timezones from ISO 8601 alike timestamps
-    m = re.search(r'\d{1,2}:\d{1,2}(?:\.\d+)?(?P<tz>\s*[A-Z]+)$', date_str)
-    if m:
-        date_str = date_str[:-len(m.group('tz'))]
+    date_str = re.sub(r'\s+', ' ', re.sub(r'[,|]', ' ', date_str)).strip()
+    weekday = r'(?i)\b(?:mon|tues?|wed(?:nes)?|thu(?:rs)?|fri|sat(?:ur)?|sun)(?:day)?\b'
+    leading_weekday = re.match(weekday, date_str)
+    if leading_weekday:
+        date_str = date_str[leading_weekday.end():].lstrip()
+    if re.search(weekday, date_str):
+        return None
 
-    # Python only supports microseconds, so remove nanoseconds
+    # Interior comments are allowed only between a complete RFC clock and
+    # one explicit zone. Do not silently delete arbitrary interior text.
+    if comment_zone and not re.fullmatch(
+            rf'(?:{day} {month} {year}|{month} {day} {year}) {time} {zone}', date_str):
+        return None
+
+    # GNU date (C locale) puts the zone before the year. Reorder only this
+    # complete layout, then use the same explicit-zone validation as RFC dates.
+    gnu_date = re.fullmatch(
+        rf'(?P<clock>{month} {day} {time}) (?P<zone>{zone}|[+-][0-9]{{2}}) (?P<year>[0-9]{{4}})', date_str)
+    if gnu_date:
+        gnu_zone = gnu_date['zone']
+        # GNU %Z can emit signed whole hours; keep this spelling local to
+        # the GNU layout and reuse the existing numeric offset bounds.
+        if re.fullmatch(r'[+-][0-9]{2}', gnu_zone):
+            gnu_zone += '00'
+        date_str = f'{gnu_date["clock"]} {gnu_date["year"]} {gnu_zone}'
+
+    def default_timezone():
+        # Retain built-in zero-like defaults, not arbitrary numeric objects.
+        offset = 0 if tz_offset is None or tz_offset is False else tz_offset
+        if (type(offset) is int or type(offset) is float) and -24 < offset < 24:
+            return dt.timedelta(hours=offset)
+
+    # Share full ISO recognition without converting the source-local date
+    # through UTC. In particular, offset subtraction can cross midnight.
+    for delimiter in ('T', ' '):
+        iso = _parse_iso8601_datetime(date_str, delimiter)
+        if iso is None:
+            continue
+        date, explicit = iso
+        if explicit is None and comment_parts:
+            return None
+        timezone = explicit if explicit is not None else default_timezone()
+        if timezone is None:
+            return None
+        return date, timezone, False
+
+    clock = r'(?<![\d.])\d{1,2}[:.]\d{1,2}(?::\d{1,2}(?:[.:]\d+)?)?'
+    zones = '|'.join(TIMEZONE_NAMES)
+    # Accept a compact meridiem followed by a complete known timezone.
+    # Do not interpret arbitrary alphabetic suffixes (e.g. PMT) as AM/PM.
+    markers = list(re.finditer(rf'(?i){clock}\s*(AM|PM)(?=(?:{zones})$|[+-]|[^\w]|$)', date_str))
+    if len(markers) > 1:
+        return None
+    am_pm = None
+    if markers:
+        marker = markers[0]
+        am_pm = marker.group(1).lower()
+        date_str = (date_str[:marker.start(1)].rstrip() + ' ' + date_str[marker.end(1):].lstrip()).strip()
+    if re.search(r'(?i)(?<![A-Za-z])(?:AM|PM)(?![\w])', date_str):
+        return None
+
+    timezone, body = extract_timezone(date_str, NO_DEFAULT)
+    explicit_zone = timezone is not None
+    if explicit_zone:
+        date_str = body
+        second_zone, _ = extract_timezone(date_str, NO_DEFAULT)
+        if second_zone is not None:
+            return None
+    else:
+        if comment_parts or gnu_date:
+            return None
+        timezone = default_timezone()
+        if timezone is None:
+            return None
+
+    # Preserve the legacy unknown alphabetic zone fallback, but never strip
+    # a compound of known semantic tokens or an additional explicit zone.
+    suffix = re.search(rf'{clock}\s*((?ai:[A-Za-z]+))$', date_str)
+    if suffix:
+        token = suffix.group(1).upper()
+        if explicit_zone or token in TIMEZONE_NAMES:
+            return None
+        # A whole word made of multiple known tokens is not an unknown zone.
+        # Reachability avoids exponential backtracking on ambiguous prefixes.
+        known_tokens = (*TIMEZONE_NAMES, 'AM', 'PM')
+        # Bit zero denotes the current offset; other bits denote reachable
+        # offsets ahead. The window never exceeds the longest known token.
+        reachable = 1
+        for i in range(len(token)):
+            if reachable & 1:
+                for part in known_tokens:
+                    if token.startswith(part, i):
+                        reachable |= 1 << len(part)
+            reachable >>= 1
+            if not reachable:
+                break
+        if reachable & 1:
+            return None
+        date_str = date_str[:suffix.start(1)].rstrip()
+
+    if re.search(rf'{clock}\s*[+-][^\s]+(?:\s|$)', date_str):
+        return None
+
     m = re.search(r'^([0-9]{4,}-[0-9]{1,2}-[0-9]{1,2}T[0-9]{1,2}:[0-9]{1,2}:[0-9]{1,2}\.[0-9]{6})[0-9]+$', date_str)
     if m:
         date_str = m.group(1)
 
-    for expression in date_formats(day_first):
-        with contextlib.suppress(ValueError):
-            dt_ = dt.datetime.strptime(date_str, expression) - timezone + dt.timedelta(hours=pm_delta)
-            return calendar.timegm(dt_.timetuple())
+    def result(parsed, leap_second=False):
+        if am_pm:
+            if not 1 <= parsed.hour <= 12:
+                return None
+            parsed = parsed.replace(hour=parsed.hour % 12 + (12 if am_pm == 'pm' else 0))
+        return parsed, timezone, leap_second
 
+    # strptime permits variable-width fields even in separator-free formats.
+    # Dispatch by exact width before attempting any more permissive grammar.
+    if re.fullmatch(r'[0-9]+', date_str):
+        expression = {8: '%Y%m%d', 12: '%Y%m%d%H%M', 14: '%Y%m%d%H%M%S'}.get(len(date_str))
+        if expression is not None and not am_pm:
+            with contextlib.suppress(ValueError):
+                return result(dt.datetime.strptime(date_str, expression))
+        return None
+
+    for expression in date_formats(day_first):
+        if expression in ('%Y%m%d', '%Y%m%d%H%M', '%Y%m%d%H%M%S'):
+            continue
+        with contextlib.suppress(ValueError):
+            if am_pm:
+                expression = expression.replace('%I', '%H')
+            return result(dt.datetime.strptime(date_str, expression))
+
+    # Only complete RFC/asctime layouts reach the permissive stdlib fallback.
+    # It supports leap seconds and the historical two-digit year convention.
+    if not re.fullmatch(
+            rf'(?:{day} {month} {year}(?: {time})?|{month} {day} {year}(?: {time})?|'
+            rf'{month} {day} {time} {year})', date_str):
+        return None
     timetuple = email.utils.parsedate_tz(date_str)
     if timetuple:
-        return calendar.timegm(timetuple) + pm_delta * 3600 - int(timezone.total_seconds())
+        with contextlib.suppress(ValueError, OverflowError):
+            second = timetuple[5]
+            if second > 60:
+                return None
+            # parsedate_tz maps numeric years below 100 to a different
+            # century. GNU date's explicit four-digit year is authoritative.
+            parsed_year = int(gnu_date['year']) if gnu_date else timetuple[0]
+            return result(dt.datetime(parsed_year, *timetuple[1:5], min(second, 59)), second == 60)
+
+
+def unified_strdate(date_str, day_first=True):
+    """Return a string with the local calendar date in the format YYYYMMDD"""
+    parsed = _unified_datetime(date_str, day_first, 0)
+    if parsed is not None:
+        date = parsed[0]
+        return f'{date.year:04d}{date.month:02d}{date.day:02d}'
+
+
+@partial_application
+def unified_timestamp(date_str, day_first=True, tz_offset=0):
+    parsed = _unified_datetime(date_str, day_first, tz_offset)
+    if parsed is not None:
+        date, timezone, leap_second = parsed
+        with contextlib.suppress(ValueError, OverflowError):
+            return calendar.timegm((date - timezone).timetuple()) + int(leap_second)
 
 
 @partial_application
@@ -1710,9 +1905,13 @@ def shell_quote(args, *, shell=False):
 
 
 def smuggle_url(url, data):
-    """ Pass additional data in a URL for internal use. """
+    """Pass additional data in a URL without mutating the caller's data.
+
+    Previously smuggled values take precedence over new values.
+    """
 
     url, idata = unsmuggle_url(url, {})
+    data = dict(data)
     data.update(idata)
     sdata = urllib.parse.urlencode(
         {'__youtubedl_smuggle': json.dumps(data)})

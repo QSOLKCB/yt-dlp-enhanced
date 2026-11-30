@@ -98,6 +98,7 @@ from ..utils import (
 )
 from ..utils._utils import _request_dump_filename
 from ..utils.jslib import devalue
+from ..utils.networking import HTTPHeaderDict
 
 
 class InfoExtractor:
@@ -1963,27 +1964,244 @@ class InfoExtractor:
 
     @staticmethod
     def _remove_duplicate_formats(formats):
+        # Only stable built-in lists support cross-format object memoization.
+        if type(formats) is not list:
+            return
+
+        keep = [True] * len(formats)
         seen_urls = set()
-        seen_fragment_urls = set()
-        unique_formats = []
-        for f in formats:
+        fragmented = []
+        counts = collections.Counter()
+        for index, f in enumerate(formats):
+            # Check raw field names before reserved-key lookups.
+            if type(f) is not dict or any(type(k) is not str for k in f):
+                continue
+            if 'requested_formats' in f:
+                continue
             fragments = f.get('fragments')
-            if callable(fragments):
-                unique_formats.append(f)
+            if fragments is None:
+                url = f['url']
+                if type(url) is str:
+                    if url in seen_urls:
+                        keep[index] = False
+                    else:
+                        seen_urls.add(url)
+            elif (type(fragments) is list or type(fragments) is tuple) and fragments:
+                # These exact strings are already part of full format identity.
+                # Different pairs cannot compare equal; uncertain values share
+                # a fallback group. No descriptor or fragment is mutated.
+                format_id, ext = f.get('format_id'), f.get('ext')
+                discriminator = (format_id, ext) if type(format_id) is str and type(ext) is str else None
+                counts[discriminator] += 1
+                fragmented.append((index, f, discriminator))
 
-            elif fragments:
-                fragment_urls = frozenset(
-                    fragment.get('url') or urljoin(f['fragment_base_url'], fragment['path'])
-                    for fragment in fragments)
-                if fragment_urls not in seen_fragment_urls:
-                    seen_fragment_urls.add(fragment_urls)
-                    unique_formats.append(f)
+        candidates = [(index, f) for index, f, key in fragmented if counts[key] > 1]
+        if candidates:
+            InfoExtractor._remove_duplicate_fragment_formats(candidates, keep)
+        if not all(keep):
+            formats[:] = [f for index, f in enumerate(formats) if keep[index]]
 
-            elif f['url'] not in seen_urls:
-                seen_urls.add(f['url'])
-                unique_formats.append(f)
+    @staticmethod
+    def _remove_duplicate_fragment_formats(candidates, keep):
+        # Intern exact, flat byte keys, not recursively hashed tuples. Child IDs
+        # make shared graphs cheap and avoid attacker-controlled integer hashes.
+        # Python's byte-key dictionary still checks exact equality on collisions.
+        nodes = {}
+        memo = {}
+        active = set()
+        fragment_sequences = {}
+        duplicate_sequences = {}
+        invalid_sequences = set()
 
-        formats[:] = unique_formats
+        def intern(key):
+            return nodes.setdefault(key, len(nodes))
+
+        def sequence(tag, ids):
+            return intern(tag + b','.join(str(i).encode('ascii') for i in ids))
+
+        def mapping(items):
+            pairs = sorted((freeze(k), freeze(v)) for k, v in items)
+            return sequence(b'd', (i for pair in pairs for i in pair))
+
+        def freeze(value):
+            kind = type(value)
+            if value is None:
+                return intern(b'n')
+            if kind is str or kind is bytes:
+                # Reuse expensive scalar encodings when the caller shares them.
+                if len(value) < 256:
+                    return intern(b's' + value.encode('utf-8', 'surrogatepass')
+                                  if kind is str else b'b' + value)
+                oid = id(value)
+                if oid not in memo:
+                    memo[oid] = (value, intern(b's' + value.encode('utf-8', 'surrogatepass')
+                                               if kind is str else b'b' + value))
+                return memo[oid][1]
+            if kind is bool:
+                return intern(b't' if value else b'f')
+            if kind is int:
+                return intern(b'i' + hex(value).encode('ascii'))
+            if kind is float and math.isfinite(value):
+                return intern(b'r' + value.hex().encode('ascii'))
+            if kind is not dict and kind is not list and kind is not tuple and kind is not HTTPHeaderDict:
+                raise ValueError('Unsupported fragment metadata')
+            oid = id(value)
+            if oid in active:
+                raise ValueError('Cyclic fragment metadata')
+            if oid in memo:
+                return memo[oid][1]
+            active.add(oid)
+            try:
+                if kind is HTTPHeaderDict:
+                    result = header_identity(value)
+                elif kind is dict:
+                    result = mapping(value.items())
+                else:
+                    result = sequence(b'l' if kind is list else b'q', map(freeze, value))
+                # Keep a strong reference for the lifetime of the memo.
+                memo[oid] = (value, result)
+                return result
+            finally:
+                active.remove(oid)
+
+        def header_identity(headers):
+            if headers is None:
+                return freeze(None)
+            if type(headers) is HTTPHeaderDict:
+                pairs = HTTPHeaderDict._identity_items(headers)
+            elif type(headers) is dict:
+                pairs = headers.items()
+            else:
+                raise ValueError('Unsupported request headers')
+            if any(type(k) is not str or (type(v) is not str and type(v) is not bytes) for k, v in pairs):
+                raise ValueError('Unsupported request headers')
+            # Preserve raw spelling and insertion order. In particular, two
+            # case-colliding names can select different effective values.
+            return sequence(b'h', (freeze(x) for pair in pairs for x in pair))
+
+        def valid_locator(value):
+            return type(value) is str and bool(value) and not any(
+                ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+        @functools.lru_cache(maxsize=4096)
+        def valid_url(url):
+            if not valid_locator(url):
+                return False
+            parts = urllib.parse.urlsplit(url)
+            return parts.scheme in ('http', 'https') and bool(parts.hostname) and (
+                parts.port is None or 0 < parts.port <= 65535)
+
+        def fields_identity(fields):
+            pairs = sorted((freeze(k), header_identity(v) if k == 'http_headers' else freeze(v))
+                           for k, v in fields)
+            return sequence(b'd', (i for pair in pairs for i in pair))
+
+        def fragment_context(f, fragments):
+            protocol = f.get('protocol')
+            base_url = f.get('fragment_base_url')
+            if protocol is not None and type(protocol) is not str:
+                raise ValueError('Invalid protocol')
+            if base_url is not None and type(base_url) is not str:
+                raise ValueError('Invalid fragment base')
+            # Missing protocol can dispatch to a direct-URL handler.
+            normalize = protocol in ('http_dash_segments', 'http_dash_segments_generator', 'mhtml')
+            return id(fragments), normalize, base_url
+
+        def fragment_sequence(fragments, normalize, base_url):
+            key = []
+            for fragment in fragments:
+                if type(fragment) is not dict or any(type(k) is not str for k in fragment):
+                    raise ValueError('Invalid fragment')
+                url = fragment.get('url')
+                if url is not None and type(url) is not str:
+                    raise ValueError('Invalid fragment URL')
+                path = fragment.get('path')
+                if path is not None and not valid_locator(path):
+                    raise ValueError('Invalid fragment path')
+                if not url:
+                    if type(base_url) is not str or not valid_url(base_url) or path is None:
+                        raise ValueError('Invalid fragment path')
+                    url = urljoin(base_url, path)
+                if not valid_url(url):
+                    raise ValueError('Invalid fragment URL')
+                byte_range = fragment.get('byte_range')
+                if byte_range is not None and type(byte_range) is not dict:
+                    raise ValueError('Invalid byte range')
+                if byte_range:
+                    if any(type(k) is not str for k in byte_range) or byte_range.keys() != {'start', 'end'}:
+                        raise ValueError('Invalid byte range')
+                    start, end = byte_range['start'], byte_range['end']
+                    if type(start) is not int or type(end) is not int or not 0 <= start < end:
+                        raise ValueError('Invalid byte range')
+                    byte_range = (start, end)
+                else:
+                    byte_range = None
+                excluded = ('url', 'path', 'byte_range') if normalize else ('byte_range',)
+                extra = fields_identity((k, v) for k, v in fragment.items() if k not in excluded)
+                # Avoid memoizing temporary range tuples across fragments.
+                range_id = sequence(b'q', map(freeze, byte_range)) if byte_range else freeze(None)
+                key.append(sequence(b'g', (freeze(url), range_id, extra)))
+            return sequence(b'G', key)
+
+        def rollback_memo(checkpoint):
+            while len(memo) > checkpoint:
+                memo.popitem()
+
+        seen_fragment_keys = set()
+        try:
+            for index, f in candidates:
+                fragments = f['fragments']
+                node_checkpoint, memo_checkpoint = len(nodes), len(memo)
+                try:
+                    context = fragment_context(f, fragments)
+                    if context in invalid_sequences:
+                        continue
+                    normalize, base_url = context[1:]
+                    metadata = fields_identity((k, v) for k, v in f.items() if k != 'fragments'
+                                               and not (normalize and k == 'fragment_base_url'))
+                    cached = fragment_sequences.get(context)
+                    if cached is None:
+                        cached = duplicate_sequences.get(context)
+                    if cached is None:
+                        try:
+                            fragment_id = fragment_sequence(fragments, normalize, base_url)
+                        except (ValueError, TypeError, RecursionError):
+                            if len(invalid_sequences) >= 256:
+                                invalid_sequences.clear()
+                            invalid_sequences.add(context)
+                            raise
+                    else:
+                        fragment_id = cached[1]
+                    identity = sequence(b'F', (metadata, fragment_id))
+                except (ValueError, TypeError, RecursionError):
+                    rollback_memo(memo_checkpoint)
+                    while len(nodes) > node_checkpoint:
+                        nodes.popitem()
+                    continue
+                if identity in seen_fragment_keys:
+                    # A successful duplicate may reuse the existing sequence ID.
+                    # Two bounded FIFO entries cover alternating shared lists.
+                    if context not in fragment_sequences and context not in duplicate_sequences:
+                        if len(duplicate_sequences) == 2:
+                            del duplicate_sequences[next(iter(duplicate_sequences))]
+                        duplicate_sequences[context] = (fragments, fragment_id)
+                    rollback_memo(memo_checkpoint)
+                    keep[index] = False
+                    continue
+                fragment_sequences[context] = (fragments, fragment_id)
+                duplicate_sequences.pop(context, None)
+                seen_fragment_keys.add(identity)
+        finally:
+            nodes.clear()
+            memo.clear()
+            active.clear()
+            fragment_sequences.clear()
+            duplicate_sequences.clear()
+            invalid_sequences.clear()
+            valid_url.cache_clear()
+            # All recursive helper cycles pass through this cell. Releasing it
+            # makes even small calls reclaimable without cyclic collection.
+            freeze = None
 
     def _is_valid_url(self, url, video_id, item='video', headers={}):
         url = self._proto_relative_url(url, scheme='http:')

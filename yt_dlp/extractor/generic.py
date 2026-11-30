@@ -655,12 +655,18 @@ class GenericIE(InfoExtractor):
             def itunes(key):
                 return xpath_text(it, xpath_with_ns(f'./itunes:{key}', NS_MAP), default=None)
 
+            pub_date = xpath_text(it, 'pubDate', default=None)
+            if pub_date is not None:
+                # XML normalizes literal CRLF to LF. Restore RFC continuation
+                # whitespace here, leaving the date helper's validation intact.
+                pub_date = re.sub(r'(?<!\r)\n(?=[ \t])', '\r\n', pub_date)
+
             entries.append({
                 '_type': 'url_transparent',
                 'url': next_url,
                 'title': try_call(lambda: it.find('title').text),
                 'description': xpath_text(it, 'description', default=None),
-                'timestamp': unified_timestamp(xpath_text(it, 'pubDate', default=None)),
+                'timestamp': unified_timestamp(pub_date),
                 'duration': parse_duration(itunes('duration')),
                 'thumbnail': url_or_none(xpath_attr(it, xpath_with_ns('./itunes:image', NS_MAP), 'href')),
                 'episode': itunes('title'),
