@@ -2944,7 +2944,9 @@ class InfoExtractor:
             def extract_Initialization(source):
                 initialization = source.find(_add_ns('Initialization'))
                 if initialization is not None:
-                    ms_info['initialization_url'] = initialization.attrib['sourceURL']
+                    ms_info['initialization_url'] = initialization.get('sourceURL')
+                    ms_info['initialization_range'] = initialization.get('range')
+                    ms_info.pop('initialization', None)
 
             segment_list = element.find(_add_ns('SegmentList'))
             if segment_list is not None:
@@ -2952,7 +2954,8 @@ class InfoExtractor:
                 extract_Initialization(segment_list)
                 segment_urls_e = segment_list.findall(_add_ns('SegmentURL'))
                 if segment_urls_e:
-                    ms_info['segment_urls'] = [segment.attrib['media'] for segment in segment_urls_e]
+                    ms_info['segment_urls'] = [
+                        (segment.get('media'), segment.get('mediaRange')) for segment in segment_urls_e]
             else:
                 segment_template = element.find(_add_ns('SegmentTemplate'))
                 if segment_template is not None:
@@ -2963,6 +2966,7 @@ class InfoExtractor:
                     initialization = segment_template.get('initialization')
                     if initialization:
                         ms_info['initialization'] = initialization
+                        ms_info.pop('initialization_range', None)
                     else:
                         extract_Initialization(segment_template)
             return ms_info
@@ -3111,6 +3115,32 @@ class InfoExtractor:
                     def location_key(location):
                         return 'url' if re.match(r'https?://', location) else 'path'
 
+                    def parse_byte_range(value):
+                        if value is None:
+                            return None
+                        if not re.fullmatch(r'[0-9]+-[0-9]+', value):
+                            raise ValueError('Invalid DASH byte range')
+                        start, end = map(int, value.split('-'))
+                        if start > end:
+                            raise ValueError('Reversed DASH byte range')
+                        # MPD bounds are inclusive; fragment bounds are exclusive.
+                        return {'start': start, 'end': end + 1}
+
+                    try:
+                        segment_urls = [
+                            (url or base_url, parse_byte_range(byte_range))
+                            for url, byte_range in representation_ms_info.get('segment_urls', [])]
+                        initialization_range = parse_byte_range(representation_ms_info.get('initialization_range'))
+                    except ValueError:
+                        self.report_warning(f'Ignoring DASH representation {format_id} with invalid byte range')
+                        continue
+
+                    def make_fragment(location, byte_range):
+                        fragment = {location_key(location): location}
+                        if byte_range is not None:
+                            fragment['byte_range'] = byte_range
+                        return fragment
+
                     if 'segment_urls' not in representation_ms_info and 'media' in representation_ms_info:
 
                         media_template = prepare_template('media', ('Number', 'Bandwidth', 'Time'))
@@ -3171,9 +3201,9 @@ class InfoExtractor:
                         for s in representation_ms_info['s']:
                             duration = float_or_none(s['d'], timescale)
                             for _ in range(s.get('r', 0) + 1):
-                                segment_uri = representation_ms_info['segment_urls'][segment_index]
+                                segment_uri, byte_range = segment_urls[segment_index]
                                 fragments.append({
-                                    location_key(segment_uri): segment_uri,
+                                    **make_fragment(segment_uri, byte_range),
                                     'duration': duration,
                                 })
                                 segment_index += 1
@@ -3186,10 +3216,8 @@ class InfoExtractor:
                         segment_duration = float_or_none(
                             representation_ms_info['segment_duration'],
                             representation_ms_info['timescale']) if 'segment_duration' in representation_ms_info else None
-                        for segment_url in representation_ms_info['segment_urls']:
-                            fragment = {
-                                location_key(segment_url): segment_url,
-                            }
+                        for segment_url, byte_range in segment_urls:
+                            fragment = make_fragment(segment_url, byte_range)
                             if segment_duration:
                                 fragment['duration'] = segment_duration
                             fragments.append(fragment)
@@ -3207,11 +3235,14 @@ class InfoExtractor:
                             'protocol': 'mhtml' if mime_type in ('image/avif', 'image/jpeg') else 'http_dash_segments',
                         })
                         if 'initialization_url' in representation_ms_info:
-                            initialization_url = representation_ms_info['initialization_url']
+                            initialization_url = representation_ms_info['initialization_url'] or base_url
                             if not f.get('url'):
                                 f['url'] = initialization_url
-                            f['fragments'].append({location_key(initialization_url): initialization_url})
+                            f['fragments'].append(make_fragment(initialization_url, initialization_range))
                         f['fragments'].extend(representation_ms_info['fragments'])
+                        if f['protocol'] == 'mhtml' and any('byte_range' in frag for frag in f['fragments']):
+                            self.report_warning(f'Ignoring ranged DASH storyboard {format_id}: byte ranges are unsupported by MHTML')
+                            continue
                         if not period_duration:
                             period_duration = try_get(
                                 representation_ms_info,

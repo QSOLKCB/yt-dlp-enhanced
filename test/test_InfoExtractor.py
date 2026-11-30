@@ -1110,6 +1110,44 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
                 formats, _ = self.ie._parse_mpd_formats_and_subtitles(mpd_doc, mpd_url='https://example.com/manifest.mpd')
                 self.assertEqual([fragment['path'] for fragment in formats[0]['fragments']], expected)
 
+    def test_mpd_segment_list_byte_ranges(self):
+        for timeline in ('', '<SegmentTimeline><S d="2" r="1"/></SegmentTimeline>'):
+            with self.subTest(timeline=timeline):
+                doc = xml.etree.ElementTree.fromstring(
+                    '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" mediaPresentationDuration="PT4S">'
+                    '<Period><AdaptationSet mimeType="audio/mp4" codecs="mp4a.40.2">'
+                    '<SegmentList duration="2"><Initialization range="0-0"/>'
+                    f'{timeline}<SegmentURL mediaRange="1-2"/>'
+                    '<SegmentURL media="https://example.com/other.mp4" mediaRange="3-5"/>'
+                    '</SegmentList><Representation id="a"><BaseURL>track.mp4</BaseURL></Representation>'
+                    '</AdaptationSet></Period></MPD>')
+                formats, _ = self.ie._parse_mpd_formats_and_subtitles(
+                    doc, mpd_url='https://example.com/manifest.mpd', mpd_base_url='https://example.com/')
+                self.assertEqual(len(formats), 1)
+                self.assertEqual(formats[0]['fragments'], [
+                    {'url': 'https://example.com/track.mp4', 'byte_range': {'start': 0, 'end': 1}},
+                    {'url': 'https://example.com/track.mp4', 'byte_range': {'start': 1, 'end': 3}, 'duration': 2.0},
+                    {'url': 'https://example.com/other.mp4', 'byte_range': {'start': 3, 'end': 6}, 'duration': 2.0},
+                ])
+
+    def test_mpd_segment_list_range_validation(self):
+        for value in ('', '3-2', '-1-3', '1-', '1 - 3', '1-3,5-6'):
+            with self.subTest(value=value):
+                doc = xml.etree.ElementTree.fromstring(
+                    '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011"><Period>'
+                    '<AdaptationSet mimeType="audio/mp4" codecs="mp4a.40.2">'
+                    '<Representation id="bad"><SegmentList>'
+                    f'<SegmentURL media="track.mp4" mediaRange="{value}"/>'
+                    '</SegmentList></Representation>'
+                    '<Representation id="good"><SegmentList>'
+                    '<Initialization sourceURL="init.mp4"/><SegmentURL media="track.mp4"/>'
+                    '</SegmentList></Representation></AdaptationSet></Period></MPD>')
+                formats, _ = self.ie._parse_mpd_formats_and_subtitles(
+                    doc, mpd_url='https://example.com/manifest.mpd', mpd_base_url='https://example.com/')
+                self.assertEqual(len(formats), 1)
+                self.assertEqual(formats[0]['format_id'], 'good')
+                self.assertEqual(formats[0]['fragments'], [{'path': 'init.mp4'}, {'path': 'track.mp4'}])
+
     def test_parse_mpd_formats(self):
         _TEST_CASES = [
             (
