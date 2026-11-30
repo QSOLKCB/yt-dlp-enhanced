@@ -598,6 +598,23 @@ class TestDASHByteRanges(unittest.TestCase):
         self.assertEqual(self.server.head_requests, ['/first'])
         self.assertCountEqual(self.server.requests, [('/second', 'bytes=4-6'), ('/later', 'bytes=8-8')])
 
+    def test_resource_changes_between_resume_head_and_get(self):
+        info = self.info([
+            {'path': 'versioned', 'byte_range': {'start': 0, 'end': 1}},
+            {'path': 'unsatisfiable', 'byte_range': {'start': 4, 'end': 7}},
+        ])
+        self.server.versions = [(self.server.etag, DASHRangeHandler.data)]
+        with self.assertRaises(DownloadError):
+            self.download(info, 'raced')
+        info['fragments'][1]['path'] = 'versioned'
+        self.server.versions = [('"changed"', DASHRangeHandler.data.lower())]
+        self.server.requests.clear()
+        with self.assertRaises(DownloadError):
+            self.download(info, 'raced')
+        self.assertEqual(self.server.head_requests, ['/versioned'])
+        self.assertEqual(self.server.requests, [('/versioned', 'bytes=4-6')])
+        self.assertFalse((self.root / 'raced').exists())
+
     def test_corrupt_checkpoint_rejected_before_head(self):
         for mode in ('old-version', 'oversized', 'partial-json', 'invalid-digest', 'count'):
             with self.subTest(mode=mode):
