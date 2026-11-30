@@ -134,6 +134,9 @@ class HttpFD(FileDownloader):
                     match = re.fullmatch(r'bytes ([0-9]+)-([0-9]+)/([0-9]+|\*)', content_range, re.I)
                     length = ctx.data.headers.get('Content-Length')
                     if (ctx.data.status != 206 or not match
+                            or any(len(ctx.data.headers.get_all(name, [])) > 1 for name in (
+                                'Content-Range', 'Content-Length', 'Content-Encoding', 'Transfer-Encoding'))
+                            or (length is not None and ctx.data.headers.get('Transfer-Encoding'))
                             or int_or_none(match[1]) != range_start or int_or_none(match[2]) != range_end
                             or (match[3] != '*' and (int_or_none(match[3]) or 0) <= range_end)
                             or (length is not None and (
@@ -144,6 +147,17 @@ class HttpFD(FileDownloader):
                         ctx.data_len = None
                         self.report_error('Server did not return the requested DASH byte range')
                         return
+                    totals = info_dict.get('_dash_range_totals')
+                    lock = info_dict.get('_dash_range_lock')
+                    total = int_or_none(match[3])
+                    if totals is not None and lock is not None and total is not None:
+                        with lock:
+                            previous = totals.setdefault(ctx.data.url, total)
+                        if previous != total:
+                            ctx.data.close()
+                            ctx.data_len = None
+                            self.report_error('Inconsistent DASH resource length')
+                            return
                     ctx.data_len = expected_length
                     return
                 # When trying to resume, Content-Range HTTP header of response has to be checked
@@ -176,6 +190,9 @@ class HttpFD(FileDownloader):
                 ctx.data_len = ctx.content_len = int_or_none(ctx.data.headers.get('Content-length', None))
             except HTTPError as err:
                 if strict_range:
+                    err.close()
+                    if 500 <= err.status < 600:
+                        raise RetryDownload(err)
                     raise
                 if err.status == 416:
                     # Unable to resume (requested range not satisfiable)
@@ -415,4 +432,8 @@ class HttpFD(FileDownloader):
             except:  # noqa: E722
                 close_stream()
                 raise
+            finally:
+                if strict_range and ctx.data is not None:
+                    ctx.data.close()
+                    ctx.data = None
         return False

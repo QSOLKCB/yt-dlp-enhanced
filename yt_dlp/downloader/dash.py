@@ -1,7 +1,10 @@
+import hashlib
+import json
+import threading
 import time
 import urllib.parse
 
-from . import get_suitable_downloader, has_dash_byte_ranges, requires_native_dash
+from . import get_suitable_downloader, requires_native_dash
 from .fragment import FragmentFD
 from ..utils import DownloadError, ReExtractInfo, update_url_query, urljoin
 
@@ -20,6 +23,7 @@ class DashSegmentsFD(FragmentFD):
         else:
             if info_dict.get('is_live'):
                 self.report_error('Live DASH videos are not supported')
+                return False
             real_downloader = get_suitable_downloader(
                 info_dict, self.params, None, protocol='dash_frag_urls', to_stdout=(filename == '-'))
             if any(requires_native_dash(fmt) for fmt in info_dict.get('requested_formats') or [info_dict]):
@@ -29,6 +33,14 @@ class DashSegmentsFD(FragmentFD):
 
         requested_formats = [{**info_dict, **fmt} for fmt in info_dict.get('requested_formats', [])]
         args = []
+        try:
+            return self._download_formats(filename, info_dict, requested_formats, args, real_downloader, real_start)
+        finally:
+            for ctx, _, _ in args:
+                if ctx['tmpfilename'] != '-' and not ctx['dest_stream'].closed:
+                    ctx['dest_stream'].close()
+
+    def _download_formats(self, filename, info_dict, requested_formats, args, real_downloader, real_start):
         for fmt in requested_formats or [info_dict]:
             # Re-extract if --load-info-json is used and 'fragments' was originally a generator
             # See https://github.com/yt-dlp/yt-dlp/issues/13906
@@ -43,21 +55,33 @@ class DashSegmentsFD(FragmentFD):
                 'filename': fmt.get('filepath') or filename,
                 'live': 'is_from_start' if fmt.get('is_from_start') else fmt.get('is_live'),
                 'total_frags': fragment_count,
-                'dash_byte_ranges': has_dash_byte_ranges(fmt),
+                'dash_byte_ranges': requires_native_dash(fmt),
+                'dash_range_totals': {},
+                'dash_range_lock': threading.Lock(),
             }
-
-            if real_downloader:
-                self._prepare_external_frag_download(ctx)
-            else:
-                self._prepare_and_start_frag_download(ctx, fmt)
-            ctx['start'] = real_start
 
             extra_query = None
             extra_param_to_segment_url = info_dict.get('extra_param_to_segment_url')
             if extra_param_to_segment_url:
                 extra_query = urllib.parse.parse_qs(extra_param_to_segment_url)
 
-            fragments_to_download = self._get_fragments(fmt, ctx, extra_query)
+            resolved = None
+            if ctx['dash_byte_ranges'] and isinstance(fmt['fragments'], (list, tuple)):
+                resolved = list(self._get_fragments(fmt, {'fragment_index': 0}, extra_query))
+                ctx['dash_resume_keys'] = self._resume_keys(fmt, resolved)
+                ctx['total_frags'] = len(resolved)
+
+            if real_downloader:
+                self._prepare_external_frag_download(ctx)
+            else:
+                self._prepare_frag_download(ctx)
+                # Register ownership before starting progress or preparing another stream.
+                args.append([ctx, None, fmt])
+                self._start_frag_download(ctx, fmt)
+            ctx['start'] = real_start
+
+            fragments_to_download = (iter(resolved[ctx['fragment_index']:]) if resolved is not None
+                                     else self._get_fragments(fmt, ctx, extra_query))
 
             if real_downloader:
                 self.to_screen(
@@ -66,9 +90,26 @@ class DashSegmentsFD(FragmentFD):
                 fd = real_downloader(self.ydl, self.params)
                 return fd.real_download(filename, info_dict)
 
-            args.append([ctx, fragments_to_download, fmt])
+            args[-1][1] = fragments_to_download
 
         return self.download_and_append_fragments_multiple(*args, is_fatal=lambda idx: idx == 0)
+
+    @staticmethod
+    def _resume_keys(fmt, fragments):
+        try:
+            # Bind completed bytes to effective request inputs, not just a
+            # positional marker. Unsupported serialization disables reuse.
+            headers = list((fmt.get('http_headers') or {}).items())
+            request_data = fmt.get('request_data')
+            if request_data is not None and type(request_data) is not bytes:
+                return None
+            context = json.dumps([headers, request_data.hex() if request_data is not None else None],
+                                 ensure_ascii=True).encode()
+            return [hashlib.sha256(context + json.dumps(
+                [fragment['url'], fragment.get('byte_range')], sort_keys=True).encode()).digest()
+                for fragment in fragments]
+        except (TypeError, ValueError, AttributeError):
+            return None
 
     def _resolve_fragments(self, fragments, ctx):
         fragments = fragments(ctx) if callable(fragments) else fragments

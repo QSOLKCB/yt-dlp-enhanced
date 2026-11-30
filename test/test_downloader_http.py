@@ -210,19 +210,19 @@ class TestDASHByteRanges(unittest.TestCase):
 
     def test_range_partial_resume(self):
         path = self.root / 'resume'
-        # A completed first fragment plus a one-byte partial second fragment.
-        (self.root / 'resume.part').write_bytes(b'A')
-        (self.root / 'resume.part-Frag2.part').write_bytes(b'E')
-        (self.root / 'resume.ytdl').write_text(json.dumps({'downloader': {
-            'current_fragment': {'index': 1}, 'extra_state': {'dash_byte_ranges': True},
-        }}), encoding='utf-8')
+        # A genuine committed prefix and an unverified partial sidefile.
         info = self.info([
             {'path': 'data', 'byte_range': {'start': 0, 'end': 1}},
-            {'path': 'data', 'byte_range': {'start': 4, 'end': 7}},
+            {'path': 'unsatisfiable', 'byte_range': {'start': 4, 'end': 7}},
         ])
+        with self.assertRaises(DownloadError):
+            self.download(info, path.name)
+        (self.root / 'resume.part-Frag2.part').write_bytes(b'X')
+        info['fragments'][1]['path'] = 'data'
+        self.server.requests.clear()
         self.assertTrue(self.download(info, path.name))
         self.assertEqual(path.read_bytes(), b'AEFG')
-        self.assertEqual(self.server.requests, [('/data', 'bytes=5-6')])
+        self.assertEqual(self.server.requests, [('/data', 'bytes=4-6')])
 
     def test_rejected_range_preserves_completed_fragments(self):
         for workers in (1, 2):
@@ -242,6 +242,35 @@ class TestDASHByteRanges(unittest.TestCase):
                 self.assertTrue(self.download(info, path.name, concurrent_fragment_downloads=workers))
                 self.assertEqual(self.server.requests, [('/data', 'bytes=4-6')])
                 self.assertEqual(path.read_bytes(), b'AEFG')
+
+    def test_changed_or_corrupted_prefix_restarts(self):
+        for mode in ('range', 'content', 'index', 'length'):
+            with self.subTest(mode=mode):
+                path = self.root / mode
+                info = self.info([
+                    {'path': 'data', 'byte_range': {'start': 0, 'end': 1}},
+                    {'path': 'unsatisfiable', 'byte_range': {'start': 4, 'end': 7}},
+                ])
+                with self.assertRaises(DownloadError):
+                    self.download(info, mode)
+                expected = b'AEFG'
+                if mode == 'range':
+                    info['fragments'][0]['byte_range'] = {'start': 1, 'end': 2}
+                    expected = b'BEFG'
+                elif mode == 'content':
+                    path.with_suffix('.part').write_bytes(b'X')
+                elif mode == 'length':
+                    path.with_suffix('.part').write_bytes(b'WRONG')
+                else:
+                    journal = path.with_suffix('.ytdl')
+                    state = json.loads(journal.read_text(encoding='utf-8'))
+                    state['downloader']['current_fragment']['index'] = 999
+                    journal.write_text(json.dumps(state), encoding='utf-8')
+                info['fragments'][1]['path'] = 'data'
+                self.server.requests.clear()
+                self.assertTrue(self.download(info, mode))
+                self.assertEqual(path.read_bytes(), expected)
+                self.assertEqual(len(self.server.requests), 2)
 
     def test_legacy_range_resume_restarts(self):
         path = self.root / 'legacy'
