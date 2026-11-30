@@ -204,7 +204,16 @@ class RedirectHandler(urllib.request.HTTPRedirectHandler):
     3. https://github.com/python/cpython/issues/91306
     """
 
-    http_error_301 = http_error_303 = http_error_307 = http_error_308 = urllib.request.HTTPRedirectHandler.http_error_302
+    def http_error_302(self, req, fp, code, msg, headers):
+        # CPython quotes spaces before redirect_request. Remove HTTP field
+        # padding before the Location is parsed, validated or quoted as a URI.
+        for field in ('Location', 'URI'):
+            if field in headers:
+                headers.replace_header(field, headers[field].strip(' \t'))
+                break
+        return super().http_error_302(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if code not in (301, 302, 303, 307, 308):

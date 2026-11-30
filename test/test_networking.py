@@ -150,6 +150,17 @@ class HTTPTestRequestHandler(http.server.BaseHTTPRequestHandler):
             self.send_header('Location', 'empty_query?')
             self.send_header('Content-Length', '0')
             self.end_headers()
+        elif self.path.startswith('/location-ows/next'):
+            self._method('GET', self.path.encode())
+        elif self.path.startswith('/location-ows/'):
+            self.send_response(302)
+            self.send_header('Location', {
+                'query': '\tnext?sig=A%2FB \t',
+                'empty': 'next? \t',
+                'encoded': 'next?q=%20 \t',
+            }[self.path.rsplit('/', 1)[1]])
+            self.send_header('Content-Length', '0')
+            self.end_headers()
         elif self.path == '/video.html':
             payload = b'<html><video src="/vid.mp4" /></html>'
             self.send_response(200)
@@ -476,6 +487,21 @@ class TestHTTPRequestHandler(TestRequestHandlerBase):
     def test_relative_redirect_empty_path_segments(self, handler, path, expected):
         with handler() as rh, validate_and_send(rh, Request(f'http://127.0.0.1:{self.http_port}{path}')) as res:
             assert res.read() == expected.encode()
+
+    @pytest.mark.parametrize('path,expected', [
+        ('query', '/location-ows/next?sig=A%2FB'),
+        ('empty', '/location-ows/next?'),
+        ('encoded', '/location-ows/next?q=%20'),
+    ])
+    def test_location_field_whitespace(self, handler, path, expected):
+        with handler() as rh:
+            url = f'http://127.0.0.1:{self.http_port}/location-ows/{path}'
+            if path == 'empty' and rh.RH_KEY != 'Urllib':
+                with pytest.raises(RequestError, match='empty query'):
+                    validate_and_send(rh, Request(url))
+            else:
+                with validate_and_send(rh, Request(url)) as response:
+                    assert response.read() == expected.encode()
 
     def test_raise_http_error(self, handler):
         with handler() as rh:
