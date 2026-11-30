@@ -1490,6 +1490,73 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
             self.assertEqual([[f['byte_range']['start'] for f in fmt['fragments']] for fmt in formats],
                              [[0], [1], [2], [3]])
 
+    def test_mpd_effective_content_components(self):
+        def view(value):
+            return f'<Viewpoint schemeIdUri="urn:camera" value="{value}"/>'
+
+        def component(cid, descriptors, attrs=''):
+            return f'<ContentComponent id="{cid}" {attrs}>{descriptors}</ContentComponent>'
+
+        def plans(*parts, explicit=False, links=None, attrs=(), exclude=None, duplicate=False):
+            periods = []
+            sources = {1: 0} if explicit else links or {}
+            for idx, descriptors in enumerate(parts):
+                attr = attrs[idx] if idx < len(attrs) else ''
+                bounds = ' mediaRange="invalid"' if idx == exclude else ''
+                link = (f'<SupplementalProperty schemeIdUri="urn:mpeg:dash:period-connectivity:2015" value="p{sources[idx]}"/>'
+                        if idx in sources else '')
+                other = ('<AdaptationSet id="3" mimeType="video/mp4"><Representation id="other">'
+                         '<BaseURL>else.mp4</BaseURL></Representation></AdaptationSet>' if idx == 1 else '')
+                periods.append(
+                    f'<Period id="p{idx}"><AssetIdentifier schemeIdUri="urn:asset" value="scene"/>'
+                    f'<AdaptationSet id="1" mimeType="video/mp4" {attr}>{link}{descriptors}'
+                    f'<Representation id="v"><SegmentList><SegmentURL media="p{idx}"{bounds}/></SegmentList></Representation>'
+                    f'</AdaptationSet>{other}</Period>')
+            doc = xml.etree.ElementTree.fromstring(f'<MPD>{"".join(periods)}</MPD>')
+            if duplicate:
+                sibling = xml.etree.ElementTree.fromstring(xml.etree.ElementTree.tostring(doc[-1].find('AdaptationSet')))
+                sibling.find('Representation').set('id', 'alternative')
+                doc[-1].append(sibling)
+            formats = self.ie._parse_mpd_formats(doc)
+            self.assertIn('other', [f['format_id'] for f in formats])
+            return [[frag['path'] for frag in f['fragments']] for f in formats if f['format_id'] == 'v']
+
+        west, east = view('west'), view('east')
+        nested_west = component(1, west, 'contentType="video"')
+        both = [['p0', 'p1']]
+        apart = [['p0'], ['p1']]
+        for explicit in (False, True):
+            with self.subTest(explicit=explicit):
+                self.assertEqual(plans(west, nested_west, explicit=explicit), both)
+                self.assertEqual(plans(west, west + nested_west, explicit=explicit), both)
+                self.assertEqual(plans(component(1, west), component(1, east), explicit=explicit),
+                                 [] if explicit else apart)
+                self.assertEqual(plans(west, component(1, west, 'lang="en"'), explicit=explicit,
+                                       attrs=('lang="en"', '')), both)
+        for tag in ('Viewpoint', 'Label', 'Role'):
+            before = f'<{tag} schemeIdUri="urn:scheme" value="main" id="local1"/>'
+            after = before.replace('local1', 'local2')
+            self.assertEqual(plans(before, after, explicit=True), both)
+        multiplex = component(1, east) + component(2, west)
+        self.assertEqual(plans(multiplex, component(2, west) + component('01', east)), both)
+        self.assertEqual(plans(multiplex, component(1, west) + component(2, east)), apart)
+        self.assertEqual(plans(multiplex, component(2, west)), apart)
+        for ambiguous in (west + component(1, east), component(1, west) + component('01', east),
+                          west + multiplex, component(1, '<x:unknown xmlns:x="urn:vendor"/>'),
+                          '<Viewpoint schemeIdUri="urn:struct"><x:value xmlns:x="urn:vendor"/></Viewpoint>'):
+            with self.subTest(ambiguous=ambiguous):
+                self.assertEqual(plans(ambiguous, ambiguous), [])
+                self.assertEqual(plans(ambiguous, ambiguous, explicit=True), [])
+                self.assertEqual(plans(west, ambiguous), [])
+                self.assertEqual(plans(west, ambiguous, exclude=1), [])
+                self.assertEqual(plans(ambiguous, west, exclude=0), [])
+        unknown = component(1, '<x:unknown xmlns:x="urn:vendor"/>')
+        for left, right in ((unknown, unknown), (unknown, west), (west, unknown)):
+            self.assertEqual(plans(west, west, left, right, links={1: 0, 3: 2}), both)
+        for duplicate in (False, True):
+            self.assertEqual(plans(west, west, unknown, links={1: 0}, exclude=2, duplicate=duplicate), [])
+        self.assertEqual(plans(west, west, unknown, links={1: 0, 2: 1}, exclude=2), [])
+
     def test_mpd_distinct_adaptation_lanes(self):
         def adaptation(view, adaptation_id, start, connect=''):
             return (f'<AdaptationSet id="{adaptation_id}" mimeType="video/mp4"><Label>{view}</Label>'

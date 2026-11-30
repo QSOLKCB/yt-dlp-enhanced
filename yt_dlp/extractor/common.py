@@ -2883,11 +2883,19 @@ class InfoExtractor:
         scopes = collections.defaultdict(list)
         endpoints = {}
         period_ids = collections.defaultdict(list)
+        uncertain_views = {}
+        unlocated = {}
         for idx, period in enumerate(periods):
             period_ids[period['id']].append(idx)
             for scope, sources, reps in period['adaptations']:
                 members = []
+                uncertain_asset = (scope[1] is None and scope[0] not in (None, '') and not isinstance(scope[0], tuple)
+                                   and scope[2] and all(scheme and value for scheme, value in scope[2]))
+                unresolved_rids = unlocated.setdefault((idx, scope), set()) if uncertain_asset else None
                 for rid, config, f in reps:
+                    if unresolved_rids is not None and rid:
+                        unresolved_rids.add(rid)
+                        uncertain_views[scope[0], scope[2], rid] = idx
                     address = None
                     if f is not None:
                         ranged = any('byte_range' in frag for frag in f.get('fragments', ()))
@@ -2920,9 +2928,19 @@ class InfoExtractor:
                             neighbors.add(source_idx)
                             edges[scope][source_idx].add(idx)
                         if (source_idx < idx and aid not in (None, '') and not isinstance(aid, tuple)
-                                and endpoints[idx, aid] == candidate == scope
+                                and endpoints[idx, aid] == scope and candidate not in (None, NO_DEFAULT)
                                 and periods[idx]['id'] and len(period_ids[periods[idx]['id']]) == 1):
-                            continue
+                            # A named pair in the same asset locates an uncertain member.
+                            # Quarantine that component while retaining disjoint signalled tracks.
+                            if candidate[2] == scope[2] and (scope[1] is None or candidate[1] is None):
+                                unlocated.pop((idx, scope), None)
+                                unlocated.pop((source_idx, candidate), None)
+                                if candidate != scope:
+                                    invalid_endpoints.add((source_idx, aid))
+                                    invalid.add((idx, scope))
+                                    continue
+                            if candidate == scope:
+                                continue
                         if candidate is None:
                             unresolved[source_idx, scope[1:]].update(rid for rid, _, _ in reps)
                         else:
@@ -2939,8 +2957,15 @@ class InfoExtractor:
                         neighbors.add(previous_idx)
                         edges[scope][previous_idx].add(idx)
 
+        unlinked_uncertain_tracks = {(scope[0], scope[2], rid) for (_, scope), rids in unlocated.items() for rid in rids}
         for scope, rows in scopes.items():
             for idx, _, reps in rows:
+                if uncertain_views:
+                    for rid, _, _ in reps:
+                        track = scope[0], scope[2], rid
+                        if uncertain_views.get(track, idx) != idx:
+                            # Another period may belong to this unprovable view.
+                            uncertain_views[track] = NO_DEFAULT
                 possible = unresolved.get((idx, scope[1:]))
                 if ((idx, scope[0]) in invalid_endpoints or periods[idx]['id'] in ambiguous_sources.get(scope, ())
                         or (possible and any(rid in possible for rid, _, _ in reps))):
@@ -2998,7 +3023,7 @@ class InfoExtractor:
                 if any((idx, scope) in invalid for idx, _, _ in component):
                     continue
                 explicit = root is not None
-                namespace_unique = all(endpoints[idx, scope[0]] == scope for idx, _, _ in component)
+                namespace_unique = scope[1] is not None and all(endpoints[idx, scope[0]] == scope for idx, _, _ in component)
                 # Addressing can distinguish competing otherwise compatible
                 # representations. A shared change of transport does not.
                 competing_addresses = set()
@@ -3024,7 +3049,10 @@ class InfoExtractor:
                     available = [row for row in members if row[2] is not None]
                     associated = identified and namespace_unique and unique and bool(rid)
                     consecutive = all(row[0] == members[0][0] + n for n, row in enumerate(members))
-                    if associated and rid in exclusions:
+                    track = scope[0], scope[2], rid
+                    possible_omission = (uncertain_views.get(track) is NO_DEFAULT
+                                         and (not explicit or track in unlinked_uncertain_tracks))
+                    if possible_omission or (associated and rid in exclusions):
                         rejected = True
                         continue
                     if explicit or associated:
@@ -3275,6 +3303,49 @@ class InfoExtractor:
                 base = mpd_url
             return resolve_url_reference(base, reference), True
 
+        component_tags = {_add_ns(tag) for tag in ('Accessibility', 'Role', 'Rating', 'Viewpoint')}
+        label_tag = _add_ns('Label')
+
+        def descriptor_values(element):
+            values = collections.defaultdict(set)
+            for node in element:
+                if node.tag in component_tags or node.tag == label_tag:
+                    # Descriptor @id is a reference, independent of its scheme and value.
+                    if len(node) or any(k.startswith('{') for k in node.attrib):
+                        return None
+                    value = node.get('value'), (node.text or '').strip()
+                    values[node.tag, node.get('schemeIdUri')].add(value)
+            return {key: frozenset(items) for key, items in values.items()}
+
+        def component_scope(adaptation):
+            direct = descriptor_values(adaptation)
+            components = adaptation.findall(_add_ns('ContentComponent'))
+            attributes = adaptation.attrib
+            if direct is None:
+                return None, attributes
+            if not components:
+                return frozenset(direct.items()), attributes
+
+            # A single component can declare the same properties at either level.
+            # A multiplex must retain the mapping from each local component to its properties.
+            multiplex = {}
+            for component in components:
+                if (component.attrib.keys() - {'id', 'contentType', 'lang', 'par'}
+                        or any(child.tag not in component_tags for child in component)):
+                    return None, attributes
+                nested = descriptor_values(component)
+                common = {k: v for k, v in component.attrib.items() if k != 'id'}
+                if (nested is None or any(direct[k] != nested[k] for k in direct.keys() & nested.keys())
+                        or any(attributes[k] != common[k] for k in attributes.keys() & common.keys())):
+                    return None, attributes
+                if len(components) == 1:
+                    return frozenset((direct | nested).items()), attributes | common
+                cid = self._mpd_adaptation_id(component.get('id'))
+                if not isinstance(cid, int) or cid in multiplex:
+                    return None, attributes
+                multiplex[cid] = frozenset(common.items()), frozenset(nested.items())
+            return (frozenset(direct.items()), frozenset(multiplex.items())), attributes
+
         def media_properties(element):
             descriptors = collections.defaultdict(set)
             for tag in ('AudioChannelConfiguration', 'FramePacking', 'EssentialProperty'):
@@ -3323,10 +3394,9 @@ class InfoExtractor:
             for adaptation_set in period.findall(_add_ns('AdaptationSet')):
                 adaptation_base = inherited_base(period_base, adaptation_set)
                 adaption_set_ms_info = extract_multisegment_info(adaptation_set, period_ms_info)
-                lane = (self._mpd_adaptation_id(adaptation_set.get('id')), tuple(sorted((
-                    (tag, node.get('schemeIdUri'), node.get('value'), (node.text or '').strip())
-                    for tag in ('Role', 'Label', 'Viewpoint')
-                    for node in adaptation_set.findall(_add_ns(tag))), key=repr)),
+                scope, component_attrib = component_scope(adaptation_set)
+                lane = (
+                    self._mpd_adaptation_id(adaptation_set.get('id')), scope,
                     tuple((node.get('schemeIdUri'), node.get('value')) for node in period.findall(_add_ns('AssetIdentifier'))))
                 connections = tuple(
                     node.get('value') for node in adaptation_set.findall(_add_ns('SupplementalProperty'))
@@ -3337,7 +3407,7 @@ class InfoExtractor:
                 adaptation_properties = media_properties(adaptation_set)
                 inherited_properties = frozenset(adaptation_properties.items())
                 for representation in adaptation_set.findall(_add_ns('Representation')):
-                    representation_attrib = adaptation_set.attrib.copy()
+                    representation_attrib = component_attrib.copy()
                     representation_attrib.update(representation.attrib)
                     # According to [1, 5.3.7.2, Table 9, page 41], @mimeType is mandatory
                     mime_type = representation_attrib['mimeType']
@@ -3355,7 +3425,7 @@ class InfoExtractor:
                     configuration = (
                         mime_type, tuple(c.strip() for c in representation_attrib.get('codecs', '').split(',')),
                         tuple(representation_attrib.get('audioSamplingRate', '').split()),
-                        sar, representation_attrib.get('scanType'),
+                        sar, representation_attrib.get('scanType'), content_type, representation_attrib.get('par'),
                         frozenset((adaptation_properties | properties).items()) if properties else inherited_properties)
                     declarations.append((representation.get('id'), None, None))
 
