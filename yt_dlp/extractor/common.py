@@ -2897,8 +2897,19 @@ class InfoExtractor:
                      if not fragment.get('url') else fragment)
                     for fragment in f['fragments']]
 
+        def connection_key(f, period):
+            lane, rep_id, _ = period.get('representation_lanes', {}).get(id(f), (None, None, ()))
+            if f.get('protocol') != 'http_dash_segments' or lane is None or rep_id is None:
+                return None
+            # Explicit connectivity may span changes in addressing, but not
+            # ambiguous or genuinely different representation identities.
+            exclude = {'format_id', 'fragments', 'manifest_stream_number', 'is_dash_periods', 'fragment_base_url'}
+            return (lane, rep_id, tuple((k, v) for k, v in f.items() if k not in exclude))
+
+        connected_chains = {}
         chains = {}
         for period_idx, (period, groups) in enumerate(zip(periods, groups_by_period, strict=True)):
+            connection_counts = collections.Counter(connection_key(f, period) for f in period['formats'])
             for format_key, group in groups.items():
                 ids = collections.Counter(f.get('format_id') for f in group)
                 for occurrence, f in enumerate(group):
@@ -2919,8 +2930,20 @@ class InfoExtractor:
                         last_idx, last_id, _ = chain
                         if last_idx != period_idx - 1 and last_id not in connections:
                             chain = None
+                    connected_key = connection_key(f, period)
+                    if connections and connected_key is not None:
+                        matches = {
+                            connected_chains[(source, connected_key)]
+                            for source in connections if (source, connected_key) in connected_chains
+                        }
+                        if connection_counts[connected_key] == 1 and len(matches) == 1:
+                            chain = next(iter(matches))
+                        else:
+                            chain = None
                     key = chain[2] if chain is not None else (lane_key, period_idx, occurrence)
                     chains[lane_key] = (period_idx, period['id'], key)
+                    if connected_key is not None and connection_counts[connected_key] == 1:
+                        connected_chains[(period['id'], connected_key)] = chains[lane_key]
                     if key not in formats:
                         formats[key] = f
                     elif 'fragments' in f:
@@ -3017,7 +3040,7 @@ class InfoExtractor:
                     ms_info['presentation_offset'] = int(presentation_offset)
                 segment_duration = source.get('duration')
                 if segment_duration:
-                    ms_info['segment_duration'] = float(segment_duration)
+                    ms_info['segment_duration'] = Fraction(segment_duration)
                     if not math.isfinite(ms_info['segment_duration']) or ms_info['segment_duration'] <= 0:
                         raise ValueError('Invalid DASH segment duration')
 
@@ -3068,6 +3091,13 @@ class InfoExtractor:
             # urllib.urljoin retains the inherited query for a bare "?",
             # although an explicitly empty query replaces it (RFC 3986).
             reference = reference.strip()
+            parsed = urllib.parse.urlsplit(reference)
+            base_parts = urllib.parse.urlsplit(base)
+            # urljoin filters empty segments in relative paths. Merge the
+            # path first so interior empty segments remain significant.
+            if (not parsed.scheme and not parsed.netloc and not parsed.path.startswith('/')
+                    and '//' in parsed.path and base_parts.netloc):
+                reference = base_parts.path.rpartition('/')[0] + '/' + reference
             resolved = urllib.parse.urljoin(base, reference)
             if reference.startswith('?') and not reference.split('#', 1)[0][1:]:
                 resolved = urllib.parse.urlunsplit(urllib.parse.urlsplit(resolved)._replace(query=''))
@@ -3094,7 +3124,10 @@ class InfoExtractor:
                 if following is not None:
                     duration = following - start
             previous_end = start + duration if start is not None and duration is not None else None
-            period_duration = float(duration) if duration is not None else None
+            try:
+                period_duration = float(duration) if duration is not None else None
+            except OverflowError as err:
+                raise ExtractorError('Unsupported DASH period duration', expected=True) from err
             period_ms_info = extract_multisegment_info(period, {
                 'start_number': 1,
                 'timescale': 1,
@@ -3249,7 +3282,7 @@ class InfoExtractor:
                     try:
                         implicit_url = base_url if explicit_base else mpd_url or base_url
                         segment_urls = [
-                            (url or implicit_url, parse_byte_range(byte_range))
+                            ((url or '').strip() or implicit_url, parse_byte_range(byte_range))
                             for url, byte_range in representation_ms_info.get('segment_urls', [])]
                         initialization_range = parse_byte_range(representation_ms_info.get('initialization_range'))
                         if any(not url for url, _ in segment_urls) or (
@@ -3261,9 +3294,11 @@ class InfoExtractor:
                         continue
 
                     def make_fragment(location, byte_range):
-                        location = location.strip()
+                        location = location.strip() or implicit_url
                         if location.startswith(('?', '#')):
-                            location = resolve_reference(base_url if explicit_base else mpd_url or base_url, location)
+                            location = resolve_reference(implicit_url, location)
+                        elif '//' in urllib.parse.urlsplit(location).path:
+                            location = resolve_reference(base_url, location)
                         fragment = {location_key(location): location}
                         if byte_range is not None:
                             fragment['byte_range'] = byte_range
@@ -3271,7 +3306,7 @@ class InfoExtractor:
 
                     def timeline_count(timeline, idx, segment_time, remaining=None):
                         s = timeline[idx]
-                        if s['d'] <= 0:
+                        if s['d'] <= 0 or s['r'] < -1:
                             return 0
                         if s['r'] >= 0:
                             return s['r'] + 1
@@ -3291,20 +3326,23 @@ class InfoExtractor:
                     if 'segment_urls' not in representation_ms_info and 'media' in representation_ms_info:
 
                         media_template = prepare_template('media', ('Number', 'Bandwidth', 'Time'))
-                        media_location_key = location_key(media_template)
-
                         # As per [1, 5.3.9.4.4, Table 16, page 55] $Number$ and $Time$
                         # can't be used at the same time
                         if '%(Number' in media_template and 's' not in representation_ms_info:
                             segment_duration = None
                             if 'total_number' not in representation_ms_info and 'segment_duration' in representation_ms_info:
                                 segment_duration = float_or_none(representation_ms_info['segment_duration'], representation_ms_info['timescale'])
-                                representation_ms_info['total_number'] = math.ceil(float_or_none(period_duration, segment_duration, default=0))
+                                exact_period = duration if duration is not None else Fraction(str(period_duration or 0))
+                                representation_ms_info['total_number'] = math.ceil(
+                                    exact_period * representation_ms_info['timescale'] / representation_ms_info['segment_duration'])
+                            if representation_ms_info.get('total_number', 0) <= 0:
+                                self.report_warning(f'Ignoring DASH representation {format_id} with invalid template duration')
+                                continue
                             representation_ms_info['fragments'] = [{
-                                media_location_key: media_template % {
+                                **make_fragment(media_template % {
                                     'Number': segment_number,
                                     'Bandwidth': bandwidth,
-                                },
+                                }, None),
                                 'duration': segment_duration,
                             } for segment_number in range(
                                 representation_ms_info['start_number'],
@@ -3324,7 +3362,7 @@ class InfoExtractor:
                                     'Number': segment_number,
                                 }
                                 representation_ms_info['fragments'].append({
-                                    media_location_key: segment_url,
+                                    **make_fragment(segment_url, None),
                                     'duration': float_or_none(segment_d, representation_ms_info['timescale']),
                                 })
 
@@ -3427,10 +3465,10 @@ class InfoExtractor:
                         # Keep adaptation identity separate from representation
                         # metadata; an unrelated ranged track cannot alter a
                         # different lane's matching rule.
-                        lane = (adaptation_set.get('id'), tuple(
+                        lane = (adaptation_set.get('id'), tuple(sorted((
                             (tag, node.get('schemeIdUri'), node.get('value'), (node.text or '').strip())
                             for tag in ('Role', 'Label', 'Viewpoint')
-                            for node in adaptation_set.findall(_add_ns(tag))))
+                            for node in adaptation_set.findall(_add_ns(tag))), key=repr)))
                         connections = tuple(
                             node.get('value') for node in adaptation_set.findall(_add_ns('SupplementalProperty'))
                             if node.get('schemeIdUri') == 'urn:mpeg:dash:period-connectivity:2015')

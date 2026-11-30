@@ -227,6 +227,37 @@ class TestDASHByteRanges(unittest.TestCase):
                 self.assertEqual(self.server.requests, [
                     ('/data', 'bytes=0-0'), ('/data', 'bytes=4-5'), ('/data', 'bytes=2-3')])
 
+    def test_connected_period_addressing_and_role_order(self):
+        doc = xml.etree.ElementTree.fromstring(
+            '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011">'
+            '<Period id="p1" duration="PT1S"><AdaptationSet id="1" mimeType="video/mp4">'
+            '<Role schemeIdUri="urn:test" value="main"/><Role schemeIdUri="urn:test" value="alternate"/>'
+            '<Representation id="v"><SegmentList><SegmentURL media="data" mediaRange="0-0"/>'
+            '</SegmentList></Representation></AdaptationSet></Period>'
+            '<Period id="p2" duration="PT1S"><AdaptationSet id="1" mimeType="video/mp4">'
+            '<Role schemeIdUri="urn:test" value="alternate"/><Role schemeIdUri="urn:test" value="main"/>'
+            '<SupplementalProperty schemeIdUri="urn:mpeg:dash:period-connectivity:2015" value="p1"/>'
+            '<Representation id="v"><SegmentList><SegmentURL media="data2"/>'
+            '</SegmentList></Representation></AdaptationSet></Period></MPD>')
+        with YoutubeDL(self.params, auto_init=False) as ydl:
+            formats, _ = InfoExtractor(ydl)._parse_mpd_formats_and_subtitles(
+                doc, mpd_url=self.url + '/manifest.mpd', mpd_base_url=self.url + '/')
+        self.assertEqual(len(formats), 1)
+        self.assertTrue(self.download(formats[0], 'connected'))
+        self.assertEqual((self.root / 'connected').read_bytes(), b'AABCDEFGHIJ')
+
+    def test_template_exact_count_and_query_reference(self):
+        doc = xml.etree.ElementTree.fromstring(
+            '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" mediaPresentationDuration="PT0.07S">'
+            '<Period><AdaptationSet mimeType="video/mp4"><Representation id="v">'
+            '<SegmentTemplate timescale="100" duration="1" media="?chunk=$Number    def test_range_response_rejection(self):amp;sig=a%2Fb"/>'
+            '</Representation></AdaptationSet></Period></MPD>')
+        with YoutubeDL(self.params, auto_init=False) as ydl:
+            formats, _ = InfoExtractor(ydl)._parse_mpd_formats_and_subtitles(
+                doc, mpd_url=self.url + '/asset/live.mpd?manifest=old', mpd_base_url=self.url + '/asset/')
+        self.assertEqual([f['url'] for f in formats[0]['fragments']], [
+            f'{self.url}/asset/live.mpd?chunk={i}&sig=a%2Fb' for i in range(1, 8)])
+
     def test_range_response_rejection(self):
         for mode in ('ignore', 'wrong-start', 'wrong-end', 'junk', 'short', 'long', 'unsatisfiable'):
             with self.subTest(mode=mode):
