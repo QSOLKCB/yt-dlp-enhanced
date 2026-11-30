@@ -1,7 +1,10 @@
 import os
 import random
+import re
+import stat
 import sys
 import time
+from contextlib import suppress
 
 from .common import FileDownloader
 from ..networking import Request
@@ -13,6 +16,7 @@ from ..networking.exceptions import (
 )
 from ..utils import (
     ContentTooShortError,
+    DownloadError,
     RetryManager,
     ThrottledDownload,
     int_or_none,
@@ -40,6 +44,8 @@ class HttpFD(FileDownloader):
         ctx.filename = filename
         ctx.tmpfilename = self.temp_name(filename)
         ctx.stream = None
+        ctx.output_stat = None
+        ctx.reset_on_open = False
         ctx.data = None
 
         # Disable compression
@@ -56,13 +62,32 @@ class HttpFD(FileDownloader):
         ctx.block_size = self.params.get('buffersize', 1024)
         ctx.start_time = time.time()
 
-        # parse given Range
-        req_start, req_end, _ = parse_http_range(headers.get('Range'))
+        # A caller-supplied byte selection describes the output, not a hint that
+        # may be widened while chunking or resuming an unrelated partial file.
+        caller_range = headers.get('Range')
+        single_range = re.fullmatch(r'bytes=([0-9]*)-([0-9]*)', caller_range or '', re.I)
+        req_start = req_end = None
+        if single_range:
+            req_start = int_or_none(single_range[1])
+            req_end = int_or_none(single_range[2])
+            if ((req_start is None and not req_end)
+                    or (req_start is not None and req_end is not None and req_start > req_end)):
+                self.report_error('Invalid HTTP byte selection')
+                return False
 
-        if self.params.get('continuedl', True):
-            # Establish possible resume length
-            if os.path.isfile(ctx.tmpfilename):
-                ctx.resume_len = os.path.getsize(ctx.tmpfilename)
+        if ctx.tmpfilename != '-' and caller_range is None and self.params.get('continuedl', True):
+            # Bind any existing regular staging to the length used for resume.
+            with suppress(OSError):
+                staged = os.lstat(ctx.tmpfilename)
+                if stat.S_ISREG(staged.st_mode):
+                    ctx.output_stat = staged
+                    ctx.resume_len = staged.st_size
+
+        if caller_range is not None:
+            # Partial files do not record the selection that produced them.
+            # Replay the caller's header verbatim from a fresh output instead.
+            chunk_size = 0
+            ctx.resume_len = 0
 
         ctx.is_resume = ctx.resume_len > 0
 
@@ -87,7 +112,7 @@ class HttpFD(FileDownloader):
                 if ctx.is_resume:
                     self.report_resuming_byte(ctx.resume_len)
                 ctx.open_mode = 'ab'
-            elif req_start is not None:
+            elif caller_range is not None:
                 range_start = req_start
             elif ctx.chunk_size > 0:
                 range_start = 0
@@ -113,13 +138,35 @@ class HttpFD(FileDownloader):
             if try_call(lambda: range_end >= ctx.content_len):
                 range_end = ctx.content_len - 1
 
-            request = Request(url, request_data, headers, extensions=request_extensions)
-            has_range = range_start is not None
-            if has_range:
+            request = Request(url, request_data, HTTPHeaderDict(headers), extensions=request_extensions)
+            has_range = caller_range is not None or range_start is not None
+            if caller_range is None and has_range:
                 request.headers['Range'] = f'bytes={int(range_start)}-{int_or_none(range_end) or ""}'
             # Establish connection
             try:
                 ctx.data = self.ydl.urlopen(request)
+                if single_range:
+                    content_range = ctx.data.headers.get('Content-Range', '')
+                    match = re.fullmatch(r'bytes ([0-9]+)-([0-9]+)/([0-9]+|\*)', content_range, re.I)
+                    if match:
+                        start, end = map(int, match.groups()[:2])
+                        total = int_or_none(match[3])
+                        if req_start is None:
+                            matches = total is not None and (start, end) == (max(0, total - req_end), total - 1)
+                        elif req_end is None:
+                            matches = total is not None and (start, end) == (req_start, total - 1)
+                        else:
+                            matches = start == req_start and end == (req_end if total is None else min(req_end, total - 1))
+                    else:
+                        matches = False
+                    length = int_or_none(ctx.data.headers.get('Content-Length'))
+                    if (ctx.data.status != 206 or not matches
+                            or (length is not None and length != end - start + 1)):
+                        ctx.data.close()
+                        self.report_error('Server did not return the caller-selected HTTP byte range')
+                        return
+                    ctx.data_len = end - start + 1
+                    return
                 # When trying to resume, Content-Range HTTP header of response has to be checked
                 # to match the value of requested Range HTTP header. This is due to a webservers
                 # that don't support resuming and serve a whole file with no Content-Range
@@ -143,38 +190,41 @@ class HttpFD(FileDownloader):
                     # Content-Range is either not present or invalid. Assuming remote webserver is
                     # trying to send the whole file, resume is not possible, so wiping the local file
                     # and performing entire redownload
-                    elif range_start > 0:
-                        self.report_unable_to_resume()
+                    if range_start > 0:
+                        prepare_whole_replacement()
+                        return
                     ctx.resume_len = 0
                     ctx.open_mode = 'wb'
                 ctx.data_len = ctx.content_len = int_or_none(ctx.data.headers.get('Content-length', None))
             except HTTPError as err:
                 close_http_resource(err, err)
                 if err.status == 416:
+                    if caller_range is not None or not ctx.resume_len:
+                        raise
                     # Unable to resume (requested range not satisfiable)
                     try:
-                        # Open the connection again without the range header
+                        # Keep synthesized ranges out of the whole-resource request.
+                        fallback_headers = HTTPHeaderDict(headers)
+                        fallback_headers.pop('Range', None)
                         ctx.data = self.ydl.urlopen(
-                            Request(url, request_data, headers))
+                            Request(url, request_data, fallback_headers, extensions=request_extensions))
                         content_length = ctx.data.headers['Content-Length']
                     except HTTPError as fallback_err:
                         close_http_resource(fallback_err, fallback_err)
                         if fallback_err.status < 500 or fallback_err.status >= 600:
                             raise
                     else:
-                        # Examine the reported length
-                        if (content_length is not None
-                                and (ctx.resume_len - 100 < int(content_length) < ctx.resume_len + 100)):
-                            # The file had already been fully downloaded.
-                            # Explanation to the above condition: in issue #175 it was revealed that
-                            # YouTube sometimes adds or removes a few bytes from the end of the file,
-                            # changing the file size slightly and causing problems for some users. So
-                            # I decided to implement a suggested change and consider the file
-                            # completely downloaded if the file size differs less than 100 bytes from
-                            # the one in the hard drive.
+                        if ctx.data.status != 200 or ctx.data.headers.get_all('Content-Range', []):
+                            raise DownloadError('Server did not return a whole response after HTTP 416')
+                        # Only an exact size match may retain the ordinary resume shortcut.
+                        if (ctx.stream is None and ctx.output_stat is not None
+                                and uses_identity_encoding() and int_or_none(content_length) == ctx.resume_len
+                                and not is_borrowed_output(ctx.tmpfilename)
+                                and self.filesize_or_none(ctx.tmpfilename) == ctx.resume_len):
                             close_response()
+                            if not publish_output():
+                                return False
                             self.report_file_already_downloaded(ctx.filename)
-                            self.try_rename(ctx.tmpfilename, ctx.filename)
                             self._hook_progress({
                                 'filename': ctx.filename,
                                 'status': 'finished',
@@ -182,12 +232,8 @@ class HttpFD(FileDownloader):
                                 'total_bytes': ctx.resume_len,
                             }, info_dict)
                             raise SucceedDownload
-                        else:
-                            # The length does not match, we start the download over
-                            self.report_unable_to_resume()
-                            ctx.resume_len = 0
-                            ctx.open_mode = 'wb'
-                            return
+                        prepare_whole_replacement()
+                        return
                 elif err.status < 500 or err.status >= 600:
                     # Unexpected HTTP error
                     raise
@@ -207,12 +253,78 @@ class HttpFD(FileDownloader):
                 ctx.response_closed = True
                 close_http_resource(ctx.data, primary)
 
+        def is_borrowed_output(name, descriptor_stat=None):
+            if name == '-':
+                return True
+            target = descriptor_stat
+            if target is None:
+                with suppress(OSError):
+                    target = os.stat(name)
+            if target is None or not stat.S_ISREG(target.st_mode):
+                return False
+            # A regular file reached through a descriptor alias belongs to its
+            # caller, including when stdout is redirected to a regular file.
+            if os.path.islink(name):
+                return True
+            for stream in (sys.stdin, sys.stdout, sys.stderr):
+                with suppress(OSError, AttributeError, ValueError):
+                    if os.path.samestat(target, os.fstat(stream.fileno())):
+                        return True
+            return False
+
+        def verify_output_path():
+            if ctx.output_stat is not None and not os.path.samestat(ctx.output_stat, os.lstat(ctx.tmpfilename)):
+                raise OSError('HTTP staging pathname changed ownership')
+
+        def publish_output():
+            try:
+                verify_output_path()
+            except OSError as err:
+                self.report_error(f'unable to publish downloaded file: {err}')
+                return False
+            return self.try_rename(ctx.tmpfilename, ctx.filename)
+
+        def uses_identity_encoding():
+            encoding = ctx.data.headers.get('Content-Encoding')
+            return not encoding or encoding.strip().lower() == 'identity'
+
+        def reset_output():
+            if ctx.tmpfilename == '-' or not ctx.stream.seekable():
+                raise OSError('HTTP output cannot discard previously written bytes')
+            opened = os.fstat(ctx.stream.fileno())
+            if (not stat.S_ISREG(opened.st_mode) or is_borrowed_output(ctx.tmpfilename, opened)
+                    or not os.path.samestat(opened, os.lstat(ctx.tmpfilename))):
+                raise OSError('HTTP output is not an owned regular file')
+            verify_output_path()
+            ctx.stream.seek(0)
+            ctx.stream.truncate(0)
+            ctx.stream.flush()
+            if ctx.stream.tell() != 0 or os.fstat(ctx.stream.fileno()).st_size != 0:
+                raise OSError('HTTP output reset could not be established')
+
+        def prepare_whole_replacement():
+            if ctx.data.status != 200 or ctx.data.headers.get_all('Content-Range', []):
+                raise DownloadError('Server did not return a whole HTTP response')
+            if ctx.stream is not None:
+                try:
+                    reset_output()
+                except (OSError, ValueError, AttributeError) as err:
+                    message = 'Cannot replace a whole HTTP resource on this output'
+                    self.report_error(message)
+                    raise DownloadError(message) from err
+            else:
+                ctx.reset_on_open = True
+            self.report_unable_to_resume()
+            ctx.resume_len = 0
+            ctx.open_mode = 'wb'
+            ctx.chunk_size = 0
+            ctx.data_len = ctx.content_len = int_or_none(ctx.data.headers.get('Content-Length'))
+
         def download():
             data_len = ctx.data.headers.get('Content-length')
 
-            if ctx.data.headers.get('Content-encoding'):
-                # Content-encoding is present, Content-length is not reliable anymore as we are
-                # doing auto decompression. (See: https://github.com/yt-dlp/yt-dlp/pull/6176)
+            if not uses_identity_encoding():
+                # An encoded length doesn't describe the decompressed bytes we write.
                 data_len = None
 
             # Range HTTP header may be ignored/unsupported by a webserver
@@ -220,6 +332,8 @@ class HttpFD(FileDownloader):
             # However, for a test we still would like to download just a piece of a file.
             # To achieve this we limit data_len to _TEST_FILE_SIZE and manually control
             # block size when downloading a file.
+            if single_range:
+                data_len = ctx.data_len
             if is_test and (data_len is None or int(data_len) > self._TEST_FILE_SIZE):
                 data_len = self._TEST_FILE_SIZE
 
@@ -245,8 +359,20 @@ class HttpFD(FileDownloader):
             before = start  # start measuring
 
             def retry(e):
+                if caller_range is not None and byte_counter:
+                    try:
+                        reset_output()
+                    except (OSError, ValueError, AttributeError) as err:
+                        close_stream(e)
+                        message = 'Cannot replay a byte selection to an irreversible destination'
+                        self.report_error(message)
+                        raise DownloadError(message) from err
+                    ctx.reset_on_open = True
                 close_stream(e)
-                if ctx.tmpfilename == '-':
+                if caller_range is not None:
+                    ctx.resume_len = 0
+                    ctx.open_mode = 'wb'
+                elif ctx.tmpfilename == '-':
                     ctx.resume_len = byte_counter
                 else:
                     try:
@@ -264,6 +390,17 @@ class HttpFD(FileDownloader):
 
                 byte_counter += len(data_block)
 
+                if single_range and byte_counter > ctx.data_len:
+                    close_stream()
+                    close_response()
+                    # An excess first block can arrive before we own any output.
+                    if ctx.tmpfilename != '-' and ctx.output_stat is not None:
+                        with suppress(OSError):
+                            verify_output_path()
+                            self.try_remove(ctx.tmpfilename)
+                    self.report_error('HTTP response exceeds its requested byte range')
+                    return False
+
                 # exit loop when download is finished
                 if len(data_block) == 0:
                     break
@@ -271,9 +408,30 @@ class HttpFD(FileDownloader):
                 # Open destination file just in time
                 if ctx.stream is None:
                     try:
+                        verify_output_path()
+                        # Acquire the descriptor without truncating the pathname.
                         ctx.stream, ctx.tmpfilename = self.sanitize_open(
-                            ctx.tmpfilename, ctx.open_mode)
+                            ctx.tmpfilename, 'ab' if ctx.tmpfilename != '-' else ctx.open_mode)
                         assert ctx.stream is not None
+                        opened = None
+                        if ctx.tmpfilename != '-':
+                            with suppress(OSError, AttributeError, TypeError, ValueError):
+                                descriptor = os.fstat(ctx.stream.fileno())
+                                if stat.S_ISREG(descriptor.st_mode):
+                                    opened = descriptor
+                        if ctx.output_stat is not None and (
+                                opened is None or not os.path.samestat(ctx.output_stat, opened)):
+                            raise OSError('HTTP staging descriptor changed ownership')
+                        if opened is not None:
+                            if is_borrowed_output(ctx.tmpfilename, opened):
+                                raise OSError('Cannot open a borrowed regular file for replacement')
+                            ctx.output_stat = opened
+                            verify_output_path()
+                        if ctx.reset_on_open or (opened is not None and ctx.open_mode == 'wb' and opened.st_size):
+                            reset_output()
+                            ctx.reset_on_open = False
+                        elif opened is not None and ctx.open_mode == 'ab' and opened.st_size != ctx.resume_len:
+                            raise OSError('HTTP staging size changed before resume')
                         ctx.filename = self.undo_temp_name(ctx.tmpfilename)
                         self.report_destination(ctx.filename)
                     except OSError as err:
@@ -350,7 +508,8 @@ class HttpFD(FileDownloader):
             # Finish all owned resources before publishing or reporting success.
             close_stream()
             close_response()
-            self.try_rename(ctx.tmpfilename, ctx.filename)
+            if not publish_output():
+                return False
 
             # Update file modification time
             if self.params.get('updatetime'):
@@ -370,7 +529,8 @@ class HttpFD(FileDownloader):
         for retry in RetryManager(self.params.get('retries'), self.report_retry):
             ctx.response_closed = False
             try:
-                establish_connection()
+                if establish_connection() is False:
+                    return False
                 result = download()
                 if not result:
                     close_stream()
