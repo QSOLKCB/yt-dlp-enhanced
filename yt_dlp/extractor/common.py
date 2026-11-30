@@ -2918,6 +2918,11 @@ class InfoExtractor:
                         # A source-only rendition cannot serve as a complete
                         # alternative when this linked adaptation omits it.
                         excluded.update(declared[prior, aid] - declared[idx, aid])
+
+        def media_config(lane, f):
+            metadata, _, _ = facts[id(f)]
+            return lane, tuple((k, v) for k, v in metadata[1] if k not in ('tbr', 'filesize', 'url'))
+
         for track in explicit:
             seen = set()
             previous = None
@@ -2933,12 +2938,11 @@ class InfoExtractor:
                 if source_ids - seen:
                     valid = False
                 if f:
-                    group, ranged, base = facts[id(f)]
-                    config = (lane, tuple((k, v) for k, v in group[1] if k not in ('tbr', 'filesize', 'url')))
+                    config = media_config(lane, f)
                     if previous is not None:
                         prev_idx, prev_config, prev_facts = previous
                         if config != prev_config or (not sources and (
-                                idx != prev_idx + 1 or (group, ranged, base) != prev_facts)):
+                                idx != prev_idx + 1 or facts[id(f)] != prev_facts)):
                             valid = False
                     previous = (idx, config, facts[id(f)])
                 seen.add(pid)
@@ -2949,7 +2953,31 @@ class InfoExtractor:
                     connected[id(f)] = track
         excluded.update(track for track in records if track[0] in unidentified)
         omitted = {id(f) for track in excluded for _, _, _, f in records[track] if f}
-        if excluded:
+        for track, members in records.items():
+            if track in explicit or not all(track) or len(members) < 2:
+                continue
+            # A shared asset and named rendition can identify a show without
+            # explicit edges. Preserve boundaries between different assets/views.
+            for (_, _, assets), group in itertools.groupby(members, key=lambda m: m[1][:3]):
+                if not assets or not all(scheme and value for scheme, value in assets):
+                    continue
+                rows = list(group)
+                if len(rows) < 2 or any(periods[i]['adaptation_counts'][track[0]] != 1 for i, *_ in rows):
+                    continue
+                available = [(lane, f) for _, lane, _, f in rows if f is not None]
+                if len(available) == len(rows):
+                    first = rows[0][0]
+                    # Without explicit edges, competing renditions, gaps and
+                    # non-fragmented media retain their ordinary selection rules.
+                    if any(i != first + n or len(declared[i, track[0]]) != 1 or f.get('protocol') != 'http_dash_segments'
+                           for n, (i, _, _, f) in enumerate(rows)):
+                        continue
+                    if len({media_config(lane, f) for lane, f in available}) == 1:
+                        for _, f in available:
+                            connected[id(f)] = (track, first)
+                        continue
+                omitted.update(id(f) for _, f in available)
+        if excluded or omitted:
             self.report_warning('Ignoring incomplete or ambiguous connected DASH representation')
 
         def absolute_fragments(f):
@@ -3007,7 +3035,7 @@ class InfoExtractor:
             for sub_lang, sub_info in period['subtitles'].items():
                 subtitles.setdefault(sub_lang, []).extend(sub_info)
 
-        if excluded and not formats and not subtitles:
+        if (excluded or omitted) and not formats and not subtitles:
             raise ExtractorError('Incomplete or ambiguous DASH period connectivity', expected=True)
         return list(formats.values()), subtitles
 
@@ -3265,10 +3293,15 @@ class InfoExtractor:
                     # express, including multi-rate audio and channel descriptors.
                     # Representation declarations override the inherited scheme.
                     properties = media_properties(representation)
+                    sar = representation_attrib.get('sar')
+                    if sar and len(sar) <= 4096 and (pair := re.fullmatch(r'([0-9]+):([0-9]+)', sar)):
+                        horizontal, vertical = map(int_or_none, pair.groups())
+                        if horizontal and vertical:
+                            sar = Fraction(horizontal, vertical)
                     configuration = (
                         mime_type, tuple(c.strip() for c in representation_attrib.get('codecs', '').split(',')),
                         tuple(representation_attrib.get('audioSamplingRate', '').split()),
-                        representation_attrib.get('sar'), representation_attrib.get('scanType'),
+                        sar, representation_attrib.get('scanType'),
                         frozenset((adaptation_properties | properties).items()) if properties else inherited_properties)
                     lane_info = ((*lane, configuration), representation.get('id'), connections)
                     excluded_reps = period_entry['excluded_representations']
@@ -3328,10 +3361,8 @@ class InfoExtractor:
                         if content_type == 'video' and (f['width'] or 0) > 0 and (f['height'] or 0) > 0:
                             with contextlib.suppress(ValueError, ZeroDivisionError, OverflowError):
                                 f['aspect_ratio'] = round(f['width'] / f['height'], 2)
-                                if sar := re.fullmatch(r'([0-9]+):([0-9]+)', representation_attrib.get('sar') or ''):
-                                    aspect_ratio = f['width'] * int(sar[1]) / (f['height'] * int(sar[2]))
-                                    if aspect_ratio > 0:
-                                        f['aspect_ratio'] = round(aspect_ratio, 2)
+                                if isinstance(sar, Fraction):
+                                    f['aspect_ratio'] = round(float(sar * f['width'] / f['height']), 2)
                     elif content_type == 'text':
                         f = {
                             'ext': mimetype2ext(mime_type),

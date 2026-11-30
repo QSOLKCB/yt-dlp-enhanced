@@ -1289,6 +1289,44 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
                 if compatible:
                     self.assertEqual([frag['path'] for frag in formats[0]['fragments']], ['p0', 'p1'])
 
+    def test_mpd_asset_association(self):
+        def period(idx, *, asset='show', invalid=False):
+            address = (f'<SegmentTemplate media="s{idx}-$Number$" duration="1" timescale="100001"/>' if invalid
+                       else f'<SegmentList><SegmentURL media="s{idx}" mediaRange="0-0"/></SegmentList>')
+            return (f'<Period duration="PT1S"><AssetIdentifier schemeIdUri="urn:asset" value="{asset}"/>'
+                    f'<AdaptationSet id="a" mimeType="video/mp4"><Representation id="v" bandwidth="{100 + idx}">'
+                    f'{address}</Representation></AdaptationSet></Period>')
+
+        def paths(*parts):
+            doc = xml.etree.ElementTree.fromstring('<MPD>' + ''.join(parts) + '</MPD>')
+            return [[f['path'] for f in fmt['fragments']] for fmt in self.ie._parse_mpd_formats(doc)]
+
+        for rejected in range(3):
+            with self.subTest(rejected=rejected):
+                self.assertEqual(paths(*(period(i, invalid=i == rejected) for i in range(3)),
+                                       period(3, asset='other')), [['s3']])
+        self.assertEqual(paths(*(period(i) for i in range(3))), [['s0', 's1', 's2']])
+
+    def test_mpd_connected_sar(self):
+        def period(idx, sar):
+            link = '<SupplementalProperty schemeIdUri="urn:mpeg:dash:period-connectivity:2015" value="p0"/>' if idx else ''
+            attr = f' sar="{sar}"' if sar is not None else ''
+            return (f'<Period id="p{idx}"><AdaptationSet id="a" mimeType="video/mp4">{link}'
+                    f'<Representation id="v" width="96" height="64"{attr}>'
+                    f'<SegmentList><SegmentURL media="s{idx}"/></SegmentList></Representation></AdaptationSet></Period>')
+
+        for left, right, compatible in (('1:1', '2:2', True), ('08:06', '4:3', True),
+                                        ('1:1', '2:1', False), ('1:0', '1:1', False),
+                                        ('x', None, False), ('0:1', '0:2', False)):
+            with self.subTest(left=left, right=right):
+                doc = xml.etree.ElementTree.fromstring('<MPD>' + period(0, left) + period(1, right) + '</MPD>')
+                if compatible:
+                    formats = self.ie._parse_mpd_formats(doc)
+                    self.assertEqual([[f['path'] for f in fmt['fragments']] for fmt in formats], [['s0', 's1']])
+                else:
+                    with self.assertRaises(ExtractorError):
+                        self.ie._parse_mpd_formats(doc)
+
     def test_mpd_missing_connected_alternative(self):
         def period(idx, representations, link=''):
             reps = ''.join(
