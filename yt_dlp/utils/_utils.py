@@ -1346,9 +1346,14 @@ def _unified_datetime(date_str, day_first, tz_offset):
     # GNU date (C locale) puts the zone before the year. Reorder only this
     # complete layout, then use the same explicit-zone validation as RFC dates.
     gnu_date = re.fullmatch(
-        rf'(?P<clock>{month} {day} {time}) (?P<zone>{zone}) (?P<year>[0-9]{{4}})', date_str)
+        rf'(?P<clock>{month} {day} {time}) (?P<zone>{zone}|[+-][0-9]{{2}}) (?P<year>[0-9]{{4}})', date_str)
     if gnu_date:
-        date_str = f'{gnu_date["clock"]} {gnu_date["year"]} {gnu_date["zone"]}'
+        gnu_zone = gnu_date['zone']
+        # GNU %Z can emit signed whole hours; keep this spelling local to
+        # the GNU layout and reuse the existing numeric offset bounds.
+        if re.fullmatch(r'[+-][0-9]{2}', gnu_zone):
+            gnu_zone += '00'
+        date_str = f'{gnu_date["clock"]} {gnu_date["year"]} {gnu_zone}'
 
     def default_timezone():
         # Retain built-in zero-like defaults, not arbitrary numeric objects.

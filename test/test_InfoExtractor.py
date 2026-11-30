@@ -73,6 +73,9 @@ class TestInfoExtractor(unittest.TestCase):
             ('Fri, 01 Mar 2024 00:15:00 (local) +0530', 1709232300),
             ('Fri, 01 Mar 2024 00:15:00 +0530 (local)', 1709232300),
             ('Fri, 01 Mar 2024 00:15:00 (local) +0530 UTC', None),
+            ('Fri Mar  1 03:30:00 +03 2024', 1709253000),
+            ('Thu Feb 29 21:30:00 -03 2024', 1709253000),
+            ('Fri Mar  1 03:30:00 +24 2024', None),
         ):
             with self.subTest(date=date):
                 doc = xml.etree.ElementTree.fromstring(
@@ -87,6 +90,9 @@ class TestInfoExtractor(unittest.TestCase):
             ('Sun Nov  6 08:49:37 UTC 1994', '19941106'),
             ('Sun Nov  6 23:49:37 PST 1994', '19941106'),
             ('Sun Nov  6 08:49:37 UTC PST 1994', None),
+            ('Fri Mar  1 03:30:00 +03 2024', '20240301'),
+            ('Thu Feb 29 21:30:00 -03 2024', '20240229'),
+            ('Fri Mar  1 03:30:00 +24 2024', None),
         ):
             with self.subTest(date=date):
                 result = voicy._extract_from_playlist_data({

@@ -559,6 +559,40 @@ class TestUtil(unittest.TestCase):
                 self.assertIsNone(unified_timestamp(source))
                 self.assertIsNone(unified_strdate(source))
 
+    def test_unified_gnu_date_whole_hour_zones(self):
+        # Default GNU date output in Asia/Riyadh and America/Sao_Paulo
+        # represents the same instant but different local calendar dates.
+        for source, date in (
+            ('Fri Mar  1 03:30:00 +03 2024', '20240301'),
+            ('Thu Feb 29 21:30:00 -03 2024', '20240229'),
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(unified_timestamp(source, tz_offset=2), 1709253000)
+                self.assertEqual(unified_strdate(source), date)
+
+        local = dt.datetime(2024, 1, 1, 0, 15)
+        for hours in range(-23, 24):
+            source = f'Mon Jan 1 00:15:00 {hours:+03d} 2024'
+            expected = local.replace(tzinfo=dt.timezone(dt.timedelta(hours=hours)))
+            with self.subTest(source=source):
+                self.assertEqual(unified_timestamp(source), int(expected.timestamp()))
+                self.assertEqual(unified_strdate(source), '20240101')
+
+        for zone in ('+3', '-3', '+003', '+24', '-24', '+99', '-99', '+03:0',
+                     '+03 UTC', '+03-03', '+０３'):
+            source = f'Fri Mar 1 03:30:00 {zone} 2024'
+            with self.subTest(source=source):
+                self.assertIsNone(unified_timestamp(source))
+                self.assertIsNone(unified_strdate(source))
+
+        # Do not expand the short offset syntax to other date grammars.
+        for source in ('2024-03-01T03:30:00+03', 'Fri, 01 Mar 2024 03:30:00 +03',
+                       'Fri, 01 Mar 2024 03:30:00 (local) +03'):
+            with self.subTest(source=source):
+                self.assertIsNone(unified_timestamp(source))
+                self.assertIsNone(unified_strdate(source))
+        self.assertIsNone(parse_iso8601('2024-03-01T03:30:00+03'))
+
     def test_unified_rfc_comment_before_zone(self):
         prefix = 'Fri, 01 Mar 2024 00:15:00'
         for comment in ('(local)', '(local (nested))', r'(escaped \) marker)',
