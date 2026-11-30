@@ -266,6 +266,16 @@ class TestDASHByteRanges(unittest.TestCase):
                 self.assertTrue(downloader.real_download(str(path), info))
                 self.assertEqual(path.read_bytes(), expected)
 
+    def test_guarded_file_requires_staging(self):
+        fragments = [{'path': 'data', 'byte_range': {'start': 0, 'end': 1}}, {'path': 'missing'}]
+        for plan in (fragments, lambda ctx: iter(fragments)):
+            with self.subTest(plan=type(plan).__name__), self.assertRaisesRegex(DownloadError, 'temporary aggregate'):
+                self.download(self.info(plan), 'guarded', nopart=True)
+            self.assertFalse((self.root / 'guarded').exists())
+        self.assertFalse(self.server.requests)
+        self.assertTrue(self.download(self.info([{'path': 'data'}]), 'ordinary', nopart=True))
+        self.assertEqual((self.root / 'ordinary').read_bytes(), b'ABCDEFGHIJ')
+
     def test_empty_guarded_fragment(self):
         info = self.info([{'path': 'empty'}, {'path': 'data', 'byte_range': {'start': 1, 'end': 3}}])
         self.assertTrue(self.download(info, 'empty-fragment'))

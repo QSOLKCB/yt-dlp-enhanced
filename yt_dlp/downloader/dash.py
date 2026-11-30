@@ -22,6 +22,10 @@ class DashSegmentsFD(FragmentFD):
         requested_formats = [{**info_dict, **fmt} for fmt in info_dict.get('requested_formats', [])]
         formats = [(fmt, requires_native_dash(fmt)) for fmt in requested_formats or [info_dict]]
         guarded = any(guard for _, guard in formats) or (bool(requested_formats) and requires_native_dash(info_dict))
+        if self.params.get('nopart') and any(
+                guard and (fmt.get('filepath') or filename) != '-' for fmt, guard in formats):
+            self.report_error('Guarded DASH file downloads require a temporary aggregate. Enable --part to continue')
+            return False
         if info_dict.get('section_start') or info_dict.get('section_end'):
             if guarded:
                 self.report_error('Partial time sections are unsupported for native ranged DASH')
