@@ -778,7 +778,7 @@ class FragmentFD(FileDownloader):
             if ctx.get('dash_integrity_failure'):
                 self.report_error(f'DASH fragment {frag_index} failed integrity validation')
                 return False
-            if frag_content:
+            if frag_content or (frag_content == b'' and ctx.get('dash_receipt') and ctx['dash_receipt'][3] == 0):
                 self._append_fragment(ctx, pack_func(frag_content, frag_index))
             elif not ctx.get('dash_resume_guard') and not fragment.get('_strict_byte_range') and not is_fatal(frag_index - 1):
                 self.report_skip_fragment(frag_index, 'fragment not found')

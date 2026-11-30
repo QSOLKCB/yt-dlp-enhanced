@@ -30,7 +30,7 @@ DASH_MAX_RESOURCE_SIZE = (1 << 63) - 1
 
 def parse_http_size(value):
     """Parse a wire decimal within the supported signed 63-bit resource space."""
-    if not value or len(value) > 65536 or not value.isascii() or not value.isdecimal():
+    if not value or len(value) > 4096 or not value.isascii() or not value.isdecimal():
         return None
     significant = value.lstrip('0') or '0'
     if len(significant) <= 19:
@@ -50,19 +50,23 @@ def parse_content_range(value):
     return start, end, total
 
 
+# Kept in memory only. Nonnegative integers are exact lengths, negative
+# integers encode lower bounds, and None means the size is still unknown.
+DASH_EXTENT_CONFLICT = object()
+
+
 def dash_merge_extent(previous, total, lower):
-    """Positive: exact size; negative: lower bound; zero: contradiction."""
-    if previous == 0:
-        return 0
+    if previous is DASH_EXTENT_CONFLICT:
+        return previous
     if previous is not None:
-        if previous > 0:
+        if previous >= 0:
             if lower > previous or (total is not None and total != previous):
-                return 0
+                return DASH_EXTENT_CONFLICT
             return previous
         lower = max(lower, -previous)
     if total is not None:
-        return total if total >= lower else 0
-    return -lower
+        return total if total >= lower else DASH_EXTENT_CONFLICT
+    return -lower if lower else None
 
 
 def dash_resource_key(url):
@@ -134,7 +138,6 @@ class HttpFD(FileDownloader):
             if req_start is None or req_end is None or not 0 <= req_start <= req_end < DASH_MAX_RESOURCE_SIZE:
                 self.report_error('Invalid bounded DASH HTTP range')
                 return False
-            expected_length = req_end - req_start + 1
             # Strict fragment requests already have a bounded size.
             chunk_size = 0
             headers['Accept-Encoding'] = 'identity'
@@ -206,66 +209,42 @@ class HttpFD(FileDownloader):
             # Establish connection
             try:
                 ctx.data = self.ydl.urlopen(request)
-                if strict_range:
-                    content_range = ctx.data.headers.get('Content-Range', '')
-                    match = re.fullmatch(r'bytes ([0-9]+)-([0-9]+)/([0-9]+|\*)', content_range, re.I)
-                    length = ctx.data.headers.get('Content-Length')
-                    if (ctx.data.status != 206 or not match
-                            or any(len(value) > 19 for value in match.groups() if value != '*')
-                            or (match[3] != '*' and int(match[3]) > DASH_MAX_RESOURCE_SIZE)
-                            or any(len(ctx.data.headers.get_all(name, [])) > 1 for name in (
-                                'Content-Range', 'Content-Length', 'Content-Encoding', 'Transfer-Encoding'))
-                            or (ctx.data.headers.get('Transfer-Encoding', '').lower() not in ('', 'chunked'))
-                            or (length is not None and ctx.data.headers.get('Transfer-Encoding'))
-                            or int_or_none(match[1]) != range_start or int_or_none(match[2]) != range_end
-                            or (match[3] != '*' and (int_or_none(match[3]) or 0) <= range_end)
-                            or (length is not None and (
-                                not re.fullmatch(r'[0-9]+', length)
-                                or int_or_none(length) != range_end - range_start + 1))
-                            or ctx.data.headers.get('Content-Encoding', 'identity').lower() != 'identity'):
-                        ctx.data.close()
-                        ctx.data_len = None
-                        self.report_error('Server did not return the requested DASH byte range')
+                if single_range or validators is not None:
+                    response_headers = ctx.data.headers
+                    raw_length = response_headers.get('Content-Length')
+                    length = parse_http_size(raw_length)
+                    if (any(len(response_headers.get_all(name, [])) > 1 for name in (
+                            'Content-Range', 'Content-Length', 'Content-Encoding', 'Transfer-Encoding'))
+                            or response_headers.get('Content-Encoding', 'identity').lower() != 'identity'
+                            or response_headers.get('Transfer-Encoding', '').lower() not in ('', 'chunked')
+                            or (raw_length is not None and (length is None or response_headers.get('Transfer-Encoding')))):
+                        info_dict['_dash_integrity_failure'] = validators is not None
+                        self.report_error('Invalid framing for an identity-encoded HTTP response')
                         return
-                    ctx.dash_total = int_or_none(match[3])
-                    ctx.data_len = expected_length
-                    return
-                if validators is not None:
-                    length = ctx.data.headers.get('Content-Length')
-                    if (ctx.data.status != 200 or ctx.data.headers.get('Content-Range') is not None
-                            or any(len(ctx.data.headers.get_all(name, [])) > 1 for name in (
-                                'Content-Length', 'Content-Encoding', 'Transfer-Encoding'))
-                            or ctx.data.headers.get('Content-Encoding', 'identity').lower() != 'identity'
-                            or ctx.data.headers.get('Transfer-Encoding', '').lower() not in ('', 'chunked')
-                            or (length is not None and (
-                                ctx.data.headers.get('Transfer-Encoding')
-                                or not re.fullmatch(r'[0-9]{1,19}', length)
-                                or int(length) > DASH_MAX_RESOURCE_SIZE))):
+                    content_range = response_headers.get('Content-Range')
+                    if single_range:
+                        response_range = parse_content_range(content_range or '')
+                        if ctx.data.status == 206 and response_range is not None:
+                            start, end, total = response_range
+                            # Suffix and open selections need a proven remote endpoint.
+                            if req_start is None:
+                                matches = total is not None and (start, end) == (max(0, total - req_end), total - 1)
+                            elif req_end is None:
+                                matches = total is not None and (start, end) == (req_start, total - 1)
+                            else:
+                                last = req_end if strict_range or total is None else min(req_end, total - 1)
+                                matches = (start, end) == (req_start, last)
+                            if matches and (length is None or length == end - start + 1):
+                                ctx.dash_total = total
+                                ctx.data_len = end - start + 1
+                                return
+                        self.report_error('Server did not return the requested HTTP byte range')
+                        return
+                    if ctx.data.status != 200 or content_range is not None:
                         info_dict['_dash_integrity_failure'] = True
                         self.report_error('Server did not return a complete identity-encoded DASH fragment')
                         return
-                if single_range:
-                    response_range = parse_content_range(ctx.data.headers.get('Content-Range', ''))
-                    if response_range:
-                        start, end, total = response_range
-                        # A suffix or open end requires a known representation length.
-                        if req_start is None:
-                            matches = total is not None and (start, end) == (max(0, total - req_end), total - 1)
-                        elif req_end is None:
-                            matches = total is not None and (start, end) == (req_start, total - 1)
-                        else:
-                            matches = start == req_start and end == (req_end if total is None else min(req_end, total - 1))
-                    length = ctx.data.headers.get('Content-Length')
-                    if (ctx.data.status != 206 or not response_range or not matches
-                            or any(len(ctx.data.headers.get_all(name, [])) > 1 for name in (
-                                'Content-Range', 'Content-Length', 'Content-Encoding', 'Transfer-Encoding'))
-                            or ctx.data.headers.get('Content-Encoding', 'identity').lower() != 'identity'
-                            or ctx.data.headers.get('Transfer-Encoding', '').lower() not in ('', 'chunked')
-                            or (length is not None and (
-                                ctx.data.headers.get('Transfer-Encoding') or parse_http_size(length) != end - start + 1))):
-                        self.report_error('Server did not return the caller-selected HTTP byte range')
-                        return
-                    ctx.data_len = end - start + 1
+                    ctx.data_len = length
                     return
                 # When trying to resume, Content-Range HTTP header of response has to be checked
                 # to match the value of requested Range HTTP header. This is due to a webservers
@@ -369,11 +348,11 @@ class HttpFD(FileDownloader):
             # However, for a test we still would like to download just a piece of a file.
             # To achieve this we limit data_len to _TEST_FILE_SIZE and manually control
             # block size when downloading a file.
-            if is_test and validators is None and (data_len is None or int(data_len) > self._TEST_FILE_SIZE):
+            sample = is_test and validators is None and not single_range
+            if single_range or validators is not None:
+                data_len = ctx.data_len
+            elif sample and (data_len is None or int(data_len) > self._TEST_FILE_SIZE):
                 data_len = self._TEST_FILE_SIZE
-
-            if strict_range or single_range:
-                data_len = ctx.data_len - ctx.resume_len
             if data_len is not None:
                 data_len = int(data_len) + ctx.resume_len
                 min_data_len = self.params.get('min_filesize')
@@ -409,7 +388,7 @@ class HttpFD(FileDownloader):
             while True:
                 try:
                     # Download and write
-                    data_block = ctx.data.read(block_size if not is_test or validators is not None else min(block_size, data_len - byte_counter))
+                    data_block = ctx.data.read(block_size if not sample else min(block_size, data_len - byte_counter))
                 except TransportError as err:
                     retry(err)
 
@@ -422,8 +401,10 @@ class HttpFD(FileDownloader):
                     self.report_error('HTTP response exceeds its requested byte range')
                     return False
 
-                # exit loop when download is finished
-                if len(data_block) == 0:
+                # A framed, empty guarded whole fragment still contributes a descriptor.
+                empty_fragment = (not data_block and not byte_counter and validators is not None and not strict_range
+                                  and (data_len == 0 or ctx.data.headers.get('Transfer-Encoding', '').lower() == 'chunked'))
+                if not data_block and not empty_fragment:
                     break
 
                 # Open destination file just in time
@@ -437,6 +418,9 @@ class HttpFD(FileDownloader):
                     except OSError as err:
                         self.report_error(f'unable to open for writing: {err}')
                         return False
+
+                if empty_fragment:
+                    break
 
                 try:
                     written = ctx.stream.write(data_block)
@@ -481,7 +465,7 @@ class HttpFD(FileDownloader):
                     'ctx_id': info_dict.get('ctx_id'),
                 }, info_dict)
 
-                if not single_range and not strict_range and validators is None and data_len is not None and byte_counter == data_len:
+                if not single_range and validators is None and data_len is not None and byte_counter == data_len:
                     break
 
                 if speed and speed < (self.params.get('throttledratelimit') or 0):
@@ -573,7 +557,7 @@ class HttpFD(FileDownloader):
                             or (effective in effective_validators and (
                                 validator is None or effective_validators[effective] != validator))
                             or bool(affected & conflicts)
-                            or extent == 0)
+                            or extent is DASH_EXTENT_CONFLICT)
                         if not mismatch:
                             for mapping, resource in ((validators, key), (effective_validators, effective)):
                                 mapping[resource] = validator if resource not in mapping or mapping[resource] == validator else None

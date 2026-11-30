@@ -10,6 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import contextlib
 import http.server
+import itertools
 import json
 import pathlib
 import re
@@ -21,7 +22,7 @@ from test.helper import http_server_port, try_rm
 from yt_dlp import YoutubeDL
 from yt_dlp.downloader import get_suitable_downloader
 from yt_dlp.downloader.dash import DashSegmentsFD
-from yt_dlp.downloader.http import HttpFD
+from yt_dlp.downloader.http import DASH_EXTENT_CONFLICT, DASH_MAX_RESOURCE_SIZE, HttpFD, dash_merge_extent, parse_http_size
 from yt_dlp.extractor.common import InfoExtractor
 from yt_dlp.utils import DownloadError, ExtractorError
 from yt_dlp.utils._utils import _YDLLogger as FakeLogger
@@ -74,6 +75,33 @@ class HTTPTestRequestHandler(http.server.BaseHTTPRequestHandler):
             self.serve(range=False, content_length=False)
         else:
             assert False
+
+
+class TestHTTPResourceExtent(unittest.TestCase):
+    def test_wire_decimal(self):
+        for value in (0, 1, 17, DASH_MAX_RESOURCE_SIZE):
+            self.assertEqual(parse_http_size('0' * 64 + str(value)), value)
+        for raw in ('', '1.0', '+1', '１', str(DASH_MAX_RESOURCE_SIZE + 1), '0' * 4097):
+            self.assertIsNone(parse_http_size(raw))
+
+    def test_intersection_of_extent_observations(self):
+        domain = set(range(5))
+        observations = [(None, n) for n in range(4)] + [(n, n) for n in range(4)]
+        for sequence in itertools.product(observations, repeat=4):
+            feasible = domain.copy()
+            actual = None
+            for total, lower in sequence:
+                feasible &= {n for n in domain if n >= lower and total in (None, n)}
+                actual = dash_merge_extent(actual, total, lower)
+            if actual is DASH_EXTENT_CONFLICT:
+                represented = set()
+            elif actual is None:
+                represented = domain
+            elif actual < 0:
+                represented = {n for n in domain if n >= -actual}
+            else:
+                represented = {actual}
+            self.assertEqual(represented, feasible, sequence)
 
 
 class TestHttpFD(unittest.TestCase):
@@ -135,7 +163,7 @@ class DASHRangeHandler(http.server.BaseHTTPRequestHandler):
             self.send_error(404)
             return
         tag = self.server.etag
-        source = self.data
+        source = b'' if self.path == '/empty' else self.data
         if self.path == '/versioned':
             version = self.server.versions.pop(0)
             tag, source = version
@@ -214,6 +242,11 @@ class TestDASHByteRanges(unittest.TestCase):
             fd = get_suitable_downloader(info, params)
             self.assertIs(fd, DashSegmentsFD)
             return fd(ydl, params).download(str(path), info)[0]
+
+    def test_empty_guarded_fragment(self):
+        info = self.info([{'path': 'empty'}, {'path': 'data', 'byte_range': {'start': 1, 'end': 3}}])
+        self.assertTrue(self.download(info, 'empty-fragment'))
+        self.assertEqual((self.root / 'empty-fragment').read_bytes(), b'BC')
 
     def test_explicit_http_selection(self):
         for selection, endpoint, expected in (
