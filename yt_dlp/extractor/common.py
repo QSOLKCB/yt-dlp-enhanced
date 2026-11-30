@@ -3169,6 +3169,16 @@ class InfoExtractor:
                 reference = base_parts.path.rpartition('/')[0] + '/' + reference
             return preserve_empty_query(urllib.parse.urljoin(base, reference), reference, base)
 
+        def inherited_base(parent, element):
+            reference = (element.findtext(_add_ns('BaseURL')) or '').strip()
+            if not reference:
+                return parent
+            base, explicit = parent
+            if not explicit and reference.startswith(('?', '#')) and mpd_url:
+                base = mpd_url
+            return resolve_reference(base, reference), True
+
+        manifest_base = inherited_base((f'{mpd_base_url.rstrip("/")}/' if mpd_base_url else '', False), mpd_doc)
         mpd_duration = exact_duration(mpd_doc.get('mediaPresentationDuration'))
         stream_numbers = collections.defaultdict(int)
         periods = mpd_doc.findall(_add_ns('Period'))
@@ -3195,11 +3205,13 @@ class InfoExtractor:
                 period_duration = float(duration) if duration is not None else None
             except OverflowError as err:
                 raise ExtractorError('Unsupported DASH period duration', expected=True) from err
+            period_base = inherited_base(manifest_base, period)
             period_ms_info = extract_multisegment_info(period, {
                 'start_number': 1,
                 'timescale': 1,
             })
             for adaptation_set in period.findall(_add_ns('AdaptationSet')):
+                adaptation_base = inherited_base(period_base, adaptation_set)
                 adaption_set_ms_info = extract_multisegment_info(adaptation_set, period_ms_info)
                 lane = (adaptation_set.get('id'), tuple(sorted((
                     (tag, node.get('schemeIdUri'), node.get('value'), (node.text or '').strip())
@@ -3244,21 +3256,7 @@ class InfoExtractor:
                             self.report_warning(f'Unknown MIME type {mime_type} in DASH manifest')
                             continue
 
-                    # Resolve hierarchical BaseURL elements as URI references.
-                    # An absolute path or URL replaces, rather than appends to,
-                    # its parent's path.
-                    base_url = f'{mpd_base_url.rstrip("/")}/' if mpd_base_url else ''
-                    explicit_base = False
-                    for element in (mpd_doc, period, adaptation_set, representation):
-                        base_url_e = element.find(_add_ns('BaseURL'))
-                        if base_url_e is not None and base_url_e.text:
-                            reference = base_url_e.text.strip()
-                            if not reference:
-                                continue
-                            if not explicit_base and reference.startswith(('?', '#')) and mpd_url:
-                                base_url = mpd_url
-                            base_url = resolve_reference(base_url, reference)
-                            explicit_base = True
+                    base_url, explicit_base = inherited_base(adaptation_base, representation)
                     representation_id = representation_attrib.get('id')
                     lang = representation_attrib.get('lang')
                     url_el = representation.find(_add_ns('BaseURL'))
