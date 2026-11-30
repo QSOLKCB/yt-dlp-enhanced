@@ -3164,7 +3164,8 @@ class InfoExtractor:
             if len(value) > 128:
                 raise ExtractorError('DASH duration exceeds supported precision', expected=True)
             match = re.fullmatch(
-                r'P(?:0+Y)?(?:0+M)?(?:([0-9]+)D)?(?:T(?:([0-9]+)H)?(?:([0-9]+)M)?(?:([0-9]+(?:\.[0-9]+)?)S)?)?', value)
+                r'P(?:0+Y)?(?:0+M)?(?:([0-9]+)D)?(?:T(?:([0-9]+)H)?(?:([0-9]+)M)?'
+                r'(?:([0-9]+(?:\.[0-9]*)?|\.[0-9]+)S)?)?', value)
             if match and any(part is not None for part in match.groups()):
                 return sum(Fraction(part or '0') * multiplier
                            for part, multiplier in zip(match.groups(), (86400, 3600, 60, 1), strict=True))

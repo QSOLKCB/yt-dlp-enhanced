@@ -1224,6 +1224,16 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
                 self.assertEqual([f['path'] for f in self.ie._parse_mpd_formats(doc)[0]['fragments']],
                                  ['s-1', 's-2', 's-3', 's-4', 's-5'])
 
+    def test_mpd_seconds_decimal_point(self):
+        for duration, timescale in (('PT.07S', 100), ('PT7.S', 1)):
+            with self.subTest(duration=duration):
+                doc = xml.etree.ElementTree.fromstring(
+                    f'<MPD><Period duration="{duration}"><AdaptationSet mimeType="video/mp4"><Representation id="v">'
+                    f'<SegmentTemplate media="s-$Number$" timescale="{timescale}" duration="1"/>'
+                    '</Representation></AdaptationSet></Period></MPD>')
+                self.assertEqual([f['path'] for fmt in self.ie._parse_mpd_formats(doc) for f in fmt['fragments']],
+                                 [f's-{i}' for i in range(1, 8)])
+
     def test_mpd_complete_connected_representation(self):
         def period(index, *, source=None, exclude=False, good=False, bandwidth=100):
             connection = (f'<SupplementalProperty schemeIdUri="urn:mpeg:dash:period-connectivity:2015" '
