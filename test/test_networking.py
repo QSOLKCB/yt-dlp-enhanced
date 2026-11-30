@@ -158,6 +158,7 @@ class HTTPTestRequestHandler(http.server.BaseHTTPRequestHandler):
                 'query': '\tnext?sig=A%2FB \t',
                 'empty': 'next? \t',
                 'encoded': 'next?q=%20 \t',
+                'signed': 'next?sig=a%2fb%3d',
             }[self.path.rsplit('/', 1)[1]])
             self.send_header('Content-Length', '0')
             self.end_headers()
@@ -502,6 +503,20 @@ class TestHTTPRequestHandler(TestRequestHandlerBase):
             else:
                 with validate_and_send(rh, Request(url)) as response:
                     assert response.read() == expected.encode()
+
+    def test_redirect_preserves_literal_percent_escapes(self, handler):
+        with handler() as rh:
+            direct = f'http://127.0.0.1:{self.http_port}/location-ows/next?sig=a%2fb%3d'
+            with validate_and_send(rh, Request(direct)) as response:
+                assert response.read() == b'/location-ows/next?sig=a%2fb%3d'
+            redirect = f'http://127.0.0.1:{self.http_port}/location-ows/signed'
+            try:
+                response = validate_and_send(rh, Request(redirect))
+            except RequestError as err:
+                assert rh.RH_KEY == 'CurlCFFI' and 'escaped redirect target' in str(err)
+            else:
+                with response:
+                    assert response.read() == b'/location-ows/next?sig=a%2fb%3d'
 
     def test_raise_http_error(self, handler):
         with handler() as rh:
@@ -1286,6 +1301,41 @@ class TestCurlCFFIRequestHandler(TestRequestHandlerBase):
                 rh.send(Request('http://fake'))
 
             assert exc_info.type is expected
+
+    @pytest.mark.parametrize('history_count', [0, 1, 3])
+    def test_validate_all_redirect_locations(self, handler, monkeypatch, history_count):
+        from yt_dlp.networking._curlcffi import CurlCFFISession, check_redirect_targets
+
+        native = curl_cffi.requests.Response()
+        native.url = 'https://example.invalid/file'
+        native.history = [native] * history_count
+        native.redirect_count = 3
+        monkeypatch.setattr(curl_cffi.requests.Session, '_parse_response', lambda *args: native)
+
+        def check(fields, terminal=200):
+            raw = b'HTTP/1.1 100 Continue\r\n\r\n' + b''.join(
+                b'HTTP/1.1 302 Found\r\n' + field + b'\r\n' for field in fields)
+            raw += f'HTTP/1.1 {terminal} Last\r\nLocation: unused\r\n\r\n'.encode()
+            with CurlCFFISession() as session:
+                response = session._parse_response(None, None, io.BytesIO(raw))
+            check_redirect_targets(response, 'https://example.invalid/start')
+
+        valid = [b'Location: /first\r\n', b'Location: //example.invalid/second\r\n', b'Location: /file\r\n']
+        check(valid)
+        for i in range(3):
+            for field in (b'Location: https:/missing-authority\r\n', b'Location: ///path\r\n',
+                          b'', valid[i] * 2):
+                with pytest.raises(RequestError, match='redirect target'):
+                    check([*valid[:i], field, *valid[i + 1:]])
+        with pytest.raises(RequestError, match='verify all redirect targets'):
+            check(valid[:2])
+        with pytest.raises(RequestError, match='verify all redirect targets'):
+            check(valid[:2], terminal=302)
+
+        with pytest.raises(RequestError, match='escaped redirect target'):
+            check([b'Location: /first?sig=%2f\r\n', *valid[1:]])
+        native.url += '?sig=%2F'
+        check([*valid[:2], b'Location: /file?sig=%2F\r\n'])
 
     def test_empty_query_without_redirect_history(self, handler, monkeypatch):
         # Older supported curl_cffi versions only expose the final response.

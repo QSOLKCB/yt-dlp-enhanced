@@ -111,7 +111,8 @@ def test_curl_unrepresentable_redirect_and_close_failure(monkeypatch):
 
     native = adapter.curl_cffi.requests.Response()
     native.status_code = 200
-    native.unverified_query_redirect = True
+    native.redirect_count = 1
+    native.redirect_locations = ['?']
     native.close = Mock(side_effect=OSError('close failed'))
     session = MagicMock()
     session.request.return_value = native

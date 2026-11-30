@@ -251,7 +251,7 @@ def resolve_url_reference(base, reference):
             elif not path.startswith('/'):
                 directory = parent.path[:parent.path.rfind('/') + 1]
                 path = (directory or ('/' if parent.netloc else '')) + path
-    if ref.scheme in ('http', 'https') and not ref.netloc:
+    if ref.scheme in ('http', 'https') and not ref.hostname:
         raise ValueError('HTTP reference has no authority')
     if ref.path:
         path = remove_dot_segments(path)

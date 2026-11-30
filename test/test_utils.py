@@ -1115,7 +1115,7 @@ class TestUtil(unittest.TestCase):
         self.assertEqual(resolve_url_reference(base, 'https://other.test/p/../a'), 'https://other.test/a')
         self.assertEqual(resolve_url_reference(base, '  //other.test/path'), 'https://other.test/path')
         self.assertEqual(resolve_url_reference(base, '../../..//path'), 'https://example.org//path')
-        for ref in ('///path', '////path', 'https:////path'):
+        for ref in ('///path', '////path', 'https:////path', '//:80/path', 'https://:443/path'):
             with self.subTest(ref=ref), self.assertRaisesRegex(ValueError, 'authority'):
                 resolve_url_reference(base, ref)
 
