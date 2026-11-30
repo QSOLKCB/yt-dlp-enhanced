@@ -109,16 +109,20 @@ def test_requests_unrepresentable_redirect_and_close_failure():
 def test_curl_unrepresentable_redirect_and_close_failure(monkeypatch):
     from yt_dlp.networking import _curlcffi as adapter
 
-    native = adapter.curl_cffi.requests.Response()
-    native.status_code = 200
-    native.redirect_count = 1
-    native.redirect_locations = ['?']
-    native.close = Mock(side_effect=OSError('close failed'))
-    session = MagicMock()
-    session.request.return_value = native
-    with adapter.CurlCFFIRH(logger=FakeLogger()) as handler:
-        monkeypatch.setattr(handler, '_get_instance', lambda **_: session)
-        with pytest.raises(RequestError, match='empty query') as caught:
-            handler.send(Request('http://fixture.invalid/item'))
-    native.close.assert_called_once_with()
-    assert 'OSError' in caught.value.__notes__[0]
+    for location, effective, message in (
+            ('?', 'https://example.invalid/item', 'empty query'),
+            ('/item?sig=%2F', 'https://[', 'Invalid HTTP redirect target')):
+        native = adapter.curl_cffi.requests.Response()
+        native.status_code = 200
+        native.redirect_count = 1
+        native.redirect_locations = [location]
+        native.url = effective
+        native.close = Mock(side_effect=OSError('close failed'))
+        session = MagicMock()
+        session.request.return_value = native
+        with adapter.CurlCFFIRH(logger=FakeLogger()) as handler:
+            monkeypatch.setattr(handler, '_get_instance', lambda **_: session)
+            with pytest.raises(RequestError, match=message) as caught:
+                handler.send(Request('http://fixture.invalid/item'))
+        native.close.assert_called_once_with()
+        assert 'OSError' in caught.value.__notes__[0]

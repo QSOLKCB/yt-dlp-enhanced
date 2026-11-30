@@ -74,15 +74,15 @@ def check_redirect_targets(response, base):
             raise RequestError('Invalid HTTP redirect target')
         try:
             base = resolve_url_reference(base, location)
+            expected = urllib.parse.urlsplit(base)
+            actual = urllib.parse.urlsplit(destination or '')
         except ValueError as err:
             raise RequestError('Invalid HTTP redirect target', cause=err) from err
         if ((has_empty_query(base) and (not complete or not destination or not has_empty_query(destination)))
                 or (not complete and location.startswith('#'))):
             raise RequestError('curl_cffi could not preserve an empty query in a redirect')
         # Some origins sign the literal request target, including escape case.
-        expected = urllib.parse.urlsplit(base)
         if '%' in expected.path or '%' in expected.query:
-            actual = urllib.parse.urlsplit(destination or '')
             if (not destination or (actual.path or '/', actual.query) != (
                     escape_rfc3986(expected.path or '/'), escape_rfc3986(expected.query))):
                 raise RequestError('curl_cffi could not preserve an escaped redirect target')
@@ -400,7 +400,7 @@ class CurlCFFIRH(ImpersonateRequestHandler, InstanceStoreMixin):
 
         try:
             check_redirect_targets(curl_response, request.url)
-        except RequestError as err:
+        except BaseException as err:
             close_http_resource(response, err)
             raise
 
