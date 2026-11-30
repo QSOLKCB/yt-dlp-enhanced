@@ -8,10 +8,10 @@ import struct
 import time
 
 from .common import FileDownloader
-from .http import HttpFD
+from .http import HttpFD, dash_resource_key, dash_response_validator
 from ..aes import aes_cbc_decrypt_bytes, unpad_pkcs7
 from ..networking import Request
-from ..networking.exceptions import HTTPError, IncompleteRead
+from ..networking.exceptions import HTTPError, IncompleteRead, RequestError
 from ..utils import DownloadError, RetryManager, traverse_obj
 from ..utils.networking import HTTPHeaderDict
 from ..utils.progress import ProgressCalculator
@@ -121,7 +121,9 @@ class FragmentFD(FileDownloader):
             fragment_info_dict['_strict_byte_range'] = True
             fragment_info_dict['_dash_range_totals'] = ctx.get('dash_range_totals')
             fragment_info_dict['_dash_range_lock'] = ctx.get('dash_range_lock')
-        if ctx.get('dash_byte_ranges'):
+        if ctx.get('dash_resume_guard'):
+            fragment_info_dict['_dash_resource_validators'] = ctx['dash_resource_validators']
+            fragment_info_dict['_dash_range_lock'] = ctx['dash_range_lock']
             # Sidefiles have no committed identity/content receipt. This also
             # covers a formerly ranged sidefile now used by an ordinary segment.
             self.try_remove(fragment_filename)
@@ -161,19 +163,22 @@ class FragmentFD(FileDownloader):
         ctx['dest_stream'].flush()
         if 'committed_fragment_index' in ctx:
             ctx['committed_fragment_index'] = ctx['fragment_index']
-        if ctx.get('dash_byte_ranges'):
+        if ctx.get('dash_resume_guard'):
             ctx['dash_content_hash'].update(frag_content)
             ctx['dash_committed_bytes'] += len(frag_content)
             index = ctx['fragment_index']
             keys = ctx.get('dash_resume_keys')
             if keys is not None:
                 ctx['dash_prefix_hash'].update(keys[index - 1])
-            ctx['extra_state'] = {
-                'dash_resume_version': 2,
-                'length': ctx['dash_committed_bytes'],
-                'content_sha256': ctx['dash_content_hash'].hexdigest(),
-                'prefix_sha256': ctx['dash_prefix_hash'].hexdigest(),
-            }
+            with ctx['dash_range_lock']:
+                ctx['extra_state'] = {
+                    'dash_resume_version': 3,
+                    'length': ctx['dash_committed_bytes'],
+                    'content_sha256': ctx['dash_content_hash'].hexdigest(),
+                    'prefix_sha256': ctx['dash_prefix_hash'].hexdigest(),
+                    'validators': ctx['dash_resource_validators'].copy(),
+                    'totals': ctx['dash_range_totals'].copy(),
+                }
         if self.__do_ytdl_file(ctx):
             self._write_ytdl_file(ctx)
         if not self.params.get('keep_fragments', False):
@@ -186,7 +191,7 @@ class FragmentFD(FileDownloader):
         keys = ctx.get('dash_resume_keys')
         if (ctx.get('ytdl_corrupt') or keys is None or type(index) is not int
                 or not 0 <= index <= len(keys) or not isinstance(state, dict)
-                or state.get('dash_resume_version') != 2
+                or state.get('dash_resume_version') != 3
                 or type(state.get('length')) is not int or state['length'] != (resume_len or 0)
                 or (index == 0) != (not resume_len)):
             return False
@@ -203,6 +208,39 @@ class FragmentFD(FileDownloader):
         if (prefix.hexdigest() != state.get('prefix_sha256')
                 or content.hexdigest() != state.get('content_sha256')):
             return False
+        # A matching local hash does not establish remote continuity. Require
+        # a strong validator for each completed resource and revalidate it
+        # without downloading media. Otherwise restart conservatively.
+        validators = state.get('validators')
+        totals = state.get('totals')
+        urls = ctx.get('dash_resume_urls')
+        if (not isinstance(validators, dict) or not isinstance(totals, dict)
+                or urls is None or ctx.get('dash_resume_has_body')
+                or any(type(key) is not str or type(total) is not int or total <= 0
+                       for key, total in totals.items())):
+            return False
+        verified = {}
+        headers = HTTPHeaderDict(ctx.get('dash_resume_headers'))
+        headers['Accept-Encoding'] = 'identity'
+        for name in ('Range', 'If-Range', 'If-Match', 'If-None-Match', 'If-Modified-Since', 'If-Unmodified-Since'):
+            headers.pop(name, None)
+        for url in dict.fromkeys(urls[:index]):
+            key = dash_resource_key(url)
+            expected = validators.get(key)
+            if not isinstance(expected, list) or len(expected) != 2 or not all(type(v) is str for v in expected):
+                return False
+            try:
+                with self.ydl.urlopen(Request(url, headers=headers, method='HEAD')) as response:
+                    if response.status != 200 or dash_response_validator(response) != expected:
+                        return False
+            except HTTPError as err:
+                err.close()
+                return False
+            except RequestError:
+                return False
+            verified[key] = expected
+        ctx['dash_resource_validators'].update(verified)
+        ctx['dash_range_totals'].update(totals)
         ctx.update(dash_prefix_hash=prefix, dash_content_hash=content, dash_committed_bytes=resume_len or 0)
         return True
 
@@ -238,7 +276,7 @@ class FragmentFD(FileDownloader):
             'fragment_index': 0,
         })
 
-        if ctx.get('dash_byte_ranges'):
+        if ctx.get('dash_resume_guard'):
             # Only a verified committed prefix may be reused. Unknown/lazy
             # descriptors and legacy journals restart without consuming them.
             journal = self.__do_ytdl_file(ctx)
@@ -250,6 +288,8 @@ class FragmentFD(FileDownloader):
                 ctx.update(dash_prefix_hash=hashlib.sha256(), dash_content_hash=hashlib.sha256(),
                            dash_committed_bytes=0, extra_state={})
                 ctx.pop('ytdl_corrupt', None)
+                ctx['dash_resource_validators'].clear()
+                ctx['dash_range_totals'].clear()
             if journal:
                 self._write_ytdl_file(ctx)
         elif self.__do_ytdl_file(ctx):
@@ -489,8 +529,10 @@ class FragmentFD(FileDownloader):
                     result = future_result(job) and result
                 except KeyboardInterrupt:
                     interrupt_trigger[0] = False
+        except BaseException:
+            interrupt_trigger[0] = False
+            raise
         finally:
-            interrupt_trigger[0] = False if not result else interrupt_trigger[0]
             for tpe, job in spins:
                 tpe.shutdown(wait=True)
         if not interrupt_trigger[0] and not is_live:

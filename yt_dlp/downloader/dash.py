@@ -18,6 +18,10 @@ class DashSegmentsFD(FragmentFD):
     FD_NAME = 'dashsegments'
 
     def real_download(self, filename, info_dict):
+        if info_dict.get('section_start') or info_dict.get('section_end'):
+            if any(requires_native_dash(fmt) for fmt in info_dict.get('requested_formats') or [info_dict]):
+                self.report_error('Partial time sections are unsupported for native ranged DASH')
+                return False
         if 'http_dash_segments_generator' in info_dict['protocol'].split('+'):
             real_downloader = None  # No external FD can support --live-from-start
         else:
@@ -56,7 +60,9 @@ class DashSegmentsFD(FragmentFD):
                 'live': 'is_from_start' if fmt.get('is_from_start') else fmt.get('is_live'),
                 'total_frags': fragment_count,
                 'dash_byte_ranges': requires_native_dash(fmt),
+                'dash_resume_guard': not real_downloader,
                 'dash_range_totals': {},
+                'dash_resource_validators': {},
                 'dash_range_lock': threading.Lock(),
             }
 
@@ -66,9 +72,12 @@ class DashSegmentsFD(FragmentFD):
                 extra_query = urllib.parse.parse_qs(extra_param_to_segment_url)
 
             resolved = None
-            if ctx['dash_byte_ranges'] and isinstance(fmt['fragments'], (list, tuple)):
+            if ctx['dash_resume_guard'] and isinstance(fmt['fragments'], (list, tuple)):
                 resolved = list(self._get_fragments(fmt, {'fragment_index': 0}, extra_query))
                 ctx['dash_resume_keys'] = self._resume_keys(fmt, resolved)
+                ctx['dash_resume_urls'] = [fragment['url'] for fragment in resolved]
+                ctx['dash_resume_headers'] = fmt.get('http_headers')
+                ctx['dash_resume_has_body'] = fmt.get('request_data') is not None
                 ctx['total_frags'] = len(resolved)
 
             if real_downloader:

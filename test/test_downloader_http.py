@@ -116,6 +116,13 @@ class DASHRangeHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
+    def do_HEAD(self):
+        self.server.head_requests.append(self.path)
+        self.send_response(200)
+        self.send_header('ETag', self.server.etag)
+        self.send_header('Content-Length', str(len(self.data)))
+        self.end_headers()
+
     def do_GET(self):
         self.server.requests.append((self.path, self.headers.get('Range')))
         requested = re.fullmatch(r'bytes=([0-9]+)-([0-9]+)', self.headers.get('Range', ''))
@@ -146,6 +153,8 @@ class DASHRangeHandler(http.server.BaseHTTPRequestHandler):
             self.send_header('Content-Range', content_range)
         if self.path not in ('/short', '/long'):
             self.send_header('Content-Length', str(len(data)))
+        if self.server.etag:
+            self.send_header('ETag', self.server.etag)
         self.end_headers()
         with contextlib.suppress(BrokenPipeError, ConnectionResetError):
             self.wfile.write(data)
@@ -155,6 +164,8 @@ class TestDASHByteRanges(unittest.TestCase):
     def setUp(self):
         self.server = http.server.HTTPServer(('127.0.0.1', 0), DASHRangeHandler)
         self.server.requests = []
+        self.server.head_requests = []
+        self.server.etag = '"fixture-v1"'
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.addCleanup(self.server.server_close)
@@ -271,6 +282,24 @@ class TestDASHByteRanges(unittest.TestCase):
                 self.assertTrue(self.download(info, mode))
                 self.assertEqual(path.read_bytes(), expected)
                 self.assertEqual(len(self.server.requests), 2)
+
+    def test_resume_requires_remote_continuity(self):
+        for mode in ('changed-etag', 'missing-etag'):
+            with self.subTest(mode=mode):
+                self.server.etag = '"fixture-v1"' if mode == 'changed-etag' else None
+                info = self.info([
+                    {'path': 'data', 'byte_range': {'start': 0, 'end': 1}},
+                    {'path': 'unsatisfiable', 'byte_range': {'start': 4, 'end': 7}},
+                ])
+                with self.assertRaises(DownloadError):
+                    self.download(info, mode)
+                if mode == 'changed-etag':
+                    self.server.etag = '"fixture-v2"'
+                info['fragments'][1]['path'] = 'data'
+                self.server.requests.clear()
+                self.assertTrue(self.download(info, mode))
+                self.assertEqual((self.root / mode).read_bytes(), b'AEFG')
+                self.assertEqual(self.server.requests, [('/data', 'bytes=0-0'), ('/data', 'bytes=4-6')])
 
     def test_legacy_range_resume_restarts(self):
         path = self.root / 'legacy'

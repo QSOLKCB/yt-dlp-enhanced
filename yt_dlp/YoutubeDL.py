@@ -29,7 +29,7 @@ import urllib.request
 from .cache import Cache
 from .compat import urllib_req_to_req
 from .cookies import CookieLoadError, LenientSimpleCookie, load_cookies
-from .downloader import FFmpegFD, get_suitable_downloader, shorten_protocol_name
+from .downloader import FFmpegFD, get_suitable_downloader, requires_native_dash, shorten_protocol_name
 from .downloader.rtmp import rtmpdump_version
 from .extractor import gen_extractor_classes, get_info_extractor, import_extractors
 from .extractor.common import UnsupportedURLIE
@@ -3328,7 +3328,11 @@ class YoutubeDL:
         else:
             params = self.params
 
-        fd = get_suitable_downloader(info, params, to_stdout=(name == '-'))(self, params)
+        fd_class = get_suitable_downloader(info, params, to_stdout=(name == '-'))
+        if fd_class is None:
+            self.report_error('No suitable downloader for the requested format')
+            return False, False
+        fd = fd_class(self, params)
         if not test:
             for ph in self._progress_hooks:
                 fd.add_progress_hook(ph)
@@ -3503,8 +3507,10 @@ class YoutubeDL:
                 fd, success = None, True
                 if info_dict.get('protocol') or info_dict.get('url'):
                     fd = get_suitable_downloader(info_dict, self.params, to_stdout=temp_filename == '-')
-                    if fd != FFmpegFD and 'no-direct-merge' not in self.params['compat_opts'] and (
-                            info_dict.get('section_start') or info_dict.get('section_end')):
+                    if fd != FFmpegFD and (info_dict.get('section_start') or info_dict.get('section_end')) and (
+                            'no-direct-merge' not in self.params['compat_opts'] or any(
+                                'http_dash_segments' in (f.get('protocol') or '') and requires_native_dash(f)
+                                for f in info_dict.get('requested_formats') or [info_dict])):
                         msg = ('This format cannot be partially downloaded' if FFmpegFD.available()
                                else 'You have requested downloading the video partially, but ffmpeg is not installed')
                         self.report_error(f'{msg}. Aborting')

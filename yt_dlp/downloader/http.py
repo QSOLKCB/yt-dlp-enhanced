@@ -1,3 +1,4 @@
+import hashlib
 import os
 import random
 import re
@@ -19,6 +20,16 @@ from ..utils import (
     try_call,
 )
 from ..utils.networking import HTTPHeaderDict
+
+
+def dash_resource_key(url):
+    return hashlib.sha256(url.encode()).hexdigest()
+
+
+def dash_response_validator(response):
+    tags = response.headers.get_all('ETag', [])
+    if len(tags) == 1 and re.fullmatch(r'"[\x21\x23-\x7e\x80-\xff]*"', tags[0]):
+        return [dash_resource_key(response.url), tags[0]]
 
 
 class HttpFD(FileDownloader):
@@ -57,6 +68,7 @@ class HttpFD(FileDownloader):
         # parse given Range
         req_start, req_end, _ = parse_http_range(headers.get('Range'))
         strict_range = info_dict.get('_strict_byte_range')
+        validators = info_dict.get('_dash_resource_validators')
         if strict_range:
             if req_start is None or req_end is None or not 0 <= req_start <= req_end:
                 self.report_error('Invalid bounded DASH HTTP range')
@@ -152,7 +164,7 @@ class HttpFD(FileDownloader):
                     total = int_or_none(match[3])
                     if totals is not None and lock is not None and total is not None:
                         with lock:
-                            previous = totals.setdefault(ctx.data.url, total)
+                            previous = totals.setdefault(dash_resource_key(ctx.data.url), total)
                         if previous != total:
                             ctx.data.close()
                             ctx.data_len = None
@@ -416,11 +428,27 @@ class HttpFD(FileDownloader):
 
         for retry in RetryManager(self.params.get('retries'), self.report_retry):
             try:
+                if strict_range:
+                    ctx.data_len = None
                 establish_connection()
                 if strict_range and ctx.data_len is None:
                     return False
+                if validators is not None:
+                    key = dash_resource_key(url)
+                    validator = dash_response_validator(ctx.data)
+                    with info_dict['_dash_range_lock']:
+                        previous = validators.setdefault(key, validator)
+                    if previous is not None and previous != validator:
+                        self.report_error('DASH resource validator changed')
+                        return False
                 return download()
             except RetryDownload as err:
+                if strict_range:
+                    # No partial body is independently committed by the writer.
+                    ctx.resume_len = 0
+                    ctx.open_mode = 'wb'
+                    if ctx.tmpfilename != '-':
+                        self.try_remove(ctx.tmpfilename)
                 retry.error = err.source_error
                 continue
             except NextFragment:
@@ -433,7 +461,7 @@ class HttpFD(FileDownloader):
                 close_stream()
                 raise
             finally:
-                if strict_range and ctx.data is not None:
+                if (strict_range or validators is not None) and ctx.data is not None:
                     ctx.data.close()
                     ctx.data = None
         return False
