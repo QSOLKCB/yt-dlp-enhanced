@@ -149,7 +149,7 @@ class DASHRangeHandler(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         if self.server.etag:
             self.send_header('ETag', self.server.etag)
-        self.send_header('Content-Length', str(len(self.data)))
+        self.send_header('Content-Length', str(getattr(self.server, 'head_size', len(self.data))))
         self.end_headers()
 
     def do_GET(self):
@@ -533,19 +533,14 @@ class TestDASHByteRanges(unittest.TestCase):
             self.download(info, 'lazy-conflict', skip_unavailable_fragments=True, http_chunk_size=4)
         self.assertFalse((self.root / 'lazy-conflict').exists())
 
-    def test_wrong_persisted_total_restarts(self):
+    def test_changed_remote_size_restarts(self):
         info = self.info([
             {'path': 'data', 'byte_range': {'start': 0, 'end': 1}},
             {'path': 'unsatisfiable', 'byte_range': {'start': 4, 'end': 7}},
         ])
         with self.assertRaises(DownloadError):
             self.download(info, 'total')
-        journal = self.root / 'total.ytdl'
-        state = json.loads(journal.read_text(encoding='utf-8'))
-        totals = state['downloader']['extra_state']['totals']
-        self.assertEqual(list(totals.values()), [10])
-        totals[next(iter(totals))] = 999
-        journal.write_text(json.dumps(state), encoding='utf-8')
+        self.server.head_size = 999
         info['fragments'][1]['path'] = 'data'
         self.server.requests.clear()
         self.assertTrue(self.download(info, 'total'))
@@ -563,13 +558,45 @@ class TestDASHByteRanges(unittest.TestCase):
         journal = self.root / 'prefetch.ytdl'
         state = json.loads(journal.read_text(encoding='utf-8'))['downloader']
         self.assertEqual(state['current_fragment']['index'], 1)
-        self.assertEqual(len(state['extra_state']['validators']), 1)
-        self.assertEqual(len(state['extra_state']['totals']), 1)
+        self.assertEqual(state['extra_state']['resource_count'], 1)
         info['fragments'][1]['path'] = 'second'
         self.server.requests.clear()
         self.assertTrue(self.download(info, 'prefetch', concurrent_fragment_downloads=3))
         self.assertEqual((self.root / 'prefetch').read_bytes(), b'AEFGI')
+        self.assertEqual(self.server.head_requests, ['/first'])
         self.assertCountEqual(self.server.requests, [('/second', 'bytes=4-6'), ('/later', 'bytes=8-8')])
+
+    def test_corrupt_checkpoint_rejected_before_head(self):
+        for mode in ('old-version', 'oversized', 'partial-json', 'invalid-digest', 'count'):
+            with self.subTest(mode=mode):
+                info = self.info([
+                    {'path': 'data', 'byte_range': {'start': 0, 'end': 1}},
+                    {'path': 'unsatisfiable', 'byte_range': {'start': 4, 'end': 7}},
+                ])
+                with self.assertRaises(DownloadError):
+                    self.download(info, mode)
+                journal = self.root / f'{mode}.ytdl'
+                payload = json.loads(journal.read_text(encoding='utf-8'))
+                state = payload['downloader']['extra_state']
+                if mode == 'old-version':
+                    state['dash_resume_version'] = 5
+                elif mode == 'invalid-digest':
+                    state['receipts_sha256'] = ''
+                elif mode == 'count':
+                    state['resource_count'] = 257
+                record = json.dumps(payload)
+                if mode == 'oversized':
+                    record += ' ' * 4096
+                elif mode == 'partial-json':
+                    record = record[:-1]
+                journal.write_text(record, encoding='utf-8')
+                info['fragments'][1]['path'] = 'data'
+                self.server.requests.clear()
+                self.server.head_requests.clear()
+                self.assertTrue(self.download(info, mode))
+                self.assertEqual(self.server.head_requests, [])
+                self.assertEqual(self.server.requests, [('/data', 'bytes=0-0'), ('/data', 'bytes=4-6')])
+                self.assertEqual((self.root / mode).read_bytes(), b'AEFG')
 
     def test_ordinary_resume_without_etag(self):
         self.server.etag = None

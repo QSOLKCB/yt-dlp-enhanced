@@ -4,17 +4,18 @@ import hashlib
 import json
 import math
 import os
+import re
 import struct
 import sys
 import tempfile
 import time
 
 from .common import FileDownloader
-from .http import DASH_MAX_RESOURCE_SIZE, HttpFD, dash_resource_key, dash_response_validator
+from .http import DASH_MAX_RESOURCE_SIZE, HttpFD, dash_resource_key, dash_response_validator, parse_http_size
 from ..aes import aes_cbc_decrypt_bytes, unpad_pkcs7
 from ..networking import Request
 from ..networking.exceptions import HTTPError, IncompleteRead, RequestError
-from ..utils import DownloadError, RetryManager, int_or_none, parse_http_range, traverse_obj
+from ..utils import DownloadError, RetryManager, parse_http_range, traverse_obj
 from ..utils.networking import HTTPHeaderDict
 from ..utils.progress import ProgressCalculator
 
@@ -86,7 +87,14 @@ class FragmentFD(FileDownloader):
         assert 'ytdl_corrupt' not in ctx
         stream, _ = self.sanitize_open(self.ytdl_filename(ctx['filename']), 'r')
         try:
-            ytdl_data = json.loads(stream.read())
+            # Version 6 guarded journals contain only fixed-size hashes and counters.
+            if ctx.get('dash_resume_guard'):
+                data = stream.read(4097)
+                if len(data) > 4096:
+                    raise ValueError('Oversized DASH checkpoint')
+            else:
+                data = stream.read()
+            ytdl_data = json.loads(data)
             ctx['fragment_index'] = ytdl_data['downloader']['current_fragment']['index']
             if 'extra_state' in ytdl_data['downloader']:
                 ctx['extra_state'] = ytdl_data['downloader']['extra_state']
@@ -96,20 +104,33 @@ class FragmentFD(FileDownloader):
             stream.close()
 
     def _write_ytdl_file(self, ctx):
-        frag_index_stream, _ = self.sanitize_open(self.ytdl_filename(ctx['filename']), 'w')
-        try:
-            downloader = {
-                'current_fragment': {
-                    'index': ctx.get('committed_fragment_index', ctx['fragment_index']),
-                },
-            }
-            if 'extra_state' in ctx:
-                downloader['extra_state'] = ctx['extra_state']
-            if ctx.get('fragment_count') is not None:
-                downloader['fragment_count'] = ctx['fragment_count']
-            frag_index_stream.write(json.dumps({'downloader': downloader}))
-        finally:
-            frag_index_stream.close()
+        downloader = {'current_fragment': {'index': ctx.get('committed_fragment_index', ctx['fragment_index'])}}
+        if 'extra_state' in ctx:
+            downloader['extra_state'] = ctx['extra_state']
+        if ctx.get('fragment_count') is not None and not ctx.get('dash_resume_guard'):
+            downloader['fragment_count'] = ctx['fragment_count']
+        payload = json.dumps({'downloader': downloader})
+        filename = self.ytdl_filename(ctx['filename'])
+        if ctx.get('dash_resume_guard'):
+            # Keep the last complete record if a write or replacement fails.
+            # Its length and hashes must still match the aggregate on restart.
+            with tempfile.NamedTemporaryFile(
+                    'w', encoding='ascii', dir=os.path.dirname(filename) or '.', delete=False) as stream:
+                temporary = stream.name
+                try:
+                    if stream.write(payload) != len(payload):
+                        raise OSError('Incomplete DASH checkpoint write')
+                    stream.close()
+                    os.replace(temporary, filename)
+                finally:
+                    if os.path.exists(temporary):
+                        self.try_remove(temporary)
+        else:
+            stream, _ = self.sanitize_open(filename, 'w')
+            try:
+                stream.write(payload)
+            finally:
+                stream.close()
 
     def _download_fragment(self, ctx, frag_url, info_dict, headers=None, request_data=None):
         fragment_filename = '%s-Frag%d' % (ctx['tmpfilename'], ctx['fragment_index'])
@@ -272,78 +293,69 @@ class FragmentFD(FileDownloader):
             keys = ctx.get('dash_resume_keys')
             if keys is not None:
                 ctx['dash_prefix_hash'].update(keys[index - 1])
-            # Bound persisted metadata independently of the active map. A
-            # large manifest may continue downloading, but cannot accumulate
-            # quadratic checkpoint writes. Only committed observations count.
             validators = ctx['dash_committed_validators']
             totals = ctx['dash_committed_totals']
             receipt = ctx.get('dash_receipt')
-            if receipt is not None and not ctx.get('dash_resume_disabled'):
+            if receipt is not None:
                 key, effective, validator, total = receipt
-                if (validator is None or total is None or not 0 < total <= DASH_MAX_RESOURCE_SIZE
-                        or (key not in validators and len(validators) >= 256)
-                        or (effective in totals and totals[effective] != total)):
-                    ctx['dash_resume_disabled'] = True
-                    validators.clear()
-                    totals.clear()
-                else:
-                    validators[key] = validator
-                    totals[effective] = total
-            else:
+            if (receipt is None or validator is None or total is None or not 0 <= total <= DASH_MAX_RESOURCE_SIZE
+                    or (key in validators and validators[key] != validator)
+                    or (key not in validators and len(validators) >= 256)
+                    or (effective in totals and totals[effective] != total)):
                 ctx['dash_resume_disabled'] = True
                 validators.clear()
                 totals.clear()
-            ctx['extra_state'] = {
-                'dash_resume_version': 5,
-                'length': ctx['dash_committed_bytes'],
-                'content_sha256': ctx['dash_content_hash'].hexdigest(),
-                'prefix_sha256': ctx['dash_prefix_hash'].hexdigest(),
-                'validators': validators,
-                'totals': totals,
-                'disabled': bool(ctx.get('dash_resume_disabled')),
-            }
+                ctx['extra_state'] = {'dash_resume_version': 6, 'disabled': True}
+            else:
+                if key not in validators:
+                    self._hash_dash_receipt(ctx['dash_receipts_hash'], key, validator, total)
+                    validators[key] = validator
+                    totals[effective] = total
+                ctx['extra_state'] = {
+                    'dash_resume_version': 6,
+                    'length': ctx['dash_committed_bytes'],
+                    'content_sha256': ctx['dash_content_hash'].hexdigest(),
+                    'prefix_sha256': ctx['dash_prefix_hash'].hexdigest(),
+                    'receipts_sha256': ctx['dash_receipts_hash'].hexdigest(),
+                    'resource_count': len(validators),
+                }
         if self.__do_ytdl_file(ctx) and not (ctx.get('dash_resume_guard') and was_disabled):
             self._write_ytdl_file(ctx)
         if not self.params.get('keep_fragments', False):
             self.try_remove(ctx['fragment_filename_sanitized'])
         del ctx['fragment_filename_sanitized']
 
+    @staticmethod
+    def _hash_dash_receipt(digest, key, validator, total):
+        # Requested URL hash, effective URL hash, strong ETag hash, exact size.
+        # Fixed-width fields bind the first committed observation of each URL.
+        digest.update(bytes.fromhex(key + validator[0] + validator[1]) + total.to_bytes(8, 'big'))
+
     def _verify_dash_prefix(self, ctx, resume_len):
         index = ctx['fragment_index']
         state = ctx.get('extra_state')
         keys = ctx.get('dash_resume_keys')
-        if (ctx.get('ytdl_corrupt') or keys is None or type(index) is not int
-                or not 0 <= index <= len(keys) or not isinstance(state, dict)
-                or type(state.get('dash_resume_version')) is not int
-                or state['dash_resume_version'] != 5 or state.get('disabled') is not False
-                or type(state.get('length')) is not int or state['length'] != (resume_len or 0)
-                or (index == 0) != (not resume_len)):
+        urls = ctx.get('dash_resume_urls')
+        if (ctx.get('ytdl_corrupt') or keys is None or urls is None or ctx.get('dash_resume_has_body')
+                or type(index) is not int or not 0 < index <= len(keys) or not isinstance(state, dict)
+                or state.keys() != {'dash_resume_version', 'length', 'prefix_sha256', 'content_sha256',
+                                    'receipts_sha256', 'resource_count'}
+                or type(state['dash_resume_version']) is not int or state['dash_resume_version'] != 6
+                or type(state['length']) is not int or state['length'] != resume_len
+                or not os.path.isfile(ctx['tmpfilename'])
+                or type(state['resource_count']) is not int or not 0 < state['resource_count'] <= 256
+                or any(not isinstance(state[field], str) or not re.fullmatch('[0-9a-f]{64}', state[field])
+                       for field in ('prefix_sha256', 'content_sha256', 'receipts_sha256'))):
+            return False
+        # HEADs use the same fixed format headers. Only combine identical URLs.
+        completed_urls = dict.fromkeys(urls[:index])
+        if len(completed_urls) > 256 or len({dash_resource_key(url) for url in completed_urls}) != state['resource_count']:
             return False
         prefix = hashlib.sha256()
         for key in keys[:index]:
             prefix.update(key)
-        if prefix.hexdigest() != state.get('prefix_sha256'):
+        if prefix.hexdigest() != state['prefix_sha256']:
             return False
-        # A matching local hash does not establish remote continuity. Require
-        # a strong validator for each completed resource and revalidate it
-        # without downloading media. Otherwise restart conservatively.
-        validators = state.get('validators')
-        totals = state.get('totals')
-        urls = ctx.get('dash_resume_urls')
-        if (not isinstance(validators, dict) or not isinstance(totals, dict)
-                or len(validators) > 256 or len(totals) > 256
-                or urls is None or ctx.get('dash_resume_has_body')
-                or any(type(key) is not str or type(total) is not int or not 0 < total <= DASH_MAX_RESOURCE_SIZE
-                       for key, total in totals.items())):
-            return False
-        # Check receipt eligibility before hashing the aggregate or opening
-        # any connections. Missing evidence cannot justify reuse.
-        completed_urls = dict.fromkeys(urls[:index])
-        for url in completed_urls:
-            expected = validators.get(dash_resource_key(url))
-            if (not isinstance(expected, list) or len(expected) != 2
-                    or not all(type(v) is str for v in expected) or expected[0] not in totals):
-                return False
         content = hashlib.sha256()
         if resume_len:
             try:
@@ -354,6 +366,7 @@ class FragmentFD(FileDownloader):
         if content.hexdigest() != state.get('content_sha256'):
             return False
 
+        receipts_hash = hashlib.sha256()
         verified = {}
         verified_totals = {}
         verified_effective = {}
@@ -363,26 +376,31 @@ class FragmentFD(FileDownloader):
             headers.pop(name, None)
         for url in completed_urls:
             key = dash_resource_key(url)
-            expected = validators[key]
             try:
                 with self.ydl.urlopen(Request(url, headers=headers, method='HEAD')) as response:
                     lengths = response.headers.get_all('Content-Length', [])
-                    if (response.status != 200 or dash_response_validator(response) != expected
+                    expected = dash_response_validator(response)
+                    total = parse_http_size(lengths[0]) if len(lengths) == 1 else None
+                    if (response.status != 200 or expected is None or total is None
                             or response.headers.get('Content-Encoding', 'identity').lower() != 'identity'
                             or len(response.headers.get_all('Content-Encoding', [])) > 1
                             or response.headers.get_all('Transfer-Encoding', [])
-                            or len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdecimal()
-                            or int_or_none(lengths[0]) != totals.get(expected[0])
+                            or (key in verified and verified[key] != expected)
+                            or (expected[0] in verified_totals and verified_totals[expected[0]] != total)
                             or (expected[0] in verified_effective and verified_effective[expected[0]] != expected)):
                         return False
                     verified_effective[expected[0]] = expected
-                    verified_totals[expected[0]] = totals[expected[0]]
+                    verified_totals[expected[0]] = total
             except HTTPError as err:
                 err.close()
                 return False
             except RequestError:
                 return False
-            verified[key] = expected
+            if key not in verified:
+                self._hash_dash_receipt(receipts_hash, key, expected, total)
+                verified[key] = expected
+        if receipts_hash.hexdigest() != state['receipts_sha256']:
+            return False
         ctx['dash_resource_validators'].update(verified)
         ctx['dash_effective_validators'].update(verified_effective)
         ctx['dash_range_totals'].update(verified_totals)
@@ -391,7 +409,7 @@ class FragmentFD(FileDownloader):
         ctx['dash_strict_resources'].update(verified)
         ctx['dash_strict_resources'].update(verified_effective)
         ctx['dash_alias_targets'].update((key, {value[0]}) for key, value in verified.items())
-        ctx.update(dash_prefix_hash=prefix, dash_content_hash=content, dash_committed_bytes=resume_len or 0)
+        ctx.update(dash_receipts_hash=receipts_hash, dash_prefix_hash=prefix, dash_content_hash=content, dash_committed_bytes=resume_len or 0)
         return True
 
     def _prepare_frag_download(self, ctx):
@@ -437,8 +455,9 @@ class FragmentFD(FileDownloader):
             if not eligible or not self._verify_dash_prefix(ctx, resume_len):
                 ctx['fragment_index'] = resume_len = 0
                 open_mode = 'wb'
-                ctx.update(dash_prefix_hash=hashlib.sha256(), dash_content_hash=hashlib.sha256(),
-                           dash_committed_bytes=0, extra_state={})
+                ctx.update(
+                    dash_prefix_hash=hashlib.sha256(), dash_content_hash=hashlib.sha256(),
+                    dash_receipts_hash=hashlib.sha256(), dash_committed_bytes=0, extra_state={'dash_resume_version': 6})
                 ctx.pop('ytdl_corrupt', None)
                 ctx['dash_resource_validators'].clear()
                 ctx['dash_effective_validators'].clear()
@@ -450,7 +469,7 @@ class FragmentFD(FileDownloader):
                 ctx['dash_conflicting_resources'].clear()
             if not eligible:
                 ctx['dash_resume_disabled'] = True
-                ctx['extra_state'] = {'dash_resume_version': 5, 'disabled': True}
+                ctx['extra_state'] = {'dash_resume_version': 6, 'disabled': True}
             if journal:
                 self._write_ytdl_file(ctx)
         elif self.__do_ytdl_file(ctx):
