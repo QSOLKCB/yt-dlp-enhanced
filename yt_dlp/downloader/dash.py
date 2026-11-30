@@ -81,7 +81,8 @@ class DashSegmentsFD(FragmentFD):
             return self.download_and_append_fragments_multiple(*args, is_fatal=lambda _: guarded)
         finally:
             primary = sys.exception()
-            for ctx, *_ in args:
+            for entry in args:
+                ctx = entry[0]
                 stream = ctx.get('dest_stream')
                 if stream is not None and ctx.get('tmpfilename') != '-' and not stream.closed:
                     try:
