@@ -51,8 +51,10 @@ class TestHTTPResponseCleanup(unittest.TestCase):
                 self.assertFalse(path.exists())
 
 
+@pytest.mark.parametrize('handler', ['Requests'], indirect=True)
 def test_requests_adapter_read_and_close_failure():
-    adapter = pytest.importorskip('yt_dlp.networking._requests')
+    from yt_dlp.networking import _requests as adapter
+
     native = adapter.requests.Response()
     native.raw = Mock(closed=False, headers={})
     native.raw.close.side_effect = [OSError('close failed'), None]
@@ -67,8 +69,10 @@ def test_requests_adapter_read_and_close_failure():
     response.close()
 
 
+@pytest.mark.parametrize('handler', ['CurlCFFI'], indirect=True)
 def test_curl_adapter_read_and_close_failure():
-    adapter = pytest.importorskip('yt_dlp.networking._curlcffi')
+    from yt_dlp.networking import _curlcffi as adapter
+
     native = adapter.curl_cffi.requests.Response()
     primary = adapter.curl_cffi.requests.errors.RequestsError('read failed', code=adapter.CurlECode.RECV_ERROR)
 
@@ -87,8 +91,10 @@ def test_curl_adapter_read_and_close_failure():
     assert response.fp.closed
 
 
+@pytest.mark.parametrize('handler', ['Requests'], indirect=True)
 def test_requests_unrepresentable_redirect_and_close_failure():
-    adapter = pytest.importorskip('yt_dlp.networking._requests')
+    from yt_dlp.networking import _requests as adapter
+
     native = adapter.requests.Response()
     native.status_code = 302
     native.headers['Location'] = '/item?'
@@ -99,8 +105,10 @@ def test_requests_unrepresentable_redirect_and_close_failure():
     assert 'OSError' in caught.value.__notes__[0]
 
 
+@pytest.mark.parametrize('handler', ['CurlCFFI'], indirect=True)
 def test_curl_unrepresentable_redirect_and_close_failure(monkeypatch):
-    adapter = pytest.importorskip('yt_dlp.networking._curlcffi')
+    from yt_dlp.networking import _curlcffi as adapter
+
     native = adapter.curl_cffi.requests.Response()
     native.status_code = 200
     native.unverified_query_redirect = True
