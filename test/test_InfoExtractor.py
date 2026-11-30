@@ -1342,6 +1342,20 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
         with self.assertRaises(ExtractorError):
             self.ie._parse_mpd_formats(empty)
 
+    def test_mpd_document_directory(self):
+        doc = xml.etree.ElementTree.fromstring(
+            '<MPD><Period><AdaptationSet mimeType="video/mp4"><Representation id="v">'
+            '<SegmentList><SegmentURL media="clip.bin" mediaRange="0-0"/></SegmentList>'
+            '</Representation></AdaptationSet></Period></MPD>')
+        for directory in ('https://example.com/d//', 'https://example.com/d///'):
+            for supplied_base in (None, directory):
+                with self.subTest(directory=directory, supplied_base=supplied_base):
+                    fmt, = self.ie._parse_mpd_formats(
+                        doc, mpd_url=directory + 'index.mpd', mpd_base_url=supplied_base)
+                    self.assertEqual(fmt['fragments'], [{
+                        'url': directory + 'clip.bin', 'byte_range': {'start': 0, 'end': 1},
+                    }])
+
     def test_mpd_ranged_period_continuity(self):
         def representation(rep_id, bounds, base):
             return (f'<Representation id="{rep_id}"><BaseURL>{base}</BaseURL><SegmentList>'

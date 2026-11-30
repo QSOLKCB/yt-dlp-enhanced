@@ -145,6 +145,7 @@ from yt_dlp.utils.networking import (
     escape_rfc3986,
     normalize_url,
     remove_dot_segments,
+    resolve_url_reference,
 )
 
 
@@ -1099,6 +1100,19 @@ class TestUtil(unittest.TestCase):
         self.assertEqual(normalize_url('http://www.example.com/../a/b/../c/./d.html'), 'http://www.example.com/a/c/d.html')
         self.assertEqual(normalize_url('file:///..//dir/media/video.mp4'), 'file:///dir/media/video.mp4')
         self.assertEqual(normalize_url('file:////server/share/dir/../video.mp4'), 'file:////server/share/video.mp4')
+
+    def test_resolve_url_reference(self):
+        base = 'https://example.org/d//index?sig=a%2Fb'
+        for ref, expected in (
+                ('clip', '/d//clip'), ('p///clip?sig=%2F', '/d//p///clip?sig=%2F'),
+                ('./x/../clip', '/d//clip'), ('../clip', '/d/clip'),
+                ('/f//clip?', '/f//clip?'), ('?new', '/d//index?new'),
+                ('?', '/d//index?'), ('#t', '/d//index?sig=a%2Fb#t'),
+                ('.//x', '/d///x')):
+            with self.subTest(ref=ref):
+                self.assertEqual(resolve_url_reference(base, ref), 'https://example.org' + expected)
+        self.assertEqual(resolve_url_reference(base, '//other.test/a//b'), 'https://other.test/a//b')
+        self.assertEqual(resolve_url_reference(base, 'https://other.test/p/../a'), 'https://other.test/a')
 
     def test_remove_dot_segments(self):
         self.assertEqual(remove_dot_segments('/a/b/c/./../../g'), '/a/g')

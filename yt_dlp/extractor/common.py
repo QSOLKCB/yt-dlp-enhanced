@@ -97,7 +97,8 @@ from ..utils import (
     xpath_text,
     xpath_with_ns,
 )
-from ..utils._utils import _request_dump_filename, preserve_empty_query
+from ..utils._utils import _request_dump_filename
+from ..utils.networking import resolve_url_reference
 from ..utils.jslib import devalue
 
 
@@ -2847,10 +2848,7 @@ class InfoExtractor:
             return []
 
         # We could have been redirected to a new url when we retrieved our mpd file.
-        mpd_url = urlh.url
-        mpd_base_url = base_url(mpd_url)
-
-        return self._parse_mpd_periods(mpd_doc, mpd_id, mpd_base_url, mpd_url)
+        return self._parse_mpd_periods(mpd_doc, mpd_id, mpd_url=urlh.url)
 
     def _parse_mpd_formats(self, *args, **kwargs):
         fmts, subs = self._parse_mpd_formats_and_subtitles(*args, **kwargs)
@@ -3200,19 +3198,6 @@ class InfoExtractor:
             parsed = parse_duration(value)
             return Fraction(str(parsed)) if parsed is not None else None
 
-        def resolve_reference(base, reference):
-            # urllib.urljoin retains the inherited query for a bare "?",
-            # although an explicitly empty query replaces it (RFC 3986).
-            reference = reference.strip()
-            parsed = urllib.parse.urlsplit(reference)
-            base_parts = urllib.parse.urlsplit(base)
-            # urljoin filters empty segments in relative paths. Merge the
-            # path first so interior empty segments remain significant.
-            if (not parsed.scheme and not parsed.netloc and not parsed.path.startswith('/')
-                    and parsed.path and ('//' in parsed.path or '//' in base_parts.path) and base_parts.netloc):
-                reference = base_parts.path.rpartition('/')[0] + '/' + reference
-            return preserve_empty_query(urllib.parse.urljoin(base, reference), reference, base)
-
         def inherited_base(parent, element):
             reference = (element.findtext(_add_ns('BaseURL')) or '').strip()
             if not reference:
@@ -3220,7 +3205,7 @@ class InfoExtractor:
             base, explicit = parent
             if not explicit and reference.startswith(('?', '#')) and mpd_url:
                 base = mpd_url
-            return resolve_reference(base, reference), True
+            return resolve_url_reference(base, reference), True
 
         def media_properties(element):
             descriptors = collections.defaultdict(set)
@@ -3229,7 +3214,12 @@ class InfoExtractor:
                     descriptors[tag, node.get('schemeIdUri')].add(node.get('value'))
             return {key: frozenset(values) for key, values in descriptors.items()}
 
-        manifest_base = inherited_base((f'{mpd_base_url.rstrip("/")}/' if mpd_base_url else '', False), mpd_doc)
+        if mpd_base_url:
+            if not mpd_base_url.endswith('/'):
+                mpd_base_url += '/'
+        else:
+            mpd_base_url = resolve_url_reference(mpd_url, '.') if mpd_url else ''
+        manifest_base = inherited_base((mpd_base_url, False), mpd_doc)
         mpd_duration = exact_duration(mpd_doc.get('mediaPresentationDuration'))
         stream_numbers = collections.defaultdict(int)
         periods = mpd_doc.findall(_add_ns('Period'))
@@ -3464,10 +3454,10 @@ class InfoExtractor:
                     def make_fragment(location, byte_range, implicit_url=implicit_url, base_url=base_url):
                         location = location.strip() or implicit_url
                         if location.startswith(('?', '#')):
-                            location = resolve_reference(implicit_url, location)
-                        elif ('//' in urllib.parse.urlsplit(location).path
+                            location = resolve_url_reference(implicit_url, location)
+                        elif (location.startswith('//') or '//' in urllib.parse.urlsplit(location).path
                               or '//' in urllib.parse.urlsplit(base_url).path):
-                            location = resolve_reference(base_url, location)
+                            location = resolve_url_reference(base_url, location)
                         fragment = {location_key(location): location}
                         if byte_range is not None:
                             fragment['byte_range'] = byte_range

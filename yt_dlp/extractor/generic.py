@@ -36,7 +36,6 @@ from ..utils import (
     unescapeHTML,
     unified_timestamp,
     unsmuggle_url,
-    update_url,
     update_url_query,
     url_or_none,
     urlhandle_detect_ext,
@@ -945,10 +944,7 @@ class GenericIE(InfoExtractor):
                     video_id)
             elif re.match(r'(?i)^(?:{[^}]+})?MPD$', doc.tag):
                 info_dict['formats'], info_dict['subtitles'] = self._parse_mpd_formats_and_subtitles(
-                    doc,
-                    # Do not use yt_dlp.utils.base_url here since it will raise on file:// URLs
-                    mpd_base_url=update_url(new_url, query=None, fragment=None).rpartition('/')[0],
-                    mpd_url=url)
+                    doc, mpd_url=new_url)
                 info_dict['live_status'] = 'is_live' if doc.get('type') == 'dynamic' else None
                 self._extra_manifest_info(info_dict, url)
                 self.report_detected('DASH manifest')
