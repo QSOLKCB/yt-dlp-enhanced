@@ -1,9 +1,11 @@
 import os
 import random
+import sys
 import time
 
 from .common import FileDownloader
 from ..networking import Request
+from ..networking._helper import close_http_resource
 from ..networking.exceptions import (
     CertificateVerifyError,
     HTTPError,
@@ -38,6 +40,7 @@ class HttpFD(FileDownloader):
         ctx.filename = filename
         ctx.tmpfilename = self.temp_name(filename)
         ctx.stream = None
+        ctx.data = None
 
         # Disable compression
         headers = HTTPHeaderDict({'Accept-Encoding': 'identity'}, info_dict.get('http_headers'))
@@ -146,6 +149,7 @@ class HttpFD(FileDownloader):
                     ctx.open_mode = 'wb'
                 ctx.data_len = ctx.content_len = int_or_none(ctx.data.headers.get('Content-length', None))
             except HTTPError as err:
+                close_http_resource(err, err)
                 if err.status == 416:
                     # Unable to resume (requested range not satisfiable)
                     try:
@@ -153,8 +157,9 @@ class HttpFD(FileDownloader):
                         ctx.data = self.ydl.urlopen(
                             Request(url, request_data, headers))
                         content_length = ctx.data.headers['Content-Length']
-                    except HTTPError as err:
-                        if err.status < 500 or err.status >= 600:
+                    except HTTPError as fallback_err:
+                        close_http_resource(fallback_err, fallback_err)
+                        if fallback_err.status < 500 or fallback_err.status >= 600:
                             raise
                     else:
                         # Examine the reported length
@@ -167,6 +172,7 @@ class HttpFD(FileDownloader):
                             # I decided to implement a suggested change and consider the file
                             # completely downloaded if the file size differs less than 100 bytes from
                             # the one in the hard drive.
+                            close_response()
                             self.report_file_already_downloaded(ctx.filename)
                             self.try_rename(ctx.tmpfilename, ctx.filename)
                             self._hook_progress({
@@ -191,11 +197,15 @@ class HttpFD(FileDownloader):
             except TransportError as err:
                 raise RetryDownload(err)
 
-        def close_stream():
-            if ctx.stream is not None:
-                if ctx.tmpfilename != '-':
-                    ctx.stream.close()
-                ctx.stream = None
+        def close_stream(primary=None):
+            stream, ctx.stream = ctx.stream, None
+            if stream is not None and ctx.tmpfilename != '-':
+                close_http_resource(stream, primary)
+
+        def close_response(primary=None):
+            if ctx.data is not None and not ctx.response_closed:
+                ctx.response_closed = True
+                close_http_resource(ctx.data, primary)
 
         def download():
             data_len = ctx.data.headers.get('Content-length')
@@ -235,7 +245,7 @@ class HttpFD(FileDownloader):
             before = start  # start measuring
 
             def retry(e):
-                close_stream()
+                close_stream(e)
                 if ctx.tmpfilename == '-':
                     ctx.resume_len = byte_counter
                 else:
@@ -333,13 +343,13 @@ class HttpFD(FileDownloader):
                 ctx.resume_len = byte_counter
                 raise NextFragment
 
-            if ctx.tmpfilename != '-':
-                ctx.stream.close()
-
             if data_len is not None and byte_counter != data_len:
                 err = ContentTooShortError(byte_counter, int(data_len))
                 retry(err)
 
+            # Finish all owned resources before publishing or reporting success.
+            close_stream()
+            close_response()
             self.try_rename(ctx.tmpfilename, ctx.filename)
 
             # Update file modification time
@@ -358,19 +368,32 @@ class HttpFD(FileDownloader):
             return True
 
         for retry in RetryManager(self.params.get('retries'), self.report_retry):
+            ctx.response_closed = False
             try:
                 establish_connection()
-                return download()
+                result = download()
+                if not result:
+                    close_stream()
+                return result
             except RetryDownload as err:
+                close_stream(err.source_error)
                 retry.error = err.source_error
                 continue
             except NextFragment:
+                try:
+                    close_response()
+                except BaseException as err:
+                    close_stream(err)
+                    raise
                 retry.error = None
                 retry.attempt -= 1
                 continue
             except SucceedDownload:
                 return True
-            except:  # noqa: E722
-                close_stream()
+            except BaseException as err:
+                close_stream(err)
                 raise
+            finally:
+                close_response(sys.exception() or retry.error)
+                ctx.data = None
         return False
