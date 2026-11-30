@@ -19,6 +19,7 @@ import types
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree
+from fractions import Fraction
 
 from ..compat import compat_expanduser, urllib_req_to_req
 from ..cookies import LenientSimpleCookie
@@ -2867,36 +2868,57 @@ class InfoExtractor:
         by concatenate streams with similar formats.
         """
         formats, subtitles = {}, {}
+        periods = list(periods)
+        # Decide whether a metadata group is ambiguous across the entire
+        # manifest, not separately in each period. A transient alternative
+        # must not change the key of an already connected representation.
+        ranged = any('byte_range' in fragment for period in periods
+                     for f in period['formats'] for fragment in f.get('fragments', []))
+
+        def metadata_key(f):
+            exclude = {'format_id', 'fragments', 'manifest_stream_number', 'is_dash_periods'}
+            if ranged and f.get('protocol') == 'http_dash_segments' and 'fragments' in f:
+                exclude.add('fragment_base_url')
+            return tuple((k, v) for k, v in f.items() if k not in exclude)
+
+        groups_by_period = []
+        ambiguous = set()
         for period in periods:
-            # Equal metadata within one period denotes alternatives, not
-            # successive pieces of a single stream. Use representation IDs
-            # for ambiguous groups rather than combining their fragments.
             groups = collections.defaultdict(list)
             for f in period['formats']:
-                assert 'is_dash_periods' not in f, 'format already processed'
-                f['is_dash_periods'] = True
-                format_key = tuple(v for k, v in f.items() if k not in (
-                    ('format_id', 'fragments', 'manifest_stream_number')))
-                groups[format_key].append(f)
+                groups[metadata_key(f)].append(f)
+            ambiguous.update(key for key, group in groups.items() if len(group) > 1)
+            groups_by_period.append(groups)
+
+        def absolute_fragments(f):
+            return [({**{k: v for k, v in fragment.items() if k != 'path'},
+                      'url': urljoin(f.get('fragment_base_url'), fragment['path'])}
+                     if not fragment.get('url') else fragment)
+                    for fragment in f['fragments']]
+
+        for period_idx, (period, groups) in enumerate(zip(periods, groups_by_period, strict=True)):
             for format_key, group in groups.items():
-                if len(group) == 1:
-                    f = group[0]
-                    key = (format_key, None)
+                ids = collections.Counter(f.get('format_id') for f in group)
+                for occurrence, f in enumerate(group):
+                    assert 'is_dash_periods' not in f, 'format already processed'
+                    f['is_dash_periods'] = True
+                    if format_key not in ambiguous:
+                        key = (format_key, None)
+                    elif f.get('format_id') and ids[f['format_id']] == 1:
+                        key = (format_key, f['format_id'])
+                    else:
+                        # Duplicate or missing identifiers cannot safely pair
+                        # ambiguous alternatives across periods.
+                        key = (format_key, period_idx, occurrence)
                     if key not in formats:
                         formats[key] = f
                     elif 'fragments' in f:
-                        formats[key].setdefault('fragments', []).extend(f['fragments'])
-                    continue
-                occurrences = collections.Counter()
-                for f in group:
-                    format_id = f.get('format_id')
-                    occurrence = occurrences[format_id]
-                    occurrences[format_id] += 1
-                    key = (format_key, (format_id, occurrence))
-                    if key not in formats:
-                        formats[key] = f
-                    elif 'fragments' in f:
-                        formats[key].setdefault('fragments', []).extend(f['fragments'])
+                        previous = formats[key]
+                        if previous.get('fragment_base_url') != f.get('fragment_base_url'):
+                            previous['fragments'] = absolute_fragments(previous)
+                            previous['fragments'].extend(absolute_fragments(f))
+                        else:
+                            previous.setdefault('fragments', []).extend(f['fragments'])
 
             if subtitles and period['subtitles']:
                 self.report_warning(bug_reports_message(
@@ -2931,6 +2953,13 @@ class InfoExtractor:
 
         def extract_multisegment_info(element, ms_parent_info):
             ms_info = ms_parent_info.copy()
+            segment_list = element.find(_add_ns('SegmentList'))
+            segment_template = element.find(_add_ns('SegmentTemplate'))
+            mode = 'list' if segment_list is not None else 'template' if segment_template is not None else None
+            if mode is not None and mode != ms_info.get('mode'):
+                # An addressing-method change must not inherit a competing
+                # list, template, timeline or initialization descriptor.
+                ms_info = {'start_number': 1, 'timescale': 1, 'mode': mode}
 
             # As per [1, 5.3.9.2.2] SegmentList and SegmentTemplate share some
             # common attributes and elements.  We will only extract relevant
@@ -2946,7 +2975,7 @@ class InfoExtractor:
                             r = int(s.get('r', 0))
                             ms_info['total_number'] += 1 + r
                             ms_info['s'].append({
-                                't': int(s.get('t', 0)),
+                                't': int(s.get('t')) if s.get('t') is not None else None,
                                 # @d is mandatory (see [1, 5.3.9.6.2, Table 17, page 60])
                                 'd': int(s.attrib['d']),
                                 'r': r,
@@ -2957,6 +2986,11 @@ class InfoExtractor:
                 timescale = source.get('timescale')
                 if timescale:
                     ms_info['timescale'] = int(timescale)
+                if ms_info['timescale'] <= 0:
+                    raise ValueError('Invalid DASH timescale')
+                presentation_offset = source.get('presentationTimeOffset')
+                if presentation_offset is not None:
+                    ms_info['presentation_offset'] = int(presentation_offset)
                 segment_duration = source.get('duration')
                 if segment_duration:
                     ms_info['segment_duration'] = float(segment_duration)
@@ -2968,38 +3002,55 @@ class InfoExtractor:
                     ms_info['initialization_range'] = initialization.get('range')
                     ms_info.pop('initialization', None)
 
-            segment_list = element.find(_add_ns('SegmentList'))
-            if segment_list is not None:
-                extract_common(segment_list)
-                extract_Initialization(segment_list)
-                segment_urls_e = segment_list.findall(_add_ns('SegmentURL'))
-                if segment_urls_e:
-                    ms_info['segment_urls'] = [
-                        (segment.get('media'), segment.get('mediaRange')) for segment in segment_urls_e]
-            else:
-                segment_template = element.find(_add_ns('SegmentTemplate'))
-                if segment_template is not None:
-                    extract_common(segment_template)
-                    media = segment_template.get('media')
-                    if media:
-                        ms_info['media'] = media
-                    initialization = segment_template.get('initialization')
-                    if initialization:
-                        ms_info['initialization'] = initialization
-                        ms_info.pop('initialization_range', None)
-                    else:
-                        extract_Initialization(segment_template)
+            try:
+                if segment_list is not None:
+                    extract_common(segment_list)
+                    extract_Initialization(segment_list)
+                    segment_urls_e = segment_list.findall(_add_ns('SegmentURL'))
+                    if segment_urls_e:
+                        ms_info['segment_urls'] = [
+                            (segment.get('media'), segment.get('mediaRange')) for segment in segment_urls_e]
+                else:
+                    if segment_template is not None:
+                        extract_common(segment_template)
+                        media = segment_template.get('media')
+                        if media:
+                            ms_info['media'] = media
+                        initialization = segment_template.get('initialization')
+                        if initialization:
+                            ms_info['initialization'] = initialization
+                            ms_info.pop('initialization_range', None)
+                        else:
+                            extract_Initialization(segment_template)
+            except (KeyError, ValueError, OverflowError):
+                ms_info['invalid'] = True
             return ms_info
 
-        mpd_duration = parse_duration(mpd_doc.get('mediaPresentationDuration'))
+        def exact_duration(value):
+            parsed = parse_duration(value)
+            return Fraction(str(parsed)) if parsed is not None else None
+
+        mpd_duration = exact_duration(mpd_doc.get('mediaPresentationDuration'))
         stream_numbers = collections.defaultdict(int)
-        for period_idx, period in enumerate(mpd_doc.findall(_add_ns('Period'))):
+        periods = mpd_doc.findall(_add_ns('Period'))
+        previous_end = Fraction(0)
+        for period_idx, period in enumerate(periods):
             period_entry = {
                 'id': period.get('id', f'period-{period_idx}'),
                 'formats': [],
                 'subtitles': collections.defaultdict(list),
             }
-            period_duration = parse_duration(period.get('duration')) or mpd_duration
+            start = exact_duration(period.get('start'))
+            if start is None:
+                start = previous_end
+            duration = exact_duration(period.get('duration'))
+            if duration is None and start is not None:
+                following = (exact_duration(periods[period_idx + 1].get('start'))
+                             if period_idx + 1 < len(periods) else mpd_duration)
+                if following is not None:
+                    duration = following - start
+            previous_end = start + duration if start is not None and duration is not None else None
+            period_duration = float(duration) if duration is not None else None
             period_ms_info = extract_multisegment_info(period, {
                 'start_number': 1,
                 'timescale': 1,
@@ -3040,10 +3091,15 @@ class InfoExtractor:
                     # An absolute path or URL replaces, rather than appends to,
                     # its parent's path.
                     base_url = f'{mpd_base_url.rstrip("/")}/' if mpd_base_url else ''
+                    explicit_base = False
                     for element in (mpd_doc, period, adaptation_set, representation):
                         base_url_e = element.find(_add_ns('BaseURL'))
-                        if base_url_e is not None and base_url_e.text is not None:
-                            base_url = urllib.parse.urljoin(base_url, base_url_e.text)
+                        if base_url_e is not None and base_url_e.text:
+                            reference = base_url_e.text
+                            if not explicit_base and reference.startswith(('?', '#')) and mpd_url:
+                                base_url = mpd_url
+                            base_url = urllib.parse.urljoin(base_url, reference)
+                            explicit_base = True
                     representation_id = representation_attrib.get('id')
                     lang = representation_attrib.get('lang')
                     url_el = representation.find(_add_ns('BaseURL'))
@@ -3098,6 +3154,9 @@ class InfoExtractor:
                     if is_drm_protected(adaptation_set) or is_drm_protected(representation):
                         f['has_drm'] = True
                     representation_ms_info = extract_multisegment_info(representation, adaption_set_ms_info)
+                    if representation_ms_info.get('invalid'):
+                        self.report_warning(f'Ignoring DASH representation {format_id} with malformed segment metadata')
+                        continue
 
                     def prepare_template(template_name, identifiers):
                         def replace(m):
@@ -3151,6 +3210,8 @@ class InfoExtractor:
                         continue
 
                     def make_fragment(location, byte_range):
+                        if not explicit_base and mpd_url and location.startswith(('?', '#')):
+                            location = urllib.parse.urljoin(mpd_url, location)
                         fragment = {location_key(location): location}
                         if byte_range is not None:
                             fragment['byte_range'] = byte_range
@@ -3197,7 +3258,8 @@ class InfoExtractor:
                                 })
 
                             for s in representation_ms_info['s']:
-                                segment_time = s.get('t') or segment_time
+                                if s['t'] is not None:
+                                    segment_time = s['t']
                                 segment_d = s['d']
                                 add_segment_url()
                                 segment_number += 1
@@ -3217,16 +3279,18 @@ class InfoExtractor:
                         segment_time = 0
                         invalid_timeline = False
                         for idx, s in enumerate(timeline):
-                            segment_time = s.get('t') or segment_time
-                            duration = float_or_none(s['d'], timescale)
+                            if s['t'] is not None:
+                                segment_time = s['t']
+                            segment_duration = float_or_none(s['d'], timescale)
                             repeat = s.get('r', 0)
                             remaining = len(segment_urls) - segment_index
-                            if repeat == -1 and s['d'] > 0:
+                            if repeat < 0 and s['d'] > 0:
                                 if idx + 1 < len(timeline):
                                     boundary = timeline[idx + 1].get('t')
-                                    count = math.ceil((boundary - segment_time) / s['d']) if boundary else -1
-                                elif period_duration is not None and timescale:
-                                    count = math.ceil((period_duration * timescale - segment_time) / s['d'])
+                                    count = math.ceil(Fraction(boundary - segment_time, s['d'])) if boundary is not None else -1
+                                elif duration is not None and timescale:
+                                    end = duration * timescale + representation_ms_info.get('presentation_offset', 0)
+                                    count = math.ceil((end - segment_time) / s['d'])
                                 else:
                                     # The finite SegmentURL list bounds a final open repeat.
                                     count = remaining
@@ -3239,7 +3303,7 @@ class InfoExtractor:
                                 segment_uri, byte_range = segment_urls[segment_index]
                                 fragments.append({
                                     **make_fragment(segment_uri, byte_range),
-                                    'duration': duration,
+                                    'duration': segment_duration,
                                 })
                                 segment_index += 1
                             segment_time += count * s['d']
@@ -3282,10 +3346,8 @@ class InfoExtractor:
                         if f['protocol'] == 'mhtml' and any('byte_range' in frag for frag in f['fragments']):
                             self.report_warning(f'Ignoring ranged DASH storyboard {format_id}: byte ranges are unsupported by MHTML')
                             continue
-                        if not period_duration:
-                            period_duration = try_get(
-                                representation_ms_info,
-                                lambda r: sum(frag['duration'] for frag in r['fragments']), float)
+                        # Do not use one representation's duration to bound
+                        # another representation's finite timeline.
                     else:
                         # Assuming direct URL to unfragmented media.
                         f['url'] = base_url

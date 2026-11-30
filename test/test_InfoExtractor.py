@@ -1150,6 +1150,42 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
             self.assertEqual([fragment['byte_range'] for fragment in f['fragments']],
                              [{'start': start, 'end': start + 1} for start in starts])
 
+    def test_mpd_ranged_period_continuity(self):
+        def representation(rep_id, bounds, base):
+            return (f'<Representation id="{rep_id}"><BaseURL>{base}</BaseURL><SegmentList>'
+                    f'<SegmentURL mediaRange="{bounds}"/></SegmentList></Representation>')
+
+        periods = (
+            representation('a', '0-0', 'one/pack.mp4'),
+            representation('a', '2-2', 'two/pack.mp4') + representation('b', '3-3', 'two/pack.mp4'),
+            representation('a', '4-4', 'three/pack.mp4'),
+        )
+        doc = xml.etree.ElementTree.fromstring(
+            '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011">'
+            + ''.join(f'<Period><AdaptationSet mimeType="audio/mp4" codecs="mp4a.40.2">{p}</AdaptationSet></Period>'
+                      for p in periods) + '</MPD>')
+        formats, _ = self.ie._parse_mpd_formats_and_subtitles(
+            doc, mpd_url='https://example.com/manifest.mpd', mpd_base_url='https://example.com/')
+        self.assertEqual([f['format_id'] for f in formats], ['a', 'b'])
+        self.assertEqual([fragment['byte_range']['start'] for fragment in formats[0]['fragments']], [0, 2, 4])
+        self.assertEqual([fragment['url'] for fragment in formats[0]['fragments']],
+                         [f'https://example.com/{part}/pack.mp4' for part in ('one', 'two', 'three')])
+
+    def test_mpd_query_only_base_and_period_boundary(self):
+        doc = xml.etree.ElementTree.fromstring(
+            '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" mediaPresentationDuration="PT3S">'
+            '<BaseURL>?media=1</BaseURL><Period start="PT0S"><AdaptationSet mimeType="audio/mp4">'
+            '<Representation id="a"><SegmentList><SegmentTimeline><S d="1" r="-1"/></SegmentTimeline>'
+            '<SegmentURL mediaRange="0-0"/><SegmentURL mediaRange="1-1"/>'
+            '</SegmentList></Representation></AdaptationSet></Period>'
+            '<Period start="PT2S"><AdaptationSet mimeType="audio/mp4"><Representation id="a">'
+            '<SegmentList><SegmentURL mediaRange="2-2"/></SegmentList></Representation></AdaptationSet></Period></MPD>')
+        formats, _ = self.ie._parse_mpd_formats_and_subtitles(
+            doc, mpd_url='https://example.com/show/index.mpd', mpd_base_url='https://example.com/show/')
+        self.assertEqual(len(formats), 1)
+        self.assertEqual([f['byte_range']['start'] for f in formats[0]['fragments']], [0, 1, 2])
+        self.assertEqual([f['url'] for f in formats[0]['fragments']], ['https://example.com/show/index.mpd?media=1'] * 3)
+
     def test_mpd_inconsistent_timeline_preserves_sibling(self):
         doc = xml.etree.ElementTree.fromstring(
             '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011"><Period>'
