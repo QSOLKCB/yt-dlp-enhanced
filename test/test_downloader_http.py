@@ -22,7 +22,7 @@ from test.helper import http_server_port, try_rm
 from yt_dlp import YoutubeDL
 from yt_dlp.downloader import get_suitable_downloader
 from yt_dlp.downloader.dash import DashSegmentsFD
-from yt_dlp.downloader.http import DASH_EXTENT_CONFLICT, DASH_MAX_RESOURCE_SIZE, HttpFD, dash_merge_extent, parse_http_size
+from yt_dlp.downloader.http import DASH_EXTENT_CONFLICT, DASH_MAX_RESOURCE_SIZE, HttpFD, dash_merge_extent, dash_resource_key, parse_http_size
 from yt_dlp.extractor.common import InfoExtractor
 from yt_dlp.utils import DownloadError, ExtractorError
 from yt_dlp.utils._utils import _YDLLogger as FakeLogger
@@ -78,6 +78,12 @@ class HTTPTestRequestHandler(http.server.BaseHTTPRequestHandler):
 
 
 class TestHTTPResourceExtent(unittest.TestCase):
+    def test_resource_identity_ignores_only_the_fragment(self):
+        url = 'https://fixture.invalid/item'
+        self.assertNotEqual(dash_resource_key(url), dash_resource_key(url + '?'))
+        for suffix in ('', '?', '?x=%2F&&q'):
+            self.assertEqual(dash_resource_key(url + suffix), dash_resource_key(url + suffix + '#part'))
+
     def test_wire_decimal(self):
         for value in (0, 1, 17, DASH_MAX_RESOURCE_SIZE):
             self.assertEqual(parse_http_size('0' * 64 + str(value)), value)

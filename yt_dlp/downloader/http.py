@@ -4,7 +4,6 @@ import random
 import re
 import sys
 import time
-import urllib.parse
 
 from .common import FileDownloader
 from ..networking import Request
@@ -71,7 +70,7 @@ def dash_merge_extent(previous, total, lower):
 
 
 def dash_resource_key(url):
-    return hashlib.sha256(urllib.parse.urldefrag(url)[0].encode()).hexdigest()
+    return hashlib.sha256(url.partition('#')[0].encode()).hexdigest()
 
 
 def dash_response_validator(response):
