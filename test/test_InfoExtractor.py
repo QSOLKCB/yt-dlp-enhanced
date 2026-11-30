@@ -1202,6 +1202,23 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
             self.assertEqual([[f['byte_range']['start'] for f in fmt['fragments']] for fmt in formats],
                              [[0], [1], [2], [3]])
 
+    def test_mpd_distinct_adaptation_lanes(self):
+        def adaptation(view, adaptation_id, start, connect=''):
+            return (f'<AdaptationSet id="{adaptation_id}" mimeType="video/mp4"><Label>{view}</Label>'
+                    f'{connect}<BaseURL>{view}/</BaseURL><Representation id="v"><SegmentList>'
+                    f'<SegmentURL media="pack.mp4" mediaRange="{start}-{start}"/>'
+                    '</SegmentList></Representation></AdaptationSet>')
+
+        doc = xml.etree.ElementTree.fromstring(
+            '<MPD><Period id="p0">' + adaptation('left', 1, 0)
+            + '</Period><Period id="p1">' + adaptation('right', 2, 1)
+            + '</Period><Period id="p2">' + adaptation(
+                'left', 1, 2, '<SupplementalProperty schemeIdUri="urn:mpeg:dash:period-connectivity:2015" value="p0"/>')
+            + '</Period></MPD>')
+        formats, _ = self.ie._parse_mpd_formats_and_subtitles(
+            doc, mpd_url='https://example.com/manifest.mpd', mpd_base_url='https://example.com/')
+        self.assertEqual([[f['byte_range']['start'] for f in fmt['fragments']] for fmt in formats], [[0, 2], [1]])
+
     def test_mpd_exact_decimal_and_query_resolution(self):
         doc = xml.etree.ElementTree.fromstring(
             '<MPD><BaseURL>  ?old=1  </BaseURL><Period duration="PT1.14S">'

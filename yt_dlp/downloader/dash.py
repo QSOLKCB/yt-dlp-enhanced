@@ -91,6 +91,8 @@ class DashSegmentsFD(FragmentFD):
                 # Register ownership before preparation can open a stream.
                 args.append([ctx, None, fmt])
                 self._prepare_frag_download(ctx)
+                if resolved is not None and ctx['fragment_index'] == 0 and not ctx['live']:
+                    ctx['dash_cover'] = self._cover_plan(fmt, resolved)
                 self._start_frag_download(ctx, fmt)
             ctx['start'] = real_start
 
@@ -107,6 +109,23 @@ class DashSegmentsFD(FragmentFD):
             args[-1][1] = fragments_to_download
 
         return self.download_and_append_fragments_multiple(*args, is_fatal=lambda idx: idx == 0)
+
+    @staticmethod
+    def _cover_plan(fmt, fragments):
+        # Only one finite, consistently addressed resource, with an explicit
+        # bound on additional transfer and memory. Probe the normal range
+        # first: strong-tagged servers retain their exact-range path.
+        if (len(fragments) < 2 or fmt.get('request_data') is not None
+                or any('byte_range' not in f or f['url'] != fragments[0]['url'] for f in fragments)):
+            return None
+        ranges = [f['byte_range'] for f in fragments]
+        start = min(r['start'] for r in ranges)
+        end = max(r['end'] for r in ranges)
+        span = end - start
+        requested = sum(r['end'] - r['start'] for r in ranges)
+        if span > 1024 * 1024 or span > 2 * requested:
+            return None
+        return {'start': start, 'end': end, 'lock': threading.Lock(), 'mode': None}
 
     @staticmethod
     def _resume_keys(fmt, fragments):

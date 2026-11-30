@@ -5,6 +5,7 @@ import json
 import math
 import os
 import struct
+import tempfile
 import time
 
 from .common import FileDownloader
@@ -12,7 +13,7 @@ from .http import HttpFD, dash_resource_key, dash_response_validator
 from ..aes import aes_cbc_decrypt_bytes, unpad_pkcs7
 from ..networking import Request
 from ..networking.exceptions import HTTPError, IncompleteRead, RequestError
-from ..utils import DownloadError, RetryManager, int_or_none, traverse_obj
+from ..utils import DownloadError, RetryManager, int_or_none, parse_http_range, traverse_obj
 from ..utils.networking import HTTPHeaderDict
 from ..utils.progress import ProgressCalculator
 
@@ -141,7 +142,11 @@ class FragmentFD(FileDownloader):
             frag_resume_len = self.filesize_or_none(self.temp_name(fragment_filename))
         fragment_info_dict['frag_resume_len'] = ctx['frag_resume_len'] = frag_resume_len
 
-        success, _ = ctx['dl'].download(fragment_filename, fragment_info_dict)
+        cover = ctx.get('dash_cover')
+        if cover is not None:
+            success = self._download_dash_cover_fragment(ctx, cover, fragment_filename, fragment_info_dict)
+        else:
+            success, _ = ctx['dl'].download(fragment_filename, fragment_info_dict)
         if not success:
             return False
         if fragment_info_dict.get('filetime'):
@@ -149,6 +154,71 @@ class FragmentFD(FileDownloader):
         ctx['fragment_filename_sanitized'] = fragment_filename
         ctx['dash_receipt'] = fragment_info_dict.get('_dash_receipt')
         return True
+
+    def _download_dash_cover_fragment(self, ctx, cover, filename, info):
+        # Bootstrap once, even with concurrent workers. Tagged responses
+        # need no snapshot; release the lock before their later downloads.
+        with cover['lock']:
+            if cover['mode'] is None:
+                success, _ = ctx['dl'].download(filename, info)
+                if not success:
+                    return False
+                probe = info.get('_dash_receipt')
+                if probe is None:
+                    self.report_error('Missing DASH range response receipt')
+                    return False
+                if probe[2] is not None:
+                    cover['mode'] = 'tagged'
+                    return True
+
+                # Discard the probe's bytes. Every contributing byte now
+                # comes from one strictly validated bounded response.
+                headers = HTTPHeaderDict(info['http_headers'])
+                headers['Range'] = 'bytes=%d-%d' % (cover['start'], cover['end'] - 1)
+                snapshot_info = {
+                    'url': info['url'], 'http_headers': headers,
+                    '_strict_byte_range': True,
+                }
+                with tempfile.TemporaryDirectory(prefix='yt-dlp-dash-') as directory:
+                    snapshot_file = os.path.join(directory, 'range')
+                    snapshot_dl = HttpQuietDownloader(self.ydl, {
+                        **ctx['dl'].params, 'continuedl': False, 'nopart': False,
+                    })
+                    if not snapshot_dl.real_download(snapshot_file, snapshot_info):
+                        return False
+                    receipt = snapshot_info.get('_dash_receipt')
+                    if (receipt is None or receipt[:2] != probe[:2]
+                            or (probe[3] is not None and receipt[3] is not None and probe[3] != receipt[3])):
+                        self.report_error('DASH covering response changed resource identity or length')
+                        return False
+                    with open(snapshot_file, 'rb') as stream:
+                        snapshot = stream.read(cover['end'] - cover['start'] + 1)
+                    if len(snapshot) != cover['end'] - cover['start']:
+                        self.report_error('Incomplete DASH covering response')
+                        return False
+                cover.update(mode='snapshot', data=snapshot, receipt=(receipt[0], receipt[1], None, receipt[3]))
+                first = True
+            else:
+                first = False
+
+            if cover['mode'] == 'snapshot':
+                start, end, _ = parse_http_range(info['http_headers'].get('Range'))
+                content = cover['data'][start - cover['start']:end - cover['start'] + 1]
+                if len(content) != end - start + 1:
+                    self.report_error('DASH fragment lies outside its covering response')
+                    return False
+                with open(filename, 'wb') as stream:
+                    if stream.write(content) != len(content):
+                        raise OSError('Incomplete DASH snapshot fragment write')
+                info['_dash_receipt'] = cover['receipt']
+                if not first:
+                    ctx['dl']._hook_progress({
+                        'status': 'finished', 'filename': filename,
+                        'downloaded_bytes': len(content), 'total_bytes': len(content),
+                        'ctx_id': ctx.get('ctx_id'),
+                    }, info)
+                return True
+        return ctx['dl'].download(filename, info)[0]
 
     def _read_fragment(self, ctx):
         if not ctx.get('fragment_filename_sanitized'):
@@ -603,9 +673,6 @@ class FragmentFD(FileDownloader):
                 primary_error = err
                 interrupt_trigger[0] = False
                 raise
-            finally:
-                if not result:
-                    interrupt_trigger[0] = False
         if cleanup_error is not None and primary_error is None:
             raise cleanup_error
         if not interrupt_trigger[0] and not is_live:

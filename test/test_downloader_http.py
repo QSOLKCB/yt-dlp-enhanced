@@ -335,6 +335,23 @@ class TestDASHByteRanges(unittest.TestCase):
                         self.download(info, name, concurrent_fragment_downloads=workers)
                     self.assertFalse((self.root / name).exists())
 
+    def test_untagged_compact_ranges_use_one_snapshot(self):
+        for workers in (1, 3):
+            for tag in (None, 'W/"fixture"'):
+                with self.subTest(workers=workers, tag=tag):
+                    self.server.etag = tag
+                    self.server.requests.clear()
+                    info = self.info([
+                        {'path': 'data', 'byte_range': {'start': 0, 'end': 1}},
+                        {'path': 'data', 'byte_range': {'start': 4, 'end': 6}},
+                        {'path': 'data', 'byte_range': {'start': 2, 'end': 4}},
+                    ])
+                    name = f'cover-{workers}-{tag is None}'
+                    self.assertTrue(self.download(info, name, concurrent_fragment_downloads=workers))
+                    self.assertEqual((self.root / name).read_bytes(), b'AEFCD')
+                    self.assertEqual(len(self.server.requests), 2)
+                    self.assertEqual(self.server.requests[1], ('/data', 'bytes=0-5'))
+
     def test_mixed_resource_totals_rejected(self):
         for workers in (1, 2):
             for reverse in (False, True):
