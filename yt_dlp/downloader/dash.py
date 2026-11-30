@@ -115,11 +115,14 @@ class DashSegmentsFD(FragmentFD):
             request_data = fmt.get('request_data')
             if request_data is not None and type(request_data) is not bytes:
                 return None
-            context = json.dumps([headers, request_data.hex() if request_data is not None else None],
-                                 ensure_ascii=True).encode()
-            return [hashlib.sha256(context + json.dumps(
-                [fragment['url'], fragment.get('byte_range')], sort_keys=True).encode()).digest()
-                for fragment in fragments]
+            context = hashlib.sha256(json.dumps(
+                [headers, request_data.hex() if request_data is not None else None], ensure_ascii=True).encode())
+            keys = []
+            for fragment in fragments:
+                digest = context.copy()
+                digest.update(json.dumps([fragment['url'], fragment.get('byte_range')], sort_keys=True).encode())
+                keys.append(digest.digest())
+            return keys
         except (TypeError, ValueError, AttributeError):
             return None
 

@@ -2915,7 +2915,9 @@ class InfoExtractor:
                     elif 'fragments' in f:
                         previous = formats[key]
                         if previous.get('fragment_base_url') != f.get('fragment_base_url'):
-                            previous['fragments'] = absolute_fragments(previous)
+                            if previous.get('fragment_base_url') is not None:
+                                previous['fragments'] = absolute_fragments(previous)
+                                previous['fragment_base_url'] = None
                             previous['fragments'].extend(absolute_fragments(f))
                         else:
                             previous.setdefault('fragments', []).extend(f['fragments'])
@@ -3201,12 +3203,17 @@ class InfoExtractor:
                         return {'start': start, 'end': end + 1}
 
                     try:
+                        implicit_url = base_url if explicit_base else mpd_url or base_url
                         segment_urls = [
-                            (url or base_url, parse_byte_range(byte_range))
+                            (url or implicit_url, parse_byte_range(byte_range))
                             for url, byte_range in representation_ms_info.get('segment_urls', [])]
                         initialization_range = parse_byte_range(representation_ms_info.get('initialization_range'))
+                        if any(not url for url, _ in segment_urls) or (
+                                'initialization_url' in representation_ms_info
+                                and not (representation_ms_info['initialization_url'] or implicit_url)):
+                            raise ValueError('Missing DASH fragment locator')
                     except ValueError:
-                        self.report_warning(f'Ignoring DASH representation {format_id} with invalid byte range')
+                        self.report_warning(f'Ignoring DASH representation {format_id} with invalid byte range or locator')
                         continue
 
                     def make_fragment(location, byte_range):
@@ -3338,7 +3345,7 @@ class InfoExtractor:
                             'protocol': 'mhtml' if mime_type in ('image/avif', 'image/jpeg') else 'http_dash_segments',
                         })
                         if 'initialization_url' in representation_ms_info:
-                            initialization_url = representation_ms_info['initialization_url'] or base_url
+                            initialization_url = representation_ms_info['initialization_url'] or implicit_url
                             if not f.get('url'):
                                 f['url'] = initialization_url
                             f['fragments'].append(make_fragment(initialization_url, initialization_range))
@@ -3346,8 +3353,13 @@ class InfoExtractor:
                         if f['protocol'] == 'mhtml' and any('byte_range' in frag for frag in f['fragments']):
                             self.report_warning(f'Ignoring ranged DASH storyboard {format_id}: byte ranges are unsupported by MHTML')
                             continue
-                        # Do not use one representation's duration to bound
-                        # another representation's finite timeline.
+                        if not period_duration:
+                            # Retain the legacy template-duration fallback.
+                            # Explicit SegmentList bounds use the independent
+                            # exact period duration calculated above.
+                            period_duration = try_get(
+                                representation_ms_info,
+                                lambda r: sum(frag['duration'] for frag in r['fragments']), float)
                     else:
                         # Assuming direct URL to unfragmented media.
                         f['url'] = base_url

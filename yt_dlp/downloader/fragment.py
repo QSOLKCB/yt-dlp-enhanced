@@ -12,7 +12,7 @@ from .http import HttpFD, dash_resource_key, dash_response_validator
 from ..aes import aes_cbc_decrypt_bytes, unpad_pkcs7
 from ..networking import Request
 from ..networking.exceptions import HTTPError, IncompleteRead, RequestError
-from ..utils import DownloadError, RetryManager, traverse_obj
+from ..utils import DownloadError, RetryManager, int_or_none, traverse_obj
 from ..utils.networking import HTTPHeaderDict
 from ..utils.progress import ProgressCalculator
 
@@ -127,8 +127,11 @@ class FragmentFD(FileDownloader):
             fragment_info_dict['_dash_range_lock'] = ctx['dash_range_lock']
             # Sidefiles have no committed identity/content receipt. This also
             # covers a formerly ranged sidefile now used by an ordinary segment.
-            self.try_remove(fragment_filename)
-            self.try_remove(self.temp_name(fragment_filename))
+            for name in dict.fromkeys((fragment_filename, self.temp_name(fragment_filename))):
+                self.try_remove(name)
+                if os.path.lexists(name):
+                    self.report_error('Unable to discard unverified DASH fragment')
+                    return False
 
         frag_resume_len = 0
         if ctx['dl'].params.get('continuedl', True):
@@ -154,9 +157,8 @@ class FragmentFD(FileDownloader):
                 return None
             raise
         ctx['fragment_filename_sanitized'] = frag_sanitized
-        frag_content = down.read()
-        down.close()
-        return frag_content
+        with down:
+            return down.read()
 
     def _append_fragment(self, ctx, frag_content):
         written = ctx['dest_stream'].write(frag_content)
@@ -191,6 +193,8 @@ class FragmentFD(FileDownloader):
                     totals[effective] = total
             else:
                 ctx['dash_resume_disabled'] = True
+                validators.clear()
+                totals.clear()
             ctx['extra_state'] = {
                 'dash_resume_version': 4,
                 'length': ctx['dash_committed_bytes'],
@@ -212,22 +216,15 @@ class FragmentFD(FileDownloader):
         keys = ctx.get('dash_resume_keys')
         if (ctx.get('ytdl_corrupt') or keys is None or type(index) is not int
                 or not 0 <= index <= len(keys) or not isinstance(state, dict)
-                or state.get('dash_resume_version') != 4 or state.get('disabled') is not False
+                or type(state.get('dash_resume_version')) is not int
+                or state['dash_resume_version'] != 4 or state.get('disabled') is not False
                 or type(state.get('length')) is not int or state['length'] != (resume_len or 0)
                 or (index == 0) != (not resume_len)):
             return False
         prefix = hashlib.sha256()
         for key in keys[:index]:
             prefix.update(key)
-        content = hashlib.sha256()
-        if resume_len:
-            try:
-                with open(ctx['tmpfilename'], 'rb') as stream:
-                    content = hashlib.file_digest(stream, 'sha256')
-            except OSError:
-                return False
-        if (prefix.hexdigest() != state.get('prefix_sha256')
-                or content.hexdigest() != state.get('content_sha256')):
+        if prefix.hexdigest() != state.get('prefix_sha256'):
             return False
         # A matching local hash does not establish remote continuity. Require
         # a strong validator for each completed resource and revalidate it
@@ -241,6 +238,24 @@ class FragmentFD(FileDownloader):
                 or any(type(key) is not str or type(total) is not int or total <= 0
                        for key, total in totals.items())):
             return False
+        # Check receipt eligibility before hashing the aggregate or opening
+        # any connections. Missing evidence cannot justify reuse.
+        completed_urls = dict.fromkeys(urls[:index])
+        for url in completed_urls:
+            expected = validators.get(dash_resource_key(url))
+            if (not isinstance(expected, list) or len(expected) != 2
+                    or not all(type(v) is str for v in expected) or expected[0] not in totals):
+                return False
+        content = hashlib.sha256()
+        if resume_len:
+            try:
+                with open(ctx['tmpfilename'], 'rb') as stream:
+                    content = hashlib.file_digest(stream, 'sha256')
+            except OSError:
+                return False
+        if content.hexdigest() != state.get('content_sha256'):
+            return False
+
         verified = {}
         verified_totals = {}
         verified_effective = {}
@@ -248,11 +263,9 @@ class FragmentFD(FileDownloader):
         headers['Accept-Encoding'] = 'identity'
         for name in ('Range', 'If-Range', 'If-Match', 'If-None-Match', 'If-Modified-Since', 'If-Unmodified-Since'):
             headers.pop(name, None)
-        for url in dict.fromkeys(urls[:index]):
+        for url in completed_urls:
             key = dash_resource_key(url)
-            expected = validators.get(key)
-            if not isinstance(expected, list) or len(expected) != 2 or not all(type(v) is str for v in expected):
-                return False
+            expected = validators[key]
             try:
                 with self.ydl.urlopen(Request(url, headers=headers, method='HEAD')) as response:
                     lengths = response.headers.get_all('Content-Length', [])
@@ -603,6 +616,7 @@ class FragmentFD(FileDownloader):
 
             frag_index = ctx['fragment_index'] = fragment['frag_index']
             ctx['last_error'] = None
+            ctx.pop('fragment_filename_sanitized', None)
             ctx['dash_receipt'] = None
             headers = HTTPHeaderDict(info_dict.get('http_headers'))
             byte_range = fragment.get('byte_range')
@@ -685,6 +699,9 @@ class FragmentFD(FileDownloader):
                     return False
 
         if finish_func is not None:
-            ctx['dest_stream'].write(finish_func())
+            tail = finish_func()
+            written = ctx['dest_stream'].write(tail)
+            if written is not None and written != len(tail):
+                raise OSError('Incomplete aggregate finalization write')
             ctx['dest_stream'].flush()
         return self._finish_frag_download(ctx, info_dict)

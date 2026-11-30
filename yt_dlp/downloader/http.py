@@ -463,7 +463,10 @@ class HttpFD(FileDownloader):
                     # writer persists it only after the corresponding append.
                     total = ctx.dash_total if strict_range else int_or_none(ctx.data.headers.get('Content-Length'))
                     info_dict['_dash_receipt'] = (key, effective, validator, total)
-                return download()
+                result = download()
+                if not result:
+                    close_stream()
+                return result
             except RetryDownload as err:
                 if strict_range:
                     # No partial body is independently committed by the writer.

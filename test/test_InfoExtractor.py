@@ -1186,6 +1186,21 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
         self.assertEqual([f['byte_range']['start'] for f in formats[0]['fragments']], [0, 1, 2])
         self.assertEqual([f['url'] for f in formats[0]['fragments']], ['https://example.com/show/index.mpd?media=1'] * 3)
 
+    def test_mpd_segment_addressing_override(self):
+        doc = xml.etree.ElementTree.fromstring(
+            '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" mediaPresentationDuration="PT2S">'
+            '<Period><AdaptationSet mimeType="audio/mp4"><SegmentList>'
+            '<SegmentURL media="parent.mp4" mediaRange="0-0"/></SegmentList>'
+            '<Representation id="child"><SegmentTemplate duration="1" '
+            'initialization="init.mp4" media="child-$Number$.mp4"/></Representation>'
+            '</AdaptationSet></Period></MPD>')
+        formats, _ = self.ie._parse_mpd_formats_and_subtitles(
+            doc, mpd_url='https://example.com/manifest.mpd', mpd_base_url='https://example.com/')
+        self.assertEqual(len(formats), 1)
+        self.assertEqual([f['path'] for f in formats[0]['fragments']],
+                         ['init.mp4', 'child-1.mp4', 'child-2.mp4'])
+        self.assertTrue(all('byte_range' not in f for f in formats[0]['fragments']))
+
     def test_mpd_inconsistent_timeline_preserves_sibling(self):
         doc = xml.etree.ElementTree.fromstring(
             '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011"><Period>'

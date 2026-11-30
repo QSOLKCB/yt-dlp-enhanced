@@ -352,6 +352,25 @@ class TestDASHByteRanges(unittest.TestCase):
         self.assertEqual((self.root / 'total').read_bytes(), b'AEFG')
         self.assertEqual(self.server.requests, [('/data', 'bytes=0-0'), ('/data', 'bytes=4-6')])
 
+    def test_checkpoint_only_contains_committed_resources(self):
+        info = self.info([
+            {'path': 'first', 'byte_range': {'start': 0, 'end': 1}},
+            {'path': 'unsatisfiable', 'byte_range': {'start': 4, 'end': 7}},
+            {'path': 'later', 'byte_range': {'start': 8, 'end': 9}},
+        ])
+        with self.assertRaises(DownloadError):
+            self.download(info, 'prefetch', concurrent_fragment_downloads=3)
+        journal = self.root / 'prefetch.ytdl'
+        state = json.loads(journal.read_text(encoding='utf-8'))['downloader']
+        self.assertEqual(state['current_fragment']['index'], 1)
+        self.assertEqual(len(state['extra_state']['validators']), 1)
+        self.assertEqual(len(state['extra_state']['totals']), 1)
+        info['fragments'][1]['path'] = 'second'
+        self.server.requests.clear()
+        self.assertTrue(self.download(info, 'prefetch', concurrent_fragment_downloads=3))
+        self.assertEqual((self.root / 'prefetch').read_bytes(), b'AEFGI')
+        self.assertCountEqual(self.server.requests, [('/second', 'bytes=4-6'), ('/later', 'bytes=8-8')])
+
     def test_ordinary_resume_without_etag(self):
         self.server.etag = None
         info = self.info([{'path': 'data'}, {'path': 'ordinary-error'}])
