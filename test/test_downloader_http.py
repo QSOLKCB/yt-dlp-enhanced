@@ -8,6 +8,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
+import contextlib
 import http.server
 import json
 import pathlib
@@ -146,10 +147,8 @@ class DASHRangeHandler(http.server.BaseHTTPRequestHandler):
         if self.path not in ('/short', '/long'):
             self.send_header('Content-Length', str(len(data)))
         self.end_headers()
-        try:
+        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
             self.wfile.write(data)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
 
 
 class TestDASHByteRanges(unittest.TestCase):
