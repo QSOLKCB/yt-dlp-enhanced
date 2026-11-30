@@ -70,8 +70,12 @@ def dash_merge_extent(previous, total, lower):
     return -lower if lower else None
 
 
+def dash_request_url(url):
+    return url.partition('#')[0]
+
+
 def dash_resource_key(url):
-    return hashlib.sha256(url.partition('#')[0].encode()).hexdigest()
+    return hashlib.sha256(dash_request_url(url).encode()).hexdigest()
 
 
 def dash_response_validator(response):

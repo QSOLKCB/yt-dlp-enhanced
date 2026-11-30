@@ -588,6 +588,23 @@ class TestDASHByteRanges(unittest.TestCase):
             self.download(info, 'lazy-conflict', skip_unavailable_fragments=True, http_chunk_size=4)
         self.assertFalse((self.root / 'lazy-conflict').exists())
 
+    def test_resume_groups_fragment_only_url_variants(self):
+        for count in (256, 257):
+            with self.subTest(count=count):
+                info = self.info([
+                    *({'path': f'data#f{i}', 'byte_range': {'start': 0, 'end': 1}} for i in range(count)),
+                    {'path': 'unsatisfiable', 'byte_range': {'start': 1, 'end': 2}},
+                ])
+                with self.assertRaises(DownloadError):
+                    self.download(info, str(count))
+                info['fragments'][-1]['path'] = 'data'
+                self.server.head_requests.clear()
+                self.server.requests.clear()
+                self.assertTrue(self.download(info, str(count)))
+                self.assertEqual((self.root / str(count)).read_bytes(), b'A' * count + b'B')
+                self.assertEqual(self.server.head_requests, ['/data'])
+                self.assertEqual(self.server.requests, [('/data', 'bytes=1-1')])
+
     def test_changed_remote_size_restarts(self):
         info = self.info([
             {'path': 'data', 'byte_range': {'start': 0, 'end': 1}},

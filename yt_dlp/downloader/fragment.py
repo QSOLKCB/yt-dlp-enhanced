@@ -1,6 +1,7 @@
 import concurrent.futures
 import contextlib
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -11,7 +12,7 @@ import tempfile
 import time
 
 from .common import FileDownloader
-from .http import DASH_MAX_RESOURCE_SIZE, HttpFD, dash_resource_key, dash_response_validator, parse_http_size
+from .http import DASH_MAX_RESOURCE_SIZE, HttpFD, dash_request_url, dash_resource_key, dash_response_validator, parse_http_size
 from ..aes import aes_cbc_decrypt_bytes, unpad_pkcs7
 from ..networking import Request
 from ..networking.exceptions import HTTPError, IncompleteRead, RequestError
@@ -356,9 +357,14 @@ class FragmentFD(FileDownloader):
                 or any(not isinstance(state[field], str) or not re.fullmatch('[0-9a-f]{64}', state[field])
                        for field in ('prefix_sha256', 'content_sha256', 'receipts_sha256'))):
             return False
-        # HEADs use the same fixed format headers. Only combine identical URLs.
-        completed_urls = dict.fromkeys(urls[:index])
-        if len(completed_urls) > 256 or len({dash_resource_key(url) for url in completed_urls}) != state['resource_count']:
+        # Each descriptor binds the format headers and original URL. Revalidate
+        # each distinct HTTP target in first-commit order, as the writer does.
+        completed_urls = {}
+        for url in itertools.islice(urls, index):
+            completed_urls[dash_request_url(url)] = None
+            if len(completed_urls) > state['resource_count']:
+                return False
+        if len(completed_urls) != state['resource_count']:
             return False
         prefix = hashlib.sha256()
         for key in keys[:index]:
@@ -395,7 +401,6 @@ class FragmentFD(FileDownloader):
                             or response.headers.get('Content-Encoding', 'identity').lower() != 'identity'
                             or len(response.headers.get_all('Content-Encoding', [])) > 1
                             or response.headers.get_all('Transfer-Encoding', [])
-                            or (key in verified and verified[key] != expected)
                             or (expected[0] in verified_totals and verified_totals[expected[0]] != total)
                             or (expected[0] in verified_effective and verified_effective[expected[0]] != expected)):
                         return False
@@ -406,9 +411,8 @@ class FragmentFD(FileDownloader):
                 return False
             except RequestError:
                 return False
-            if key not in verified:
-                self._hash_dash_receipt(receipts_hash, key, expected, total)
-                verified[key] = expected
+            self._hash_dash_receipt(receipts_hash, key, expected, total)
+            verified[key] = expected
         if receipts_hash.hexdigest() != state['receipts_sha256']:
             return False
         ctx['dash_resource_validators'].update(verified)
