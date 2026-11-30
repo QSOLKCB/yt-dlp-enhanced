@@ -2869,43 +2869,84 @@ class InfoExtractor:
         """
         formats, subtitles = {}, {}
         periods = list(periods)
-        # Decide whether a metadata group is ambiguous across the entire
-        # manifest, not separately in each period. A transient alternative
-        # must not change the key of an already connected representation.
-
-        def metadata_key(f, period):
-            exclude = {'format_id', 'fragments', 'manifest_stream_number', 'is_dash_periods'}
-            ranged = f.get('protocol') == 'http_dash_segments' and any(
-                'byte_range' in fragment for fragment in f.get('fragments', []))
-            if ranged:
-                exclude.add('fragment_base_url')
-            lane, _, _ = period.get('representation_lanes', {}).get(id(f), (None, None, None))
-            return (ranged, lane, tuple((k, v) for k, v in f.items() if k not in exclude))
-
-        # Addressing mode is not a camera identity. Count simultaneous
-        # alternatives before partitioning by ranged/whole addressing.
-        def identity_group(f, period):
-            _, lane, metadata = metadata_key(f, period)
-            return lane, tuple((k, v) for k, v in metadata if k != 'fragment_base_url')
-
+        # Compute the fallback grouping facts once, before any fragment lists are joined.
+        facts = {}
         simultaneous = set()
-        for period in periods:
-            counts = collections.Counter(identity_group(f, period) for f in period['formats'])
-            simultaneous.update(key for key, count in counts.items() if count > 1)
-        period_ids = collections.Counter(period['id'] for period in periods if period['id'] is not None)
-        for period in periods:
-            for _, _, sources in period.get('representation_lanes', {}).values():
-                if any(source is None or period_ids[source] != 1 for source in sources):
-                    raise ExtractorError('Ambiguous or missing DASH period connectivity source', expected=True)
+        records = collections.defaultdict(list)
+        explicit = set()
+        period_ids = collections.Counter(period.get('id') for period in periods)
 
-        groups_by_period = []
-        ambiguous = set()
-        for period in periods:
-            groups = collections.defaultdict(list)
+        for idx, period in enumerate(periods):
+            counts = collections.Counter()
+            lanes = period.get('representation_lanes', {})
             for f in period['formats']:
-                groups[metadata_key(f, period)].append(f)
-            ambiguous.update(key for key, group in groups.items() if len(group) > 1)
-            groups_by_period.append(groups)
+                lane, _, _ = lanes.get(id(f), (None, None, ()))
+                ranged = f.get('protocol') == 'http_dash_segments' and any(
+                    'byte_range' in fragment for fragment in f.get('fragments', ()))
+                metadata = tuple((k, v) for k, v in f.items() if k not in (
+                    'format_id', 'fragments', 'manifest_stream_number', 'is_dash_periods', 'fragment_base_url'))
+                group = (lane, metadata)
+                counts[group] += 1
+                facts[id(f)] = (group, ranged, None if ranged else f.get('fragment_base_url'))
+            simultaneous.update(group for group, count in counts.items() if count > 1)
+
+            # Every declared media representation contributes a record, including
+            # those excluded during parsing. A rejected member invalidates its chain.
+            available = ((*lanes[id(f)], f) for f in period['formats'] if id(f) in lanes)
+            for lane, rep_id, sources, f in itertools.chain(available, period.get('excluded_representations', ())):
+                track = (lane[0], rep_id)
+                records[track].append((idx, lane, sources, f))
+                if sources:
+                    explicit.add(track)
+
+        # A signalled adaptation with an unidentified member cannot distinguish
+        # the intended source from its other representations.
+        unidentified = {aid for aid, _ in explicit if (aid, None) in records or (aid, '') in records}
+        excluded = set()
+        connected = {}
+        declared = collections.defaultdict(set)
+        for track, entries in records.items():
+            for idx, _, _, _ in entries:
+                declared[(idx, track[0])].add(track)
+        period_indices = {period.get('id'): idx for idx, period in enumerate(periods)}
+        for track in explicit:
+            seen = set()
+            previous = None
+            valid = all(track)
+            # In document order, every explicit source must already belong
+            # to this compatible chain. Multiple ancestors may name the same
+            # ordered track, including a fan-out followed by reconvergence.
+            for idx, lane, sources, f in records[track]:
+                pid = periods[idx].get('id')
+                if not pid or period_ids[pid] != 1 or pid in seen or not f or f.get('protocol') != 'http_dash_segments':
+                    valid = False
+                source_ids = set(sources)
+                if source_ids - seen:
+                    valid = False
+                    for source in source_ids - seen:
+                        if source in period_indices and period_ids[source] == 1:
+                            alternatives = declared[period_indices[source], track[0]]
+                            if track not in alternatives:
+                                excluded.update(alternatives)
+                if f:
+                    group, ranged, base = facts[id(f)]
+                    config = (lane, tuple((k, v) for k, v in group[1] if k not in ('tbr', 'filesize', 'url')))
+                    if previous is not None:
+                        prev_idx, prev_config, prev_facts = previous
+                        if config != prev_config or (not sources and (
+                                idx != prev_idx + 1 or (group, ranged, base) != prev_facts)):
+                            valid = False
+                    previous = (idx, config, facts[id(f)])
+                seen.add(pid)
+            if not valid:
+                excluded.add(track)
+            for _, _, _, f in records[track]:
+                if f:
+                    connected[id(f)] = track
+        excluded.update(track for track in records if track[0] in unidentified)
+        omitted = {id(f) for track in excluded for _, _, _, f in records[track] if f}
+        if excluded:
+            self.report_warning('Ignoring incomplete or ambiguous connected DASH representation')
 
         def absolute_fragments(f):
             return [({**{k: v for k, v in fragment.items() if k != 'path'},
@@ -2913,53 +2954,34 @@ class InfoExtractor:
                      if not fragment.get('url') else fragment)
                     for fragment in f['fragments']]
 
-        def connection_key(f, period):
-            lane, rep_id, _ = period.get('representation_lanes', {}).get(id(f), (None, None, ()))
-            if f.get('protocol') != 'http_dash_segments' or lane is None or rep_id is None:
-                return None
-            # Explicit connectivity may span changes in addressing, but not
-            # ambiguous or genuinely different representation identities.
-            exclude = {'format_id', 'fragments', 'manifest_stream_number', 'is_dash_periods', 'fragment_base_url'}
-            return (lane, rep_id, tuple((k, v) for k, v in f.items() if k not in exclude))
-
-        connected_chains = {}
         chains = {}
-        for period_idx, (period, groups) in enumerate(zip(periods, groups_by_period, strict=True)):
-            connection_counts = collections.Counter(connection_key(f, period) for f in period['formats'])
+        for period_idx, period in enumerate(periods):
+            groups = collections.defaultdict(list)
+            for f in period['formats']:
+                if id(f) not in omitted:
+                    groups[facts[id(f)]].append(f)
             for format_key, group in groups.items():
+                identity_group, ranged, _ = format_key
                 ids = collections.Counter(f.get('format_id') for f in group)
                 for occurrence, f in enumerate(group):
                     assert 'is_dash_periods' not in f, 'format already processed'
                     f['is_dash_periods'] = True
-                    _, rep_id, connections = period.get('representation_lanes', {}).get(
-                        id(f), (None, f.get('format_id'), ()))
-                    identity_ambiguous = identity_group(f, period) in simultaneous
-                    if format_key not in ambiguous and not identity_ambiguous:
-                        lane_key = (format_key, None)
-                    elif (rep_id is not None and ids[f['format_id']] == 1
-                          and connection_counts[connection_key(f, period)] == 1):
-                        lane_key = (format_key, rep_id)
+                    if id(f) in connected:
+                        key = ('connected', connected[id(f)])
                     else:
-                        # Duplicate or missing identifiers cannot safely pair
-                        # ambiguous alternatives across periods.
-                        lane_key = (format_key, period_idx, occurrence)
-                    chain = chains.get(lane_key)
-                    if chain is not None and (format_key[0] or format_key in ambiguous or identity_ambiguous):
-                        last_idx, last_id, _ = chain
-                        if last_idx != period_idx - 1 and last_id not in connections:
-                            chain = None
-                    connected_key = connection_key(f, period)
-                    if connections and connected_key is not None:
-                        matches = [connected_chains.get((source, connected_key)) for source in connections]
-                        if (connection_counts[connected_key] == 1 and all(matches)
-                                and len({match[2] for match in matches}) == 1):
-                            chain = max(matches, key=lambda match: match[0])
+                        _, rep_id, _ = period.get('representation_lanes', {}).get(
+                            id(f), (None, f.get('format_id'), ()))
+                        if identity_group not in simultaneous:
+                            lane_key = (format_key, None)
+                        elif rep_id and ids[f['format_id']] == 1:
+                            lane_key = (format_key, rep_id)
                         else:
+                            lane_key = (format_key, period_idx, occurrence)
+                        chain = chains.get(lane_key)
+                        if chain and (ranged or identity_group in simultaneous) and chain[0] != period_idx - 1:
                             chain = None
-                    key = chain[2] if chain is not None else (lane_key, period_idx, occurrence)
-                    chains[lane_key] = (period_idx, period['id'], key)
-                    if period['id'] is not None and connected_key is not None and connection_counts[connected_key] == 1:
-                        connected_chains[(period['id'], connected_key)] = chains[lane_key]
+                        key = chain[1] if chain else (lane_key, period_idx, occurrence)
+                        chains[lane_key] = (period_idx, key)
                     if key not in formats:
                         formats[key] = f
                     elif 'fragments' in f:
@@ -2981,6 +3003,8 @@ class InfoExtractor:
             for sub_lang, sub_info in period['subtitles'].items():
                 subtitles.setdefault(sub_lang, []).extend(sub_info)
 
+        if excluded and not formats and not subtitles:
+            raise ExtractorError('Incomplete or ambiguous DASH period connectivity', expected=True)
         return list(formats.values()), subtitles
 
     def _parse_mpd_periods(self, mpd_doc, mpd_id=None, mpd_base_url='', mpd_url=None):
@@ -3135,6 +3159,7 @@ class InfoExtractor:
                 'formats': [],
                 'subtitles': collections.defaultdict(list),
                 'representation_lanes': {},
+                'excluded_representations': [],
             }
             start = exact_duration(period.get('start'))
             if start is None:
@@ -3156,12 +3181,25 @@ class InfoExtractor:
             })
             for adaptation_set in period.findall(_add_ns('AdaptationSet')):
                 adaption_set_ms_info = extract_multisegment_info(adaptation_set, period_ms_info)
+                lane = (adaptation_set.get('id'), tuple(sorted((
+                    (tag, node.get('schemeIdUri'), node.get('value'), (node.text or '').strip())
+                    for tag in ('Role', 'Label', 'Viewpoint')
+                    for node in adaptation_set.findall(_add_ns(tag))), key=repr)),
+                    tuple((node.get('schemeIdUri'), node.get('value')) for node in period.findall(_add_ns('AssetIdentifier'))))
+                connections = tuple(
+                    node.get('value') for node in adaptation_set.findall(_add_ns('SupplementalProperty'))
+                    if node.get('schemeIdUri') in ('urn:mpeg:dash:period-connectivity:2015',
+                                                   'urn:mpeg:dash:period-continuity:2015'))
                 for representation in adaptation_set.findall(_add_ns('Representation')):
                     representation_attrib = adaptation_set.attrib.copy()
                     representation_attrib.update(representation.attrib)
                     # According to [1, 5.3.7.2, Table 9, page 41], @mimeType is mandatory
                     mime_type = representation_attrib['mimeType']
                     content_type = representation_attrib.get('contentType', mime_type.split('/')[0])
+
+                    lane_info = (lane, representation.get('id'), connections)
+                    excluded_reps = period_entry['excluded_representations']
+                    excluded_reps.append((*lane_info, None))
 
                     codec_str = representation_attrib.get('codecs', '')
                     supplemental_codecs = representation_attrib.get(
@@ -3485,20 +3523,11 @@ class InfoExtractor:
                     if content_type in ('video', 'audio', 'image/avif', 'image/jpeg'):
                         f['manifest_stream_number'] = stream_numbers[f['url']]
                         stream_numbers[f['url']] += 1
-                        # Keep adaptation identity separate from representation
-                        # metadata; an unrelated ranged track cannot alter a
-                        # different lane's matching rule.
-                        lane = (adaptation_set.get('id'), tuple(sorted((
-                            (tag, node.get('schemeIdUri'), node.get('value'), (node.text or '').strip())
-                            for tag in ('Role', 'Label', 'Viewpoint')
-                            for node in adaptation_set.findall(_add_ns(tag))), key=repr)))
-                        connections = tuple(
-                            node.get('value') for node in adaptation_set.findall(_add_ns('SupplementalProperty'))
-                            if node.get('schemeIdUri') in ('urn:mpeg:dash:period-connectivity:2015',
-                                                           'urn:mpeg:dash:period-continuity:2015'))
-                        period_entry['representation_lanes'][id(f)] = (lane, representation_id, connections)
+                        excluded_reps.pop()
+                        period_entry['representation_lanes'][id(f)] = lane_info
                         period_entry['formats'].append(f)
                     elif content_type == 'text':
+                        excluded_reps.pop()
                         period_entry['subtitles'][lang or 'und'].append(f)
             yield period_entry
 

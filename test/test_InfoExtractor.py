@@ -1150,6 +1150,37 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
             self.assertEqual([fragment['byte_range'] for fragment in f['fragments']],
                              [{'start': start, 'end': start + 1} for start in starts])
 
+    def test_mpd_complete_connected_representation(self):
+        def period(index, *, source=None, exclude=False, good=False, bandwidth=100):
+            connection = (f'<SupplementalProperty schemeIdUri="urn:mpeg:dash:period-connectivity:2015" '
+                          f'value="{source}"/>' if source else '')
+            return (f'<Period id="p{index}" duration="PT1S"><AdaptationSet id="1" mimeType="video/mp4">'
+                    f'{connection}<Representation id="v" bandwidth="{bandwidth}">'
+                    f'<SegmentTemplate media="p{index}-$Number$" timescale="{100001 if exclude else 1}" duration="1"/>'
+                    '</Representation></AdaptationSet>'
+                    + ('<AdaptationSet id="2" mimeType="video/mp4"><Representation id="other">'
+                       '<BaseURL>other.mp4</BaseURL></Representation></AdaptationSet>' if good else '')
+                    + '</Period>')
+
+        def formats(parts):
+            return self.ie._parse_mpd_formats(
+                xml.etree.ElementTree.fromstring('<MPD>' + ''.join(parts) + '</MPD>'),
+                mpd_url='https://example.com/manifest.mpd', mpd_base_url='https://example.com/')
+
+        for rejected in range(3):
+            with self.subTest(rejected=rejected):
+                result = formats([period(i, source=f'p{i - 1}' if i else None,
+                                         exclude=i == rejected, good=i == 2) for i in range(3)])
+                self.assertEqual([f['format_id'] for f in result], ['other'])
+
+        for source in ('p1', 'p2', 'unknown'):
+            with self.subTest(source=source):
+                result = formats([period(0), period(1, source=source), period(2, source='p1', good=True)])
+                self.assertEqual([f['format_id'] for f in result], ['other'])
+
+        result = formats([period(0), period(1, source='p0', bandwidth=200)])
+        self.assertEqual([[fragment['path'] for fragment in f['fragments']] for f in result], [['p0-1', 'p1-1']])
+
     def test_mpd_ranged_period_continuity(self):
         def representation(rep_id, bounds, base):
             return (f'<Representation id="{rep_id}"><BaseURL>{base}</BaseURL><SegmentList>'
