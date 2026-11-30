@@ -391,6 +391,7 @@ class FragmentFD(FileDownloader):
                     expected = dash_response_validator(response)
                     total = parse_http_size(lengths[0]) if len(lengths) == 1 else None
                     if (response.status != 200 or expected is None or total is None
+                            or response.headers.get_all('Content-Range', [])
                             or response.headers.get('Content-Encoding', 'identity').lower() != 'identity'
                             or len(response.headers.get_all('Content-Encoding', [])) > 1
                             or response.headers.get_all('Transfer-Encoding', [])

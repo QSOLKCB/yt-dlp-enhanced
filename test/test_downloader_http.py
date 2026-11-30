@@ -153,6 +153,8 @@ class DASHRangeHandler(http.server.BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.server.head_requests.append(self.path)
         self.send_response(200)
+        if getattr(self.server, 'head_partial', False):
+            self.send_header('Content-Range', 'bytes 0-9/20')
         if self.server.etag:
             self.send_header('ETag', self.server.etag)
         self.send_header('Content-Length', str(getattr(self.server, 'head_size', len(self.data))))
@@ -597,6 +599,21 @@ class TestDASHByteRanges(unittest.TestCase):
         self.assertEqual((self.root / 'prefetch').read_bytes(), b'AEFGI')
         self.assertEqual(self.server.head_requests, ['/first'])
         self.assertCountEqual(self.server.requests, [('/second', 'bytes=4-6'), ('/later', 'bytes=8-8')])
+
+    def test_head_partial_extent_restarts(self):
+        info = self.info([
+            {'path': 'data', 'byte_range': {'start': 0, 'end': 1}},
+            {'path': 'unsatisfiable', 'byte_range': {'start': 4, 'end': 7}},
+        ])
+        with self.assertRaises(DownloadError):
+            self.download(info, 'partial-head')
+        self.server.head_partial = True
+        info['fragments'][1]['path'] = 'data'
+        self.server.requests.clear()
+        self.assertTrue(self.download(info, 'partial-head'))
+        self.assertEqual(self.server.head_requests, ['/data'])
+        self.assertEqual(self.server.requests, [('/data', 'bytes=0-0'), ('/data', 'bytes=4-6')])
+        self.assertEqual((self.root / 'partial-head').read_bytes(), b'AEFG')
 
     def test_resource_changes_between_resume_head_and_get(self):
         info = self.info([
