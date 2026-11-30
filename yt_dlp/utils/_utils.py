@@ -1279,9 +1279,10 @@ def _unified_datetime(date_str, day_first, tz_offset):
     if not isinstance(date_str, str):
         return None
 
-    # Remove complete trailing RFC comments before inspecting semantic tokens.
-    # Scan forward once, respecting quoted-pairs and nested comments.
-    comment_start = None
+    # Collect text outside balanced RFC comments without joining adjacent
+    # tokens. Validate the permitted comment boundary after this scan.
+    comment_parts = []
+    comment_end = 0
     depth = 0
     escaped = False
     for i, char in enumerate(date_str):
@@ -1305,16 +1306,28 @@ def _unified_datetime(date_str, day_first, tz_offset):
                 depth += 1
             elif char == ')':
                 depth -= 1
+                if not depth:
+                    comment_end = i + 1
         elif char == '(':
-            if comment_start is None:
-                comment_start = i
+            comment_parts.append(date_str[comment_end:i])
             depth = 1
-        elif char == ')' or (comment_start is not None and char not in ' \t\r\n'):
+        elif char == ')':
             return None
     if depth:
         return None
-    if comment_start is not None:
-        date_str = date_str[:comment_start]
+
+    month = r'[A-Za-z]{3,9}'
+    year = r'(?:[0-9]{2}|[0-9]{4})'
+    day = r'[0-9]{1,2}'
+    time = r'[0-9]{1,2}:[0-9]{1,2}(?::[0-9]{1,2})?'
+    zone = r'(?:[A-Za-z]+|[+-][0-9]{2}:?[0-9]{2})'
+
+    comment_zone = ''
+    if comment_parts:
+        comment_zone = ' '.join((*comment_parts[1:], date_str[comment_end:])).strip()
+        if comment_zone and not re.fullmatch(zone, comment_zone):
+            return None
+        date_str = f'{comment_parts[0]} {comment_zone}'
 
     date_str = re.sub(r'\s+', ' ', re.sub(r'[,|]', ' ', date_str)).strip()
     weekday = r'(?i)\b(?:mon|tues?|wed(?:nes)?|thu(?:rs)?|fri|sat(?:ur)?|sun)(?:day)?\b'
@@ -1323,6 +1336,19 @@ def _unified_datetime(date_str, day_first, tz_offset):
         date_str = date_str[leading_weekday.end():].lstrip()
     if re.search(weekday, date_str):
         return None
+
+    # Interior comments are allowed only between a complete RFC clock and
+    # one explicit zone. Do not silently delete arbitrary interior text.
+    if comment_zone and not re.fullmatch(
+            rf'(?:{day} {month} {year}|{month} {day} {year}) {time} {zone}', date_str):
+        return None
+
+    # GNU date (C locale) puts the zone before the year. Reorder only this
+    # complete layout, then use the same explicit-zone validation as RFC dates.
+    gnu_date = re.fullmatch(
+        rf'(?P<clock>{month} {day} {time}) (?P<zone>{zone}) (?P<year>[0-9]{{4}})', date_str)
+    if gnu_date:
+        date_str = f'{gnu_date["clock"]} {gnu_date["year"]} {gnu_date["zone"]}'
 
     def default_timezone():
         # Retain built-in zero-like defaults, not arbitrary numeric objects.
@@ -1337,7 +1363,7 @@ def _unified_datetime(date_str, day_first, tz_offset):
         if iso is None:
             continue
         date, explicit = iso
-        if explicit is None and comment_start is not None:
+        if explicit is None and comment_parts:
             return None
         timezone = explicit if explicit is not None else default_timezone()
         if timezone is None:
@@ -1367,7 +1393,7 @@ def _unified_datetime(date_str, day_first, tz_offset):
         if second_zone is not None:
             return None
     else:
-        if comment_start is not None:
+        if comment_parts or gnu_date:
             return None
         timezone = default_timezone()
         if timezone is None:
@@ -1431,10 +1457,6 @@ def _unified_datetime(date_str, day_first, tz_offset):
 
     # Only complete RFC/asctime layouts reach the permissive stdlib fallback.
     # It supports leap seconds and the historical two-digit year convention.
-    month = r'[A-Za-z]{3,9}'
-    year = r'(?:[0-9]{2}|[0-9]{4})'
-    day = r'[0-9]{1,2}'
-    time = r'[0-9]{1,2}:[0-9]{1,2}(?::[0-9]{1,2})?'
     if not re.fullmatch(
             rf'(?:{day} {month} {year}(?: {time})?|{month} {day} {year}(?: {time})?|'
             rf'{month} {day} {time} {year})', date_str):
@@ -1445,7 +1467,10 @@ def _unified_datetime(date_str, day_first, tz_offset):
             second = timetuple[5]
             if second > 60:
                 return None
-            return result(dt.datetime(*timetuple[:5], min(second, 59)), second == 60)
+            # parsedate_tz maps numeric years below 100 to a different
+            # century. GNU date's explicit four-digit year is authoritative.
+            parsed_year = int(gnu_date['year']) if gnu_date else timetuple[0]
+            return result(dt.datetime(parsed_year, *timetuple[1:5], min(second, 59)), second == 60)
 
 
 def unified_strdate(date_str, day_first=True):

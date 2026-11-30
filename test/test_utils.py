@@ -538,6 +538,49 @@ class TestUtil(unittest.TestCase):
             with self.subTest(invalid=invalid):
                 self.assertIsNone(unified_timestamp(invalid))
 
+    def test_unified_gnu_date_zone_before_year(self):
+        for source, local, offset in (
+            ('Sun Nov  6 08:49:37 UTC 1994', dt.datetime(1994, 11, 6, 8, 49, 37), 0),
+            ('Sun Nov  6 08:49:37 GMT 1994', dt.datetime(1994, 11, 6, 8, 49, 37), 0),
+            ('Thu Feb 29 22:50:00 UTC 2024', dt.datetime(2024, 2, 29, 22, 50), 0),
+            ('Sun Nov  6 23:49:37 PST 1994', dt.datetime(1994, 11, 6, 23, 49, 37), -8),
+            ('Fri Mar  1 00:15:00 +0530 2024', dt.datetime(2024, 3, 1, 0, 15), 5.5),
+            ('Mon Jan  1 00:00:00 UTC 0001', dt.datetime(1, 1, 1), 0),
+        ):
+            with self.subTest(source=source):
+                expected = local.replace(tzinfo=dt.timezone(dt.timedelta(hours=offset)))
+                self.assertEqual(unified_timestamp(source, tz_offset=2), int(expected.timestamp()))
+                self.assertEqual(unified_strdate(source), f'{local.year:04d}{local.month:02d}{local.day:02d}')
+
+        for source in ('Nov 6 08:49:37 UTC PST 1994', 'Nov 6 08:49:37 UTC 1994 PST',
+                       'Nov 6 08:49:37 XYZ 1994', 'Nov 6 08:49:37 PſT 1994',
+                       'Nov 6 08:49:37 +2460 1994', 'Nov 6 08:49:37 UTC 1994 junk'):
+            with self.subTest(source=source):
+                self.assertIsNone(unified_timestamp(source))
+                self.assertIsNone(unified_strdate(source))
+
+    def test_unified_rfc_comment_before_zone(self):
+        prefix = 'Fri, 01 Mar 2024 00:15:00'
+        for comment in ('(local)', '(local (nested))', r'(escaped \) marker)',
+                        '(first) (second)', '(a\r\n b)'):
+            for zone, minutes in (('+0530', 330), ('-03:30', -210), ('UTC', 0), ('pst', -480)):
+                source = f'{prefix} {comment} {zone}'
+                expected = dt.datetime(2024, 3, 1, 0, 15,
+                                       tzinfo=dt.timezone(dt.timedelta(minutes=minutes)))
+                with self.subTest(source=source):
+                    self.assertEqual(unified_timestamp(source, tz_offset=2), int(expected.timestamp()))
+                    self.assertEqual(unified_strdate(source), '20240301')
+
+        self.assertEqual(unified_timestamp(prefix + ' (local) +0530 (IST)'), 1709232300)
+        for suffix in (' (local) +0530 junk', ' (local) +0530 UTC', ' UTC (local) PST',
+                       ' (local) XYZ', ' (local) PſT', ' (local) +2460', ' (local) +05(comment)30',
+                       ' (unbalanced +0530', ' (local) +0530 (unbalanced', ' (a\nb) +0530'):
+            source = prefix + suffix
+            with self.subTest(source=source):
+                self.assertIsNone(unified_timestamp(source))
+                self.assertIsNone(unified_strdate(source))
+        self.assertIsNone(unified_timestamp('Fri, 01 (local) Mar 2024 00:15:00 +0530'))
+
     def test_unified_timestamp_clock_forms(self):
         for date in (dt.date(2024, 2, 29), dt.date(2026, 1, 1)):
             for hour in range(24):

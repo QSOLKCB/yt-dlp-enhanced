@@ -63,6 +63,36 @@ class TestInfoExtractor(unittest.TestCase):
     def setUp(self):
         self.ie = DummyIE(FakeYDL())
 
+    def test_publication_date_compatibility(self):
+        from yt_dlp.extractor.generic import GenericIE
+        from yt_dlp.extractor.voicy import VoicyIE
+
+        rss_url = 'https://example.com/feed.xml'
+        generic = GenericIE(FakeYDL())
+        for date, expected in (
+            ('Fri, 01 Mar 2024 00:15:00 (local) +0530', 1709232300),
+            ('Fri, 01 Mar 2024 00:15:00 +0530 (local)', 1709232300),
+            ('Fri, 01 Mar 2024 00:15:00 (local) +0530 UTC', None),
+        ):
+            with self.subTest(date=date):
+                doc = xml.etree.ElementTree.fromstring(
+                    '<rss><channel><title>Fixture</title><item><title>Episode</title>'
+                    '<enclosure url="https://example.com/episode.mp3"/>'
+                    f'<pubDate>{date}</pubDate></item></channel></rss>')
+                result = generic._extract_rss(rss_url, 'fixture', doc)
+                self.assertEqual(result['entries'][0]['timestamp'], expected)
+
+        voicy = VoicyIE(FakeYDL())
+        for date, expected in (
+            ('Sun Nov  6 08:49:37 UTC 1994', '19941106'),
+            ('Sun Nov  6 23:49:37 PST 1994', '19941106'),
+            ('Sun Nov  6 08:49:37 UTC PST 1994', None),
+        ):
+            with self.subTest(date=date):
+                result = voicy._extract_from_playlist_data({
+                    'PlaylistId': 1, 'PlaylistName': 'Fixture', 'Published': date, 'VoiceData': []})
+                self.assertEqual(result['upload_date'], expected)
+
     def test_ie_key(self):
         self.assertEqual(get_info_extractor(YoutubeIE.ie_key()), YoutubeIE)
 
