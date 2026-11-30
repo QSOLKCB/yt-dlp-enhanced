@@ -5,7 +5,7 @@ import threading
 import time
 import urllib.parse
 
-from . import get_suitable_downloader, has_dash_byte_ranges, requires_native_dash
+from . import get_suitable_downloader, requires_native_dash
 from .fragment import FragmentFD
 from ..utils import DownloadError, ReExtractInfo, update_url_query, urljoin
 
@@ -20,7 +20,8 @@ class DashSegmentsFD(FragmentFD):
 
     def real_download(self, filename, info_dict):
         requested_formats = [{**info_dict, **fmt} for fmt in info_dict.get('requested_formats', [])]
-        guarded = any(requires_native_dash(fmt) for fmt in [info_dict, *requested_formats])
+        formats = [(fmt, requires_native_dash(fmt)) for fmt in requested_formats or [info_dict]]
+        guarded = any(guard for _, guard in formats) or (bool(requested_formats) and requires_native_dash(info_dict))
         if info_dict.get('section_start') or info_dict.get('section_end'):
             if guarded:
                 self.report_error('Partial time sections are unsupported for native ranged DASH')
@@ -31,16 +32,14 @@ class DashSegmentsFD(FragmentFD):
             if info_dict.get('is_live'):
                 self.report_error('Live DASH videos are not supported')
                 return False
-            real_downloader = get_suitable_downloader(
+            real_downloader = None if guarded else get_suitable_downloader(
                 info_dict, self.params, None, protocol='dash_frag_urls', to_stdout=(filename == '-'))
-            if guarded:
-                real_downloader = None
 
         real_start = time.time()
 
         args = []
         try:
-            return self._download_formats(filename, info_dict, requested_formats, args, real_downloader, real_start)
+            return self._download_formats(filename, info_dict, formats, args, real_downloader, real_start)
         finally:
             primary_error = sys.exc_info()[0] is not None
             close_error = None
@@ -55,8 +54,8 @@ class DashSegmentsFD(FragmentFD):
             if close_error is not None and not primary_error:
                 raise close_error
 
-    def _download_formats(self, filename, info_dict, requested_formats, args, real_downloader, real_start):
-        for fmt in requested_formats or [info_dict]:
+    def _download_formats(self, filename, info_dict, formats, args, real_downloader, real_start):
+        for fmt, guarded in formats:
             # Re-extract if --load-info-json is used and 'fragments' was originally a generator
             # See https://github.com/yt-dlp/yt-dlp/issues/13906
             if isinstance(fmt['fragments'], str):
@@ -70,8 +69,7 @@ class DashSegmentsFD(FragmentFD):
                 'filename': fmt.get('filepath') or filename,
                 'live': 'is_from_start' if fmt.get('is_from_start') else fmt.get('is_live'),
                 'total_frags': fragment_count,
-                'dash_byte_ranges': has_dash_byte_ranges(fmt),
-                'dash_resume_guard': requires_native_dash(fmt),
+                'dash_resume_guard': guarded,
                 'dash_range_totals': {},
                 'dash_resource_validators': {},
                 'dash_effective_validators': {},

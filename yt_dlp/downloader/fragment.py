@@ -152,7 +152,6 @@ class FragmentFD(FileDownloader):
             fragment_info_dict['_dash_strict_resources'] = ctx['dash_strict_resources']
             fragment_info_dict['_dash_alias_targets'] = ctx['dash_alias_targets']
             fragment_info_dict['_dash_conflicting_resources'] = ctx['dash_conflicting_resources']
-            fragment_info_dict['_dash_guarded_ranges'] = ctx.get('dash_byte_ranges')
             # Sidefiles have no committed identity/content receipt. This also
             # covers a formerly ranged sidefile now used by an ordinary segment.
             for name in dict.fromkeys((fragment_filename, self.temp_name(fragment_filename))):
