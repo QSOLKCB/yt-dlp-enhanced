@@ -181,53 +181,47 @@ class FragmentFD(FileDownloader):
         ctx['dash_receipt'] = fragment_info_dict.get('_dash_receipt')
         return True
 
-    def _download_dash_cover_fragment(self, ctx, cover, filename, info):
-        # Bootstrap once, even with concurrent workers. Tagged responses
-        # need no snapshot; release the lock before their later downloads.
-        with cover['lock']:
-            if cover['mode'] == 'failed':
-                return False
-            if cover['mode'] is None:
-                # A failed bootstrap is terminal for this download, not a
-                # fresh retry budget for every waiting worker.
-                cover['mode'] = 'failed'
-                success, _ = ctx['dl'].download(filename, info)
-                if not success:
-                    return False
-                probe = info.get('_dash_receipt')
-                if probe is None:
-                    self.report_error('Missing DASH range response receipt')
-                    return False
-                if probe[2] is not None:
-                    cover['mode'] = 'tagged'
-                    return True
+    def _bootstrap_dash_cover(self, ctx, cover, filename, info):
+        # The caller holds the bootstrap lock. Probe observations stay private
+        # unless this tagged response becomes the first contributing fragment.
+        histories = ('_dash_resource_validators', '_dash_effective_validators', '_dash_range_totals',
+                     '_dash_strict_resources', '_dash_alias_targets', '_dash_conflicting_resources')
+        probe_info = {**info, **{name: info[name].copy() for name in histories}}
+        probe = None
+        headers = HTTPHeaderDict(info['http_headers'])
+        headers['Range'] = 'bytes=%d-%d' % (cover['start'], cover['end'] - 1)
+        snapshot_dl = HttpQuietDownloader(self.ydl, {
+            **ctx['dl'].params, 'continuedl': False, 'nopart': False,
+        })
 
-                self.try_remove(filename)
-                if os.path.lexists(filename):
-                    self.report_error('Unable to discard DASH probe sidefile')
-                    return False
-                # Discard the probe's observations as well as its bytes.
-                # The cover lock owns bootstrap and no snapshot fragment has
-                # been committed; a failed covering request may be retried.
-                with ctx['dash_range_lock']:
-                    ctx['dash_resource_validators'].clear()
-                    ctx['dash_effective_validators'].clear()
-                    ctx['dash_range_totals'].clear()
-                    ctx['dash_strict_resources'].clear()
-                    ctx['dash_alias_targets'].clear()
-                    ctx['dash_conflicting_resources'].clear()
-                # Every contributing byte now comes from one response.
-                headers = HTTPHeaderDict(info['http_headers'])
-                headers['Range'] = 'bytes=%d-%d' % (cover['start'], cover['end'] - 1)
-                snapshot_info = {
-                    'url': info['url'], 'http_headers': headers,
-                    '_strict_byte_range': True,
-                }
+        def report_retry(err, count, retries):
+            self.report_retry(err, count, retries, ctx['fragment_index'])
+
+        for retry in RetryManager(self.params.get('fragment_retries'), report_retry):
+            try:
+                if probe is None:
+                    if not ctx['dl'].download(filename, probe_info)[0]:
+                        return False
+                    probe = probe_info.get('_dash_receipt')
+                    if probe is None:
+                        self.report_error('Missing DASH range response receipt')
+                        return False
+                    if probe[2] is not None:
+                        for name in histories:
+                            info[name].update(probe_info[name])
+                        if probe_info.get('filetime'):
+                            info['filetime'] = probe_info['filetime']
+                        info['_dash_receipt'] = probe
+                        cover['mode'] = 'tagged'
+                        return True
+                    self.try_remove(filename)
+                    if os.path.lexists(filename):
+                        self.report_error('Unable to discard DASH probe sidefile')
+                        return False
+
+                snapshot_info = {'url': info['url'], 'http_headers': headers, '_strict_byte_range': True}
                 with tempfile.TemporaryDirectory(prefix='yt-dlp-dash-') as directory:
                     snapshot_file = os.path.join(directory, 'range')
-                    snapshot_dl = HttpQuietDownloader(self.ydl, {
-                        **ctx['dl'].params, 'continuedl': False, 'nopart': False,
-                    })
                     if not snapshot_dl.real_download(snapshot_file, snapshot_info):
                         return False
                     receipt = snapshot_info.get('_dash_receipt')
@@ -241,10 +235,24 @@ class FragmentFD(FileDownloader):
                         self.report_error('Incomplete DASH covering response')
                         return False
                 cover.update(mode='snapshot', data=snapshot, receipt=(receipt[0], receipt[1], None, receipt[3]))
-                first = True
-            else:
-                first = False
+                return True
+            except (HTTPError, IncompleteRead) as err:
+                retry.error = err
+        return False
 
+    def _download_dash_cover_fragment(self, ctx, cover, filename, info):
+        with cover['lock']:
+            first = cover['mode'] is None
+            if first:
+                # Exceptions, cancellation and exhausted retries are terminal
+                # for the waiters. Only this owner consumes bootstrap retries.
+                cover['mode'] = 'failed'
+                if not self._bootstrap_dash_cover(ctx, cover, filename, info):
+                    return False
+                if cover['mode'] == 'tagged':
+                    return True
+            elif cover['mode'] == 'failed':
+                return False
             if cover['mode'] == 'snapshot':
                 start, end, _ = parse_http_range(info['http_headers'].get('Range'))
                 content = cover['data'][start - cover['start']:end - cover['start'] + 1]
@@ -307,6 +315,8 @@ class FragmentFD(FileDownloader):
                 ctx['extra_state'] = {'dash_resume_version': 6, 'disabled': True}
             else:
                 if key not in validators:
+                    if not validators:
+                        ctx['dash_receipts_hash'] = hashlib.sha256()
                     self._hash_dash_receipt(ctx['dash_receipts_hash'], key, validator, total)
                     validators[key] = validator
                     totals[effective] = total
@@ -456,7 +466,7 @@ class FragmentFD(FileDownloader):
                 open_mode = 'wb'
                 ctx.update(
                     dash_prefix_hash=hashlib.sha256(), dash_content_hash=hashlib.sha256(),
-                    dash_receipts_hash=hashlib.sha256(), dash_committed_bytes=0, extra_state={'dash_resume_version': 6})
+                    dash_committed_bytes=0, extra_state={'dash_resume_version': 6})
                 ctx.pop('ytdl_corrupt', None)
                 ctx['dash_resource_validators'].clear()
                 ctx['dash_effective_validators'].clear()

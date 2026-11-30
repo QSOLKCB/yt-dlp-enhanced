@@ -159,6 +159,10 @@ class DASHRangeHandler(http.server.BaseHTTPRequestHandler):
             self.send_header('Location', '/versioned')
             self.end_headers()
             return
+        if self.headers.get('Range') == 'bytes=0-5' and getattr(self.server, 'cover_failures', 0):
+            self.server.cover_failures -= 1
+            self.send_error(self.server.cover_status)
+            return
         if self.path == '/ordinary-error':
             self.send_error(404)
             return
@@ -497,6 +501,28 @@ class TestDASHByteRanges(unittest.TestCase):
                     self.assertEqual((self.root / name).read_bytes(), b'AEFCD')
                     self.assertEqual(len(self.server.requests), 2)
                     self.assertEqual(self.server.requests[1], ('/data', 'bytes=0-5'))
+
+    def test_shared_snapshot_retry_budget(self):
+        self.server.etag = None
+        fragments = [{'path': 'data', 'byte_range': {'start': start, 'end': end}}
+                     for start, end in ((0, 1), (4, 6), (2, 4))]
+        for workers in (1, 2, 4, 8, 16):
+            for status, failures, retries in ((404, 1, 1), (416, 1, 1), (404, 2, 0), (416, 4, 3)):
+                with self.subTest(workers=workers, status=status, failures=failures, retries=retries):
+                    self.server.requests.clear()
+                    self.server.cover_failures = failures
+                    self.server.cover_status = status
+                    name = f'snapshot-{workers}-{status}-{retries}'
+                    params = {'concurrent_fragment_downloads': workers, 'fragment_retries': retries}
+                    if failures <= retries:
+                        self.assertTrue(self.download(self.info(fragments), name, **params))
+                        self.assertEqual((self.root / name).read_bytes(), b'AEFCD')
+                    else:
+                        with self.assertRaises(DownloadError):
+                            self.download(self.info(fragments), name, **params)
+                        self.assertFalse((self.root / name).exists())
+                    self.assertEqual(len(self.server.requests), 2 + min(failures, retries))
+                    self.assertEqual(list(self.root.glob(f'{name}.part-Frag*')), [])
 
     def test_mixed_resource_totals_rejected(self):
         for workers in (1, 2):
