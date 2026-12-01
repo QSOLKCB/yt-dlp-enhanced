@@ -1156,6 +1156,7 @@ The only reliable way to check if a site is supported is to try it.
  - **RENTV**: (**Currently broken**)
  - **RENTVArticle**: (**Currently broken**)
  - **Restudy**: (**Currently broken**)
+ - **RetinaLatina**
  - **Reuters**: (**Currently broken**)
  - **ReverbNation**
  - **RideHome**
