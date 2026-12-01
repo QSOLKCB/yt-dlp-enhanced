@@ -234,10 +234,14 @@ class FFmpegPostProcessor(PostProcessor):
             raise PostProcessingError('ffprobe and ffmpeg not found. Please install or provide the path using --ffmpeg-location')
         try:
             if use_ffprobe:
-                cmd = [self.probe_executable, '-show_streams']
+                cmd = [
+                    self.probe_executable,
+                    encodeArgument('-show_streams')]
                 basename = self.probe_basename
             else:
-                cmd = [self.executable, '-i']
+                cmd = [
+                    self.executable,
+                    encodeArgument('-i')]
                 basename = self.basename
             cmd.append(self._ffmpeg_filename_argument(path))
             self.write_debug(f'{basename} command line: {shell_quote(cmd)}')
