@@ -228,7 +228,7 @@ class XVideosQuickiesIE(InfoExtractor):
 
 class XVideosChannelIE(InfoExtractor):
     IE_NAME = 'xvideos:channel'
-    _VALID_URL = r'https?://(?P<domain>(?:[^/?#]+\.)?xvideos2?\.com)/(?:(?:profiles|amateur-channels)/)?(?P<id>[^/?#]+)(?:#.*)?$'
+    _VALID_URL = r'https?://(?P<domain>(?:[^/?#]+\.)?xvideos2?\.com)/(?:(?:profiles|amateur-channels)/)?(?P<id>[^/?#]+)(?!#quickies/)(?:#.*)?$'
 
     _TESTS = [{
         'url': 'https://www.xvideos.com/profiles/lili_love',
