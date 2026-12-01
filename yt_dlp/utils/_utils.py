@@ -1944,7 +1944,7 @@ def fix_xml_ampersands(xml_str):
 
     xml_str = _XML_OUT_OF_RANGE_RE.sub(_fix_out_of_range, xml_str)
     return re.sub(
-        r'&(?!(?:amp|lt|gt|apos|quot);|#[xX][0-9a-fA-F]{1,6};|#[0-9]{1,7};)',
+        r'&(?!amp;|lt;|gt;|apos;|quot;|#x[0-9a-fA-F]+;|#[0-9]+;)',
         '&amp;',
         xml_str,
     )
