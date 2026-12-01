@@ -720,7 +720,8 @@ class BiliBiliIE(BilibiliBaseIE):
             'timestamp': 1791775129,
             'upload_date': '20261012',
             '_old_archive_ids': ['bilibili 117425764829567_part1'],
-        }, {
+        },
+    }, {
         'note': 'video with collaborators',
         'url': 'https://www.bilibili.com/video/BV1449oBzE4F/',
         'info_dict': {
