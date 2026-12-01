@@ -2,12 +2,10 @@ import functools
 import itertools
 import json
 import re
-import urllib.parse
 import uuid
 
 from .common import InfoExtractor
 from ..networking.exceptions import HTTPError
-from ..networking.impersonate import ImpersonateTarget
 from ..utils import (
     ExtractorError,
     bug_reports_message,

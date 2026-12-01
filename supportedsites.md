@@ -182,7 +182,7 @@ The only reliable way to check if a site is supported is to try it.
  - **BleacherReport**: (**Currently broken**)
  - **BleacherReportCMS**: (**Currently broken**)
  - **blerp**
- - **blogger.com**
+ - **Blogger**
  - **Bloomberg**
  - **BlueBillywig**
  - **Bluesky**
@@ -286,6 +286,7 @@ The only reliable way to check if a site is supported is to try it.
  - **cpac:playlist**
  - **Cracked**
  - **Craftsy**
+ - **CrazyGames**
  - **croatian.film**
  - **CrooksAndLiars**
  - **CrowdBunker**
@@ -587,8 +588,8 @@ The only reliable way to check if a site is supported is to try it.
  - **InfoQ**
  - **Instagram**
  - **instagram:story**
- - **instagram:tag**: Instagram hashtag search URLs
- - **instagram:user**: Instagram user profile (**Currently broken**)
+ - **instagram:tag**: Instagram hashtag search URLs (**Currently broken**)
+ - **instagram:user**: Instagram user profile
  - **InstagramIOS**: IOS instagram:// URL
  - **Internazionale**
  - **InvestigationDiscovery**
@@ -1650,7 +1651,7 @@ The only reliable way to check if a site is supported is to try it.
  - **WeverseMediaTab**: [*weverse*](## "netrc machine")
  - **WeverseMoment**: [*weverse*](## "netrc machine")
  - **WeVidi**
- - **whowatch**: (**Currently broken**)
+ - **whowatch**: ふわっち
  - **Whyp**
  - **Wibes**
  - **wikimedia.org**
@@ -1690,6 +1691,7 @@ The only reliable way to check if a site is supported is to try it.
  - **XMinus**: (**Currently broken**)
  - **XNXX**
  - **XVideos**
+ - **xvideos:channel**
  - **xvideos:quickies**
  - **XXXYMovies**
  - **yahoo**

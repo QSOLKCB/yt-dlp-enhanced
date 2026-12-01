@@ -2361,8 +2361,8 @@ from .xinpianchang import XinpianchangIE
 from .xminus import XMinusIE
 from .xnxx import XNXXIE
 from .xvideos import (
-    XVideosIE,
     XVideosChannelIE,
+    XVideosIE,
     XVideosQuickiesIE,
 )
 from .xxxymovies import XXXYMoviesIE
