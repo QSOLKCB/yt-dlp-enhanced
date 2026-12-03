@@ -6,7 +6,6 @@ import io
 import logging
 import ssl
 import sys
-from email.message import Message
 
 from ._helper import (
     create_connection,
