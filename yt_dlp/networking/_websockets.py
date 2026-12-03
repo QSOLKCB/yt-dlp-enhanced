@@ -6,7 +6,6 @@ import io
 import logging
 import ssl
 import sys
-from email.message import Message
 
 from ._helper import (
     create_connection,
@@ -67,7 +66,7 @@ class WebsocketsResponseAdapter(WebSocketResponse):
         super().__init__(
             fp=io.BytesIO(ws.response.body or b''),
             url=url,
-            headers=headers,
+            headers=ws.response.headers,
             status=ws.response.status_code,
             reason=ws.response.reason_phrase,
         )
