@@ -51,6 +51,15 @@ with contextlib.suppress(Exception):
     websockets.sync.connection.Connection.recv_exc = None
 
 
+class _HeaderPairs:
+
+    def __init__(self, headers):
+        self._pairs = list(headers.raw_items())
+
+    def items(self):
+        return self._pairs
+
+
 class WebsocketsResponseAdapter(WebSocketResponse):
 
     @classmethod
@@ -66,7 +75,7 @@ class WebsocketsResponseAdapter(WebSocketResponse):
         super().__init__(
             fp=io.BytesIO(ws.response.body or b''),
             url=url,
-            headers=ws.response.headers,
+            headers=_HeaderPairs(ws.response.headers),
             status=ws.response.status_code,
             reason=ws.response.reason_phrase,
         )
@@ -194,7 +203,7 @@ class WebsocketsRH(WebSocketRequestHandler):
                     Response(
                         fp=io.BytesIO(status_error.response.body),
                         url=request.url,
-                        headers=status_error.response.headers,
+                        headers=_HeaderPairs(status_error.response.headers),
                         status=status_error.response.status_code,
                         reason=status_error.response.reason_phrase),
                 ) from e
