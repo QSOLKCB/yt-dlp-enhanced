@@ -1946,7 +1946,12 @@ def fix_xml_ampersands(xml_str):
     """Replace all the '&' by '&amp;' in XML"""
     def _fix_out_of_range(m):
         hex_val, dec_val = m.group(1), m.group(2)
-        val = int(hex_val, 16) if hex_val is not None else int(dec_val, 10)
+        digits = (hex_val if hex_val is not None else dec_val).lstrip('0')
+        base, max_digits = (16, 6) if hex_val is not None else (10, 7)
+        # Bound integer conversion without rejecting valid zero-padded references.
+        if len(digits) > max_digits:
+            return f'&amp;{m.group(0)[1:]}'
+        val = int(digits or '0', base)
         return f'&amp;{m.group(0)[1:]}' if val > 0x10FFFF else m.group(0)
 
     xml_str = _XML_OUT_OF_RANGE_RE.sub(_fix_out_of_range, xml_str)
