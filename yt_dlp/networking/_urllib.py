@@ -203,7 +203,15 @@ class RedirectHandler(urllib.request.HTTPRedirectHandler):
     3. https://github.com/python/cpython/issues/91306
     """
 
-    http_error_301 = http_error_303 = http_error_307 = http_error_308 = urllib.request.HTTPRedirectHandler.http_error_302
+    def http_error_302(self, req, fp, code, msg, headers):
+        try:
+            return super().http_error_302(req, fp, code, msg, headers)
+        except ValueError:
+            # Malformed redirect URLs may fail before urllib closes the response.
+            fp.close()
+            raise
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
     @staticmethod
     def _should_strip_auth(old_url, new_url):

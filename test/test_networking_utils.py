@@ -8,6 +8,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import contextlib
 import copy
 import io
 import random
@@ -232,7 +233,7 @@ class TestHTTPHeaderNames:
                 headers |= {name: 'invalid'}
         assert headers == {'Authorization': 'Bearer synthetic'}
 
-    @pytest.mark.parametrize('copier', [lambda h: HTTPHeaderDict(h), lambda h: h.copy(), copy.copy, copy.deepcopy])
+    @pytest.mark.parametrize('copier', [HTTPHeaderDict, lambda h: h.copy(), copy.copy, copy.deepcopy])
     def test_string_names_and_copies(self, copier):
         headers = copier(HTTPHeaderDict({'aUtHoRiZaTiOn': b' synthetic ', 'X-Test': 3}))
         headers.update({'AUTHORIZATION': 'replacement'})
@@ -295,7 +296,10 @@ class TestHTTPHeaderNames:
         from yt_dlp.networking._urllib import UrllibRH
 
         headers = {name: 'Bearer synthetic'}
-        with patch('socket.socket.connect') as connect:
+        warning = (
+            pytest.warns(DeprecationWarning, match=r'Passing a urllib\.request\.Request object to YoutubeDL\.urlopen')
+            if operation == 'deprecated' else contextlib.nullcontext())
+        with patch('socket.socket.connect') as connect, warning:
             with pytest.raises(TypeError, match='HTTP header names must be strings'):
                 if operation == 'constructor':
                     Request('http://127.0.0.1/', headers=headers)

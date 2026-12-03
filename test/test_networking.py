@@ -929,7 +929,8 @@ class TestRequestHandlerMisc:
 @pytest.mark.parametrize('handler', ['Urllib'], indirect=True)
 class TestUrllibRedirectAuthorization:
     @pytest.fixture(scope='class')
-    def redirect_servers(self):
+    @classmethod
+    def redirect_servers(cls):
         events, routes = [], {}
 
         class RedirectRequestHandler(http.server.BaseHTTPRequestHandler):
@@ -1057,7 +1058,7 @@ class TestUrllibRedirectAuthorization:
         assert destination['host'].lower() == expected_url.netloc.lower()
         assert destination['headers']['Authorization'] == ('Bearer SYNTHETIC' if retain_auth else None)
         assert destination['headers']['Cookie'] is None
-        expected_method = 'GET' if status == 303 or method == 'POST' and status in (301, 302) else method
+        expected_method = 'GET' if status == 303 or (method == 'POST' and status in (301, 302)) else method
         assert destination['method'] == expected_method
         expected_body = data if expected_method == method else None
         assert destination['body'] == (expected_body or b'')
@@ -1103,6 +1104,35 @@ class TestUrllibRedirectAuthorization:
                 exc_info.value.response.close()
         assert len(events) == 1
         assert events[0]['headers']['Authorization'] == 'Bearer SYNTHETIC'
+
+    @pytest.mark.parametrize('status', (301, 302, 303, 307, 308))
+    def test_malformed_redirect_closes_response(
+            self, handler, redirect_capture, monkeypatch, status):
+        from yt_dlp.networking._urllib import HTTPHandler
+
+        events, routes = redirect_capture
+        routes['/start'] = status, 'http://[not-an-ip]/end'
+        responses = []
+        original_open = HTTPHandler.http_open
+
+        def capture_response(self, request):
+            response = original_open(self, request)
+            responses.append(response)
+            return response
+
+        monkeypatch.setattr(HTTPHandler, 'http_open', capture_response)
+
+        try:
+            with handler(proxies={}, timeout=2) as rh:
+                with pytest.raises(RequestError):
+                    validate_and_send(rh, Request('http://origin.test/start'))
+
+            assert len(events) == 1
+            assert len(responses) == 1
+            assert responses[0].closed
+        finally:
+            for response in responses:
+                response.close()
 
     @pytest.mark.parametrize('source,target,expected_cookie', [
         ('http://origin.test', 'http://origin.test/end', 'plain=SYNTHETIC'),
