@@ -205,6 +205,27 @@ class RedirectHandler(urllib.request.HTTPRedirectHandler):
 
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = urllib.request.HTTPRedirectHandler.http_error_302
 
+    @staticmethod
+    def _should_strip_auth(old_url, new_url):
+        default_ports = {'http': 80, 'https': 443}
+        try:
+            old = urllib.parse.urlsplit(normalize_url(old_url))
+            new = urllib.parse.urlsplit(normalize_url(new_url))
+            old_port = old.port if old.port is not None else default_ports.get(old.scheme)
+            new_port = new.port if new.port is not None else default_ports.get(new.scheme)
+        except ValueError:
+            # Leave malformed redirect validation to the normal request handling.
+            return True
+        if old.hostname != new.hostname or old.scheme not in ('http', 'https') or new.scheme not in ('http', 'https'):
+            return True
+
+        # Match requests' compatibility exception for same-host standard-port
+        # HTTP to HTTPS upgrades. This is allowed forwarding, not same-origin.
+        if old.scheme == 'http' and old_port == 80 and new.scheme == 'https' and new_port == 443:
+            return False
+
+        return (old.scheme, old_port) != (new.scheme, new_port)
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if code not in (301, 302, 303, 307, 308):
             raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
@@ -215,6 +236,8 @@ class RedirectHandler(urllib.request.HTTPRedirectHandler):
         # however in practice some may set it in normal headers anyway.
         # We will remove it here to prevent any leaks.
         remove_headers = ['Cookie']
+        if req.has_header('Authorization') and self._should_strip_auth(req.full_url, newurl):
+            remove_headers.append('Authorization')
 
         new_method = get_redirect_method(req.get_method(), code)
         # only remove payload if method changed (e.g. POST to GET)

@@ -927,6 +927,205 @@ class TestRequestHandlerMisc:
 
 
 @pytest.mark.parametrize('handler', ['Urllib'], indirect=True)
+class TestUrllibRedirectAuthorization:
+    @pytest.fixture(scope='class')
+    def redirect_servers(self):
+        events, routes = [], {}
+
+        class RedirectRequestHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def handle_request(self):
+                self.connection.settimeout(2)
+                length = int(self.headers.get('Content-Length', 0))
+                assert 0 <= length <= 1024
+                events.append({
+                    'scheme': self.server.scheme,
+                    'host': self.headers['Host'],
+                    'method': self.command,
+                    'body': self.rfile.read(length),
+                    'headers': self.headers,
+                })
+                status, location = routes.get(self.path, (200, None))
+                self.send_response(status)
+                if location:
+                    self.send_header('Location', location)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+
+            do_GET = do_POST = do_PUT = handle_request
+
+        servers = {}
+        threads = []
+        try:
+            for name in ('http', 'http_other_port', 'https'):
+                server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), RedirectRequestHandler)
+                servers[name] = server
+                server.scheme = 'https' if name == 'https' else 'http'
+                if server.scheme == 'https':
+                    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                    context.load_cert_chain(os.path.join(TEST_DIR, 'testcert.pem'))
+                    server.socket = context.wrap_socket(server.socket, server_side=True)
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                threads.append(thread)
+            yield servers, events, routes
+        finally:
+            for server in servers.values():
+                server.shutdown()
+                server.server_close()
+            for thread in threads:
+                thread.join(timeout=2)
+
+    @pytest.fixture
+    def redirect_capture(self, redirect_servers, monkeypatch):
+        from yt_dlp.networking import _urllib
+
+        servers, events, routes = redirect_servers
+        events.clear()
+        routes.clear()
+        create_http_connection = _urllib._create_http_connection
+
+        def create_connection(http_class, *args, **kwargs):
+            connection = create_http_connection(http_class, *args, **kwargs)
+            connect = connection._create_connection
+
+            def connect_loopback(address, *args, **kwargs):
+                # Keep the logical URL, Host header and TLS intact. Only remap the
+                # socket endpoint, avoiding DNS and binding privileged ports 80/443.
+                assert address[0].lower() in ('origin.test', 'other.test', 'origin.test.', 'xn--tst-qla.test')
+                assert address[1] in (0, 80, 443, 8080, 8081, 8443)
+                server = servers['https' if isinstance(connection, http.client.HTTPSConnection)
+                                 else 'http_other_port' if address[1] == 8081 else 'http']
+                return connect(('127.0.0.1', http_server_port(server)), *args, **kwargs)
+
+            connection._create_connection = connect_loopback
+            return connection
+
+        monkeypatch.setattr(_urllib, '_create_http_connection', create_connection)
+        return events, routes
+
+    @pytest.mark.parametrize('status', (301, 302, 303, 307, 308))
+    @pytest.mark.parametrize('method', ('GET', 'POST', 'PUT'))
+    @pytest.mark.parametrize('source,target,retain_auth', [
+        ('http://origin.test', '/end', True),
+        ('http://origin.test', 'end', True),
+        ('http://origin.test', 'http://origin.test/end', True),
+        ('http://ORIGIN.test', 'http://origin.TEST/end', True),
+        ('http://täst.test', 'http://XN--TST-QLA.test/end', True),
+        ('http://origin.test', 'http://origin.test:80/end', True),
+        ('http://origin.test:80', 'http://origin.test/end', True),
+        ('https://origin.test', 'https://origin.test:443/end', True),
+        ('https://origin.test:443', 'https://origin.test/end', True),
+        ('http://origin.test:8080', 'http://origin.test:8080/end', True),
+        ('https://origin.test:8443', 'https://origin.test:8443/end', True),
+        ('http://origin.test', 'http://other.test/end', False),
+        ('http://origin.test', '//other.test/end', False),
+        ('http://origin.test', 'http://origin.test./end', False),
+        ('http://origin.test:8080', 'http://origin.test:8081/end', False),
+        ('http://origin.test', 'http://origin.test:0/end', False),
+        ('http://origin.test:0', 'http://origin.test/end', False),
+        # Compatibility exception: these upgrades are allowed, but are not same-origin.
+        ('http://origin.test', 'https://origin.test/end', True),
+        ('http://origin.test:80', 'https://origin.test/end', True),
+        ('http://origin.test', 'https://origin.test:443/end', True),
+        ('http://origin.test:80', 'https://origin.test:443/end', True),
+        ('http://origin.test:8080', 'https://origin.test/end', False),
+        ('http://origin.test', 'https://origin.test:8443/end', False),
+        ('http://origin.test:8080', 'https://origin.test:8080/end', False),
+        ('https://origin.test', 'http://origin.test/end', False),
+        ('https://origin.test:443', 'http://origin.test:80/end', False),
+        ('https://origin.test:8443', 'http://origin.test:8443/end', False),
+        ('http://origin.test', 'https://other.test/end', False),
+    ])
+    def test_redirect_authorization(self, handler, redirect_capture, status, method, source, target, retain_auth):
+        events, routes = redirect_capture
+        routes['/start'] = status, target
+        data = b'synthetic body' if method in ('POST', 'PUT') else None
+        headers = {'aUtHoRiZaTiOn': 'Bearer SYNTHETIC', 'Cookie': 'explicit=SYNTHETIC'}
+        if data:
+            headers['Content-Type'] = 'application/test'
+        with handler(proxies={}, verify=False, timeout=2) as rh:
+            validate_and_send(rh, Request(f'{source}/start', method=method, data=data, headers=headers)).close()
+
+        assert len(events) == 2
+        assert events[0]['headers']['Authorization'] == 'Bearer SYNTHETIC'
+        destination = events[1]
+        expected_url = urllib.parse.urlsplit(urllib.parse.urljoin(f'{source}/start', target))
+        assert destination['scheme'] == expected_url.scheme
+        assert destination['host'].lower() == expected_url.netloc.lower()
+        assert destination['headers']['Authorization'] == ('Bearer SYNTHETIC' if retain_auth else None)
+        assert destination['headers']['Cookie'] is None
+        expected_method = 'GET' if status == 303 or method == 'POST' and status in (301, 302) else method
+        assert destination['method'] == expected_method
+        expected_body = data if expected_method == method else None
+        assert destination['body'] == (expected_body or b'')
+        assert destination['headers']['Content-Type'] == ('application/test' if expected_body else None)
+        assert destination['headers']['Content-Length'] == (str(len(expected_body)) if expected_body else None)
+
+    @pytest.mark.parametrize('status', (301, 302, 303, 307, 308))
+    @pytest.mark.parametrize('global_auth', (False, True))
+    def test_redirect_authorization_no_restore(self, handler, redirect_capture, status, global_auth):
+        events, routes = redirect_capture
+        routes.update({
+            '/start': (status, 'http://other.test/middle'),
+            '/middle': (status, 'http://origin.test/end'),
+        })
+        headers = {'Authorization': 'Bearer SYNTHETIC'}
+        with handler(proxies={}, timeout=2, headers=headers if global_auth else {}) as rh:
+            validate_and_send(rh, Request('http://origin.test/start', headers={} if global_auth else headers)).close()
+        assert [event['headers']['Authorization'] for event in events] == ['Bearer SYNTHETIC', None, None]
+        assert [event['host'] for event in events] == ['origin.test', 'other.test', 'origin.test']
+
+    @pytest.mark.parametrize('target', ('/end', 'http://other.test/end', 'https://origin.test/end'))
+    def test_redirect_without_authorization(self, handler, redirect_capture, target):
+        events, routes = redirect_capture
+        routes['/start'] = 302, target
+        with handler(proxies={}, verify=False, timeout=2) as rh:
+            validate_and_send(rh, Request('http://origin.test/start')).close()
+        assert [event['headers']['Authorization'] for event in events] == [None, None]
+
+    @pytest.mark.parametrize('target,error', [
+        ('http://origin.test:invalid/end', RequestError),
+        ('http://[not-an-ip]/end', RequestError),
+        ('data:text/plain,synthetic', HTTPError),
+        ('file:///synthetic', HTTPError),
+    ])
+    def test_redirect_authorization_invalid_target(self, handler, redirect_capture, target, error):
+        events, routes = redirect_capture
+        routes['/start'] = 302, target
+        with handler(proxies={}, timeout=2) as rh:
+            with pytest.raises(error) as exc_info:
+                validate_and_send(rh, Request('http://origin.test/start', headers={'Authorization': 'Bearer SYNTHETIC'}))
+            if isinstance(exc_info.value, HTTPError):
+                assert exc_info.value.status == 302
+                exc_info.value.response.close()
+        assert len(events) == 1
+        assert events[0]['headers']['Authorization'] == 'Bearer SYNTHETIC'
+
+    @pytest.mark.parametrize('source,target,expected_cookie', [
+        ('http://origin.test', 'http://origin.test/end', 'plain=SYNTHETIC'),
+        ('http://origin.test:8080', 'http://origin.test:8081/end', 'plain=SYNTHETIC'),
+        ('http://origin.test', 'https://origin.test/end', 'plain=SYNTHETIC; secure=SYNTHETIC'),
+        ('https://origin.test', 'http://origin.test/end', 'plain=SYNTHETIC'),
+        ('http://origin.test', 'http://other.test/end', None),
+    ])
+    def test_redirect_authorization_cookie_scope(self, handler, redirect_capture, source, target, expected_cookie):
+        events, routes = redirect_capture
+        routes['/start'] = 302, target
+        cookiejar = YoutubeDLCookieJar()
+        for name, secure in (('plain', False), ('secure', True)):
+            cookiejar.set_cookie(http.cookiejar.Cookie(
+                0, name, 'SYNTHETIC', None, False, 'origin.test', False, False,
+                '/', True, secure, None, True, None, None, {}))
+        with handler(proxies={}, verify=False, timeout=2, cookiejar=cookiejar) as rh:
+            validate_and_send(rh, Request(f'{source}/start', headers={'Authorization': 'Bearer SYNTHETIC'})).close()
+        assert len(events) == 2
+        assert events[1]['headers']['Cookie'] == expected_cookie
+
+
+@pytest.mark.parametrize('handler', ['Urllib'], indirect=True)
 class TestUrllibRequestHandler(TestRequestHandlerBase):
     def test_file_urls(self, handler):
         # See https://github.com/ytdl-org/youtube-dl/issues/8227
