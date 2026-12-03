@@ -1939,7 +1939,7 @@ def month_by_abbreviation(abbrev):
         return None
 
 
-_XML_OUT_OF_RANGE_RE = re.compile(r'&#(?:[xX]([0-9a-fA-F]{1,6})|([0-9]{1,7}));')
+_XML_OUT_OF_RANGE_RE = re.compile(r'&#(?:[xX]([0-9a-fA-F]+)|([0-9]+));')
 
 
 def fix_xml_ampersands(xml_str):
