@@ -145,6 +145,7 @@ from yt_dlp.utils.networking import (
     escape_rfc3986,
     normalize_url,
     remove_dot_segments,
+    resolve_url_reference,
 )
 
 
@@ -911,6 +912,17 @@ class TestUtil(unittest.TestCase):
             'http://example.com/path', {'test': '第二行тест'})),
             parse_qs('http://example.com/path?test=%E7%AC%AC%E4%BA%8C%E8%A1%8C%D1%82%D0%B5%D1%81%D1%82'))
 
+    def test_update_encoded_query(self):
+        url = 'http://example.com/a;?k=1&&b=%2f+%20&k=2&bare&empty=#id'
+        self.assertEqual(update_url_query(url, 'c=&c&d=%2B'),
+                         'http://example.com/a;?k=1&&b=%2f+%20&k=2&bare&empty=&c=&c&d=%2B#id')
+        self.assertEqual(update_url_query(url, '%6B=&b=a%26b&k'),
+                         'http://example.com/a;?&bare&empty=&%6B=&b=a%26b&k#id')
+        self.assertEqual(update_url_query(url, {'k': ['3', '4'], 'empty': []}),
+                         'http://example.com/a;?k=3&k=4&&b=%2f+%20&bare#id')
+        self.assertEqual(update_url_query('http://example.com/a?#f', {'gone': []}), 'http://example.com/a?#f')
+        self.assertEqual(update_url_query('http://example.com/a#f', 'v=1#2'), 'http://example.com/a?v=1%232#f')
+
     def test_multipart_encode(self):
         self.assertEqual(
             multipart_encode({b'field': b'value'}, boundary='AAAAAA')[0],
@@ -1133,11 +1145,39 @@ class TestUtil(unittest.TestCase):
             normalize_url('http://тест.рф/абв?абв=абв#абв'),
             'http://xn--e1aybc.xn--p1ai/%D0%B0%D0%B1%D0%B2?%D0%B0%D0%B1%D0%B2=%D0%B0%D0%B1%D0%B2#%D0%B0%D0%B1%D0%B2',
         )
+        for query in ('?', '?#part', '?signature=%3F?', '#fragment?'):
+            url = f'https://example.com/f{query}'
+            self.assertEqual(normalize_url(url), url)
+
         self.assertEqual(normalize_url('http://vimeo.com/56015672#at=0'), 'http://vimeo.com/56015672#at=0')
 
         self.assertEqual(normalize_url('http://www.example.com/../a/b/../c/./d.html'), 'http://www.example.com/a/c/d.html')
         self.assertEqual(normalize_url('file:///..//dir/media/video.mp4'), 'file:///dir/media/video.mp4')
         self.assertEqual(normalize_url('file:////server/share/dir/../video.mp4'), 'file:////server/share/video.mp4')
+
+    def test_normalize_url_path_parameters(self):
+        for path in ('clip;', 'clip;;', 'clip;row=2', 'clip%3B', '..;row=2', '.;row=2',
+                     '..;', '.;', 'dir;p//clip;?', 'clip;?sig=%2F#part'):
+            with self.subTest(path=path):
+                self.assertEqual(normalize_url(f'https://example.org/b/./tmp/../{path}'), f'https://example.org/b/{path}')
+
+    def test_resolve_url_reference(self):
+        base = 'https://example.org/d//index?sig=a%2Fb'
+        for ref, expected in (
+                ('clip', '/d//clip'), ('p///clip?sig=%2F', '/d//p///clip?sig=%2F'),
+                ('./x/../clip', '/d//clip'), ('../clip', '/d/clip'),
+                ('/f//clip?', '/f//clip?'), ('?new', '/d//index?new'),
+                ('?', '/d//index?'), ('#t', '/d//index?sig=a%2Fb#t'),
+                ('.//x', '/d///x')):
+            with self.subTest(ref=ref):
+                self.assertEqual(resolve_url_reference(base, ref), 'https://example.org' + expected)
+        self.assertEqual(resolve_url_reference(base, '//other.test/a//b'), 'https://other.test/a//b')
+        self.assertEqual(resolve_url_reference(base, 'https://other.test/p/../a'), 'https://other.test/a')
+        self.assertEqual(resolve_url_reference(base, '  //other.test/path'), 'https://other.test/path')
+        self.assertEqual(resolve_url_reference(base, '../../..//path'), 'https://example.org//path')
+        for ref in ('///path', '////path', 'https:////path', '//:80/path', 'https://:443/path'):
+            with self.subTest(ref=ref), self.assertRaisesRegex(ValueError, 'authority'):
+                resolve_url_reference(base, ref)
 
     def test_remove_dot_segments(self):
         self.assertEqual(remove_dot_segments('/a/b/c/./../../g'), '/a/g')

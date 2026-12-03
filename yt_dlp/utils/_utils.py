@@ -755,16 +755,30 @@ def sanitize_url(url, *, scheme='http'):
     return url
 
 
+def has_empty_query(url):
+    return '?' in url and url.partition('#')[0].partition('?')[1:] == ('?', '')
+
+
+def preserve_empty_query(url, reference, base=''):
+    # Python's parsed URL tuples use the same value for absent and empty queries.
+    # A fragment-only reference inherits the base query (RFC 3986 section 5.2).
+    if has_empty_query(reference) or (
+            not reference.partition('#')[0] and has_empty_query(base)):
+        target, delimiter, fragment = url.partition('#')
+        return target.partition('?')[0] + '?' + delimiter + fragment
+    return url
+
+
 def extract_basic_auth(url):
     parts = urllib.parse.urlsplit(url)
     if parts.username is None:
         return url, None
-    url = urllib.parse.urlunsplit(parts._replace(netloc=(
+    stripped = urllib.parse.urlunsplit(parts._replace(netloc=(
         parts.hostname if parts.port is None
         else f'{parts.hostname}:{parts.port}')))
     auth_payload = base64.b64encode(
         ('{}:{}'.format(parts.username, parts.password or '')).encode())
-    return url, f'Basic {auth_payload.decode()}'
+    return preserve_empty_query(stripped, url), f'Basic {auth_payload.decode()}'
 
 
 def expand_path(s):
@@ -2031,7 +2045,7 @@ def urljoin(base, path):
     if not isinstance(base, str) or not re.match(
             r'^(?:https?:)?//', base):
         return None
-    return urllib.parse.urljoin(base, path)
+    return preserve_empty_query(urllib.parse.urljoin(base, path), path, base)
 
 
 @partial_application
@@ -2625,25 +2639,59 @@ def urlencode_postdata(*args, **kargs):
     return urllib.parse.urlencode(*args, **kargs).encode('ascii')
 
 
+def _merge_url_query(query, update):
+    # Decode only field names for comparison. Unchanged fields may be signed,
+    # interleaved, bare, or empty, so retain their literal spelling and order.
+    def field_name(field):
+        return urllib.parse.unquote_plus(field.partition('=')[0], errors='surrogateescape')
+
+    if isinstance(update, str):
+        # The caller supplied a query component. Keep its fields together and
+        # protect delimiters outside the query grammar, particularly '#'.
+        extra = urllib.parse.quote(update, safe="!$&'()*+,;=:@/?%")
+        replacements = dict.fromkeys(field_name(field) for field in extra.split('&') if field)
+    else:
+        extra = None
+        replacements = {key: urllib.parse.urlencode({key: value}, doseq=True) for key, value in update.items()}
+
+    fields = []
+    for field in query.split('&') if query else ():
+        if field and (key := field_name(field)) in replacements:
+            if replacements[key]:
+                fields.append(replacements[key])
+                replacements[key] = None
+        else:
+            fields.append(field)
+    fields.extend(filter(None, replacements.values()))
+    if extra:
+        fields.append(extra)
+    return '&'.join(fields)
+
+
 @partial_application
 def update_url(url, *, query_update=None, **kwargs):
     """Replace URL components specified by kwargs
        @param url           str or parse url tuple
-       @param query_update  update query
+       @param query_update  mapping of replacement values, or an encoded query string to append, replacing matching keys
        @returns             str
     """
+    original_url = url
     if isinstance(url, str):
         if not kwargs and not query_update:
             return url
-        else:
+        # Keep the final path parameter when replacing other components. A path
+        # or params override uses the legacy separate params field.
+        if 'path' in kwargs or 'params' in kwargs:
             url = urllib.parse.urlparse(url)
+        else:
+            url = urllib.parse.urlsplit(url)
     if query_update:
         assert 'query' not in kwargs, 'query_update and query cannot be specified at the same time'
-        kwargs['query'] = urllib.parse.urlencode({
-            **urllib.parse.parse_qs(url.query),
-            **query_update,
-        }, True)
-    return urllib.parse.urlunparse(url._replace(**kwargs))
+        kwargs['query'] = _merge_url_query(url.query, query_update)
+    result = url._replace(**kwargs).geturl()
+    if query_update and not kwargs['query'] and isinstance(original_url, str):
+        return preserve_empty_query(result, original_url)
+    return result
 
 
 @partial_application

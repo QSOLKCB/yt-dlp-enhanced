@@ -115,6 +115,8 @@ class FragmentFD(FileDownloader):
             'http_headers': headers or info_dict.get('http_headers'),
             'request_data': request_data,
             'ctx_id': ctx.get('ctx_id'),
+            '_dash_guarded': ctx.get('dash_guarded', False),
+            **({'_strict_byte_range': True} if info_dict.get('_strict_byte_range') else {}),
         }
         frag_resume_len = 0
         if ctx['dl'].params.get('continuedl', True):
@@ -126,6 +128,8 @@ class FragmentFD(FileDownloader):
             return False
         if fragment_info_dict.get('filetime'):
             ctx['fragment_filetime'] = fragment_info_dict.get('filetime')
+        if observation := fragment_info_dict.get('_dash_observation'):
+            ctx['dash_observation'] = observation
         ctx['fragment_filename_sanitized'] = fragment_filename
         return True
 
@@ -144,15 +148,15 @@ class FragmentFD(FileDownloader):
         return frag_content
 
     def _append_fragment(self, ctx, frag_content):
-        try:
-            ctx['dest_stream'].write(frag_content)
-            ctx['dest_stream'].flush()
-        finally:
-            if self.__do_ytdl_file(ctx):
-                self._write_ytdl_file(ctx)
-            if not self.params.get('keep_fragments', False):
-                self.try_remove(ctx['fragment_filename_sanitized'])
-            del ctx['fragment_filename_sanitized']
+        written = ctx['dest_stream'].write(frag_content)
+        if written != len(frag_content):
+            raise OSError('Incomplete aggregate fragment write')
+        ctx['dest_stream'].flush()
+        if self.__do_ytdl_file(ctx):
+            self._write_ytdl_file(ctx)
+        if not self.params.get('keep_fragments', False):
+            self.try_remove(ctx['fragment_filename_sanitized'])
+        del ctx['fragment_filename_sanitized']
 
     def _prepare_frag_download(self, ctx):
         if not ctx.setdefault('live', False):
@@ -177,7 +181,11 @@ class FragmentFD(FileDownloader):
 
         # Establish possible resume length
         resume_len = self.filesize_or_none(tmpfilename)
-        if resume_len > 0:
+        if ctx.get('dash_guarded'):
+            if resume_len:
+                raise DownloadError('Native DASH staging is not fresh')
+            resume_len = 0
+        elif resume_len > 0:
             open_mode = 'ab'
 
         # Should be initialized before ytdl file check
@@ -300,7 +308,8 @@ class FragmentFD(FileDownloader):
             self.report_error('The downloaded file is empty')
             return False
         elif to_file:
-            self.try_rename(ctx['tmpfilename'], ctx['filename'])
+            if not self.try_rename(ctx['tmpfilename'], ctx['filename']):
+                return False
             filetime = ctx.get('fragment_filetime')
             if self.params.get('updatetime') and filetime:
                 with contextlib.suppress(Exception):
@@ -446,6 +455,8 @@ class FragmentFD(FileDownloader):
             byte_range = fragment.get('byte_range')
             if byte_range:
                 headers['Range'] = 'bytes=%d-%d' % (byte_range['start'], byte_range['end'] - 1)
+            fragment_info = ({**info_dict, '_strict_byte_range': True}
+                             if fragment.get('_strict_byte_range') else info_dict)
 
             # Never skip the first fragment
             fatal = is_fatal(fragment.get('index') or (frag_index - 1))
@@ -460,7 +471,7 @@ class FragmentFD(FileDownloader):
                 try:
                     ctx['fragment_count'] = fragment.get('fragment_count')
                     if not self._download_fragment(
-                            ctx, fragment['url'], info_dict, headers, info_dict.get('request_data')):
+                            ctx, fragment['url'], fragment_info, headers, info_dict.get('request_data')):
                         return
                 except (HTTPError, IncompleteRead) as err:
                     retry.error = err
