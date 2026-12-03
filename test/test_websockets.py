@@ -373,6 +373,7 @@ class TestWebsSocketRequestHandlerConformance:
         with handler() as rh:
             ws = ws_validate_and_send(rh, Request(f'{self.ws_base_url}/multi_value_headers'))
             assert ws.headers.get_all('Set-Cookie') == ['test=ytdlp', 'test2=ytdlp2']
+            assert ws.headers.get_all('Test') == ['test1', 'test2']
             assert ws.get_header('Test') == 'test1, test2'
             ws.close()
 
