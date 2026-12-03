@@ -26,6 +26,7 @@ class HTTPHeaderDict(dict):
     Store and access keys case-insensitively.
     The constructor can take multiple dicts, in which keys in the latter are prioritised.
 
+    Header names must be strings; bytes names are not supported.
     Retains a case sensitive mapping of the headers, which can be accessed via `.sensitive()`.
     """
     def __new__(cls, *args: typing.Any, **kwargs: typing.Any) -> typing.Self:
@@ -42,6 +43,12 @@ class HTTPHeaderDict(dict):
         if kwargs:
             self.update(kwargs)
 
+    @staticmethod
+    def _normalize_key(key, /):
+        if isinstance(key, str):
+            key = str.__str__(key)
+        return key.title()
+
     def sensitive(self, /) -> dict[str, str]:
         return {
             self.__sensitive_map[key]: value
@@ -49,15 +56,15 @@ class HTTPHeaderDict(dict):
         }
 
     def __contains__(self, key: str, /) -> bool:
-        return super().__contains__(key.title() if isinstance(key, str) else key)
+        return super().__contains__(self._normalize_key(key) if isinstance(key, str) else key)
 
     def __delitem__(self, key: str, /) -> None:
-        key = key.title()
+        key = self._normalize_key(key)
         del self.__sensitive_map[key]
         super().__delitem__(key)
 
     def __getitem__(self, key, /) -> str:
-        return super().__getitem__(key.title())
+        return super().__getitem__(self._normalize_key(key))
 
     def __ior__(self, other, /):
         if isinstance(other, type(self)):
@@ -82,9 +89,12 @@ class HTTPHeaderDict(dict):
         return NotImplemented
 
     def __setitem__(self, key: str, value, /) -> None:
+        if not isinstance(key, str):
+            raise TypeError('HTTP header names must be strings')
+        key = str.__str__(key)
         if isinstance(value, bytes):
             value = value.decode('latin-1')
-        key_title = key.title()
+        key_title = self._normalize_key(key)
         self.__sensitive_map[key_title] = key
         super().__setitem__(key_title, str(value).strip())
 
@@ -102,7 +112,7 @@ class HTTPHeaderDict(dict):
     def get(self, key: str, /, default: T) -> str | T: ...
 
     def get(self, key, /, default=NO_DEFAULT):
-        key = key.title()
+        key = self._normalize_key(key)
         if default is NO_DEFAULT:
             return super().get(key)
         return super().get(key, default)
@@ -114,7 +124,7 @@ class HTTPHeaderDict(dict):
     def pop(self, key: str, /, default: T) -> str | T: ...
 
     def pop(self, key, /, default=NO_DEFAULT):
-        key = key.title()
+        key = self._normalize_key(key)
         if default is NO_DEFAULT:
             self.__sensitive_map.pop(key)
             return super().pop(key)
@@ -132,7 +142,9 @@ class HTTPHeaderDict(dict):
     def setdefault(self, key: str, /, default) -> str: ...
 
     def setdefault(self, key, /, default=None) -> str:
-        key = key.title()
+        if not isinstance(key, str):
+            raise TypeError('HTTP header names must be strings')
+        key = self._normalize_key(key)
         if key in self.__sensitive_map:
             return super().__getitem__(key)
 

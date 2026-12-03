@@ -8,6 +8,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import copy
 import io
 import random
 import ssl
@@ -205,3 +206,110 @@ class TestNetworkingExceptions:
         error = IncompleteRead(3)
         assert repr(error) == '<IncompleteRead: 3 bytes read>'
         assert str(error) == '3 bytes read'
+
+
+class TestHTTPHeaderNames:
+    @pytest.mark.parametrize('name', [b'Authorization', b'Proxy-Authorization', 1, None])
+    @pytest.mark.parametrize('operation', [
+        'constructor', 'assignment', 'update', 'pairs', 'setdefault', 'union', 'fromkeys',
+    ])
+    def test_reject_non_string_names(self, name, operation):
+        headers = HTTPHeaderDict({'Authorization': 'Bearer synthetic'})
+        with pytest.raises(TypeError, match='HTTP header names must be strings'):
+            if operation == 'constructor':
+                HTTPHeaderDict({'Authorization': 'Bearer synthetic', name: 'invalid'})
+            elif operation == 'assignment':
+                headers[name] = 'invalid'
+            elif operation == 'update':
+                headers.update({name: 'invalid'})
+            elif operation == 'pairs':
+                headers.update([(name, 'invalid')])
+            elif operation == 'setdefault':
+                headers.setdefault(name, 'invalid')
+            elif operation == 'fromkeys':
+                HTTPHeaderDict.fromkeys([name], 'invalid')
+            else:
+                headers |= {name: 'invalid'}
+        assert headers == {'Authorization': 'Bearer synthetic'}
+
+    @pytest.mark.parametrize('copier', [lambda h: HTTPHeaderDict(h), lambda h: h.copy(), copy.copy, copy.deepcopy])
+    def test_string_names_and_copies(self, copier):
+        headers = copier(HTTPHeaderDict({'aUtHoRiZaTiOn': b' synthetic ', 'X-Test': 3}))
+        headers.update({'AUTHORIZATION': 'replacement'})
+        assert headers == {'Authorization': 'replacement', 'X-Test': '3'}
+        assert headers.sensitive() == {'AUTHORIZATION': 'replacement', 'X-Test': '3'}
+        with pytest.raises(TypeError, match='HTTP header names must be strings'):
+            headers[b'Authorization'] = 'invalid'
+
+
+    @pytest.mark.parametrize('operation', ['constructor', 'setdefault'])
+    def test_string_subclass_uses_string_normalization(self, operation):
+        class HeaderName(str):
+            def title(self):
+                return b'Authorization'
+
+            def __str__(self):
+                return 'X-Other'
+
+        key = HeaderName('aUtHoRiZaTiOn')
+        headers = HTTPHeaderDict({key: 'synthetic'}) if operation == 'constructor' else HTTPHeaderDict()
+        if operation == 'setdefault':
+            headers.setdefault(key, 'synthetic')
+        assert headers == {'Authorization': 'synthetic'}
+        assert all(type(name) is str for name in headers)
+        assert all(type(name) is str for name in headers.sensitive())
+
+    def test_string_subclass_key_operations_are_consistent(self):
+        class HeaderName(str):
+            def title(self):
+                return b'Authorization'
+
+            def __str__(self):
+                return 'X-Other'
+
+        key = HeaderName('aUtHoRiZaTiOn')
+        headers = HTTPHeaderDict.fromkeys([key], 'synthetic')
+        assert key in headers
+        assert headers[key] == 'synthetic'
+        assert headers.get(key) == 'synthetic'
+        assert headers.setdefault(key, 'replacement') == 'synthetic'
+
+        for copied in (HTTPHeaderDict(headers), headers.copy(), copy.copy(headers), copy.deepcopy(headers)):
+            copied.update({key: 'replacement'})
+            assert copied[key] == 'replacement'
+            assert copied.pop(key) == 'replacement'
+            assert 'Authorization' not in copied
+
+        headers[key] = 'replacement'
+        del headers[key]
+        assert 'Authorization' not in headers
+
+    @pytest.mark.parametrize('operation', ['constructor', 'mutation', 'update', 'copy', 'handler-default', 'deprecated'])
+    @pytest.mark.parametrize('name', [b'Authorization', b'Proxy-Authorization'])
+    def test_request_boundaries(self, operation, name):
+        import urllib.request
+        from unittest.mock import patch
+
+        from test.helper import FakeYDL
+        from yt_dlp.networking import Request
+        from yt_dlp.networking._urllib import UrllibRH
+
+        headers = {name: 'Bearer synthetic'}
+        with patch('socket.socket.connect') as connect:
+            with pytest.raises(TypeError, match='HTTP header names must be strings'):
+                if operation == 'constructor':
+                    Request('http://127.0.0.1/', headers=headers)
+                elif operation == 'handler-default':
+                    with UrllibRH(logger=None, headers=headers) as handler:
+                        handler.send(Request('http://127.0.0.1/'))
+                elif operation == 'deprecated':
+                    FakeYDL().urlopen(urllib.request.Request('http://127.0.0.1/', headers=headers))
+                else:
+                    request = Request('http://127.0.0.1/', headers={'Authorization': 'synthetic'})
+                    if operation == 'mutation':
+                        request.headers[name] = 'Bearer synthetic'
+                    elif operation == 'update':
+                        request.update(headers=headers)
+                    else:
+                        request.copy().headers.update(headers)
+            connect.assert_not_called()
