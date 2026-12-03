@@ -242,7 +242,6 @@ class TestHTTPHeaderNames:
         with pytest.raises(TypeError, match='HTTP header names must be strings'):
             headers[b'Authorization'] = 'invalid'
 
-
     @pytest.mark.parametrize('operation', ['constructor', 'setdefault'])
     def test_string_subclass_uses_string_normalization(self, operation):
         class HeaderName(str):
