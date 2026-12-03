@@ -69,10 +69,7 @@ class WebsocketsResponseAdapter(WebSocketResponse):
             response._stack = stack.pop_all()
             return response
 
-    def __init__(self, ws: websockets.sync.client.ClientConnection, url):
-        headers = Message()
-        for name, value in ws.response.headers.raw_items():
-            headers.add_header(name, value)
+        def __init__(self, ws: websockets.sync.client.ClientConnection, url):
         self._ws = ws
         self._stack = None
         super().__init__(
