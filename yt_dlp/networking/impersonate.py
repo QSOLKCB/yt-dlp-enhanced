@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from types import NoneType
 from typing import Any
 
-from .common import RequestHandler, register_preference, Request
+from .common import RequestHandler, Request, _serialize_headers, register_preference
 from .exceptions import UnsupportedRequest
 from ..utils import classproperty, join_nonempty
 from ..utils.networking import std_headers, HTTPHeaderDict
@@ -134,7 +134,7 @@ class ImpersonateRequestHandler(RequestHandler, ABC):
         Get headers for external impersonation use.
         Subclasses may define a _prepare_impersonate_headers method to modify headers after merge but before building.
         """
-        headers = self._merge_headers(request.headers)
+        headers = RequestHandler._get_request_headers(self, request)
         if self._get_request_target(request) is not None:
             # remove all headers present in std_headers
             # TODO: change this to not depend on std_headers
@@ -143,9 +143,11 @@ class ImpersonateRequestHandler(RequestHandler, ABC):
                     headers.pop(k)
 
         self._prepare_impersonate_headers(request, headers)
-        if request.extensions.get('keep_header_casing'):
-            return headers.sensitive()
-        return dict(headers)
+        keep_header_casing = bool(request.extensions.get('keep_header_casing'))
+        RequestHandler._check_caller_proxy_auth(self, headers)
+        headers = _serialize_headers(headers, keep_header_casing)
+        RequestHandler._check_caller_proxy_auth(self, headers)
+        return headers
 
 
 @register_preference(ImpersonateRequestHandler)

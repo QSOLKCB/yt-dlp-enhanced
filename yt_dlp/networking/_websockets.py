@@ -14,7 +14,7 @@ from ._helper import (
     make_socks_proxy_opts,
 )
 from ..utils.networking import select_proxy
-from .common import Features, Response, register_rh
+from .common import Features, RequestHandler, Response, _uses_owned_headers, register_rh
 from .exceptions import (
     CertificateVerifyError,
     HTTPError,
@@ -150,9 +150,10 @@ class WebsocketsRH(WebSocketRequestHandler):
             if cookie_header:
                 headers['cookie'] = cookie_header
 
+    @_uses_owned_headers
     def _send(self, request):
         timeout = self._calculate_timeout(request)
-        headers = self._get_headers(request)
+        headers = RequestHandler._get_headers(self, request)
         wsuri = parse_uri(request.url)
         create_conn_kwargs = {
             'source_address': (self.source_address, 0) if self.source_address else None,

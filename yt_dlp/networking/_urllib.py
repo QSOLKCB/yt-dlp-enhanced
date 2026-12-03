@@ -29,7 +29,7 @@ from ._helper import (
     get_redirect_method,
     make_socks_proxy_opts,
 )
-from .common import Features, RequestHandler, Response, register_rh
+from .common import Features, RequestHandler, Response, _uses_owned_headers, register_rh
 from .exceptions import (
     CertificateVerifyError,
     HTTPError,
@@ -245,6 +245,8 @@ class RedirectHandler(urllib.request.HTTPRedirectHandler):
             new_data = None
             remove_headers.extend(['Content-Length', 'Content-Type'])
 
+        # ProxyHandler will add credentials for the proxy selected for the new URL.
+        remove_headers.append('Proxy-Authorization')
         new_headers = {k: v for k, v in req.headers.items() if k.title() not in remove_headers}
 
         return urllib.request.Request(
@@ -424,8 +426,9 @@ class UrllibRH(RequestHandler, InstanceStoreMixin):
     def _prepare_headers(self, _, headers):
         add_accept_encoding_header(headers, SUPPORTED_ENCODINGS)
 
+    @_uses_owned_headers
     def _send(self, request):
-        headers = self._get_headers(request)
+        headers = RequestHandler._get_headers(self, request)
         urllib_req = urllib.request.Request(
             url=request.url,
             data=request.data,
