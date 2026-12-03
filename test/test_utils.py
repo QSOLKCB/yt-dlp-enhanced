@@ -818,6 +818,28 @@ class TestUtil(unittest.TestCase):
         self.assertEqual(fix_xml_ampersands('&#;'), '&amp;#;')
         self.assertEqual(fix_xml_ampersands('&#x;'), '&amp;#x;')
 
+    def test_fix_xml_ampersands_long_numeric_references(self):
+        # The value, not the number of leading zeros, determines validity.
+        for prefix, digits, expected_digits in (
+            ('&#', '0' * 5000 + '65', '65'),
+            ('&#x', '0' * 5000 + '41', '41'),
+            ('&#', '0' * 5000 + '1114111', '1114111'),
+            ('&#x', '0' * 5000 + '10FFFF', '10FFFF'),
+        ):
+            with self.subTest(prefix=prefix, digits=expected_digits):
+                reference = f'{prefix}{digits};'
+                self.assertEqual(fix_xml_ampersands(reference), reference)
+
+        for prefix, digits in (
+            ('&#', '9' * 5000),
+            ('&#x', 'f' * 5000),
+            ('&#', '0' * 5000 + '1114112'),
+            ('&#x', '0' * 5000 + '110000'),
+        ):
+            with self.subTest(prefix=prefix, significant_digits=digits.lstrip('0')[:16]):
+                reference = f'{prefix}{digits};'
+                self.assertEqual(fix_xml_ampersands(reference), f'&amp;{reference[1:]}')
+
     def test_paged_list(self):
         def testPL(size, pagesize, sliceargs, expected):
             def get_page(pagenum):
