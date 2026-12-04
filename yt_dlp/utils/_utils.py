@@ -1924,12 +1924,12 @@ def smuggle_url(url, data):
     Previously smuggled values take precedence over new values.
     """
 
-    url, idata = unsmuggle_url(url, {})
-    data = dict(data)
-    data.update(idata)
-    sdata = urllib.parse.urlencode(
-        {'__youtubedl_smuggle': json.dumps(data)})
-    return url + '#' + sdata
+    url, url_data = unsmuggle_url(url, {})
+    fragment = urllib.parse.urlencode({
+        '__youtubedl_smuggle': json.dumps({**url_data, **data}),
+    })
+
+    return f'{url}#{fragment}'
 
 
 def unsmuggle_url(smug_url, default=None):
