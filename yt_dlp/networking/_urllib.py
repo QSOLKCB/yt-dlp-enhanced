@@ -46,6 +46,8 @@ from ..utils import update_url_query
 from ..utils.networking import (
     _should_strip_sensitive_headers,
     normalize_url,
+    preserve_empty_query,
+    resolve_url_reference,
     select_proxy,
 )
 
