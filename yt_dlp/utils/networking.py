@@ -48,6 +48,26 @@ class HTTPHeaderDict(dict):
             for key, value in self.items()
         }
 
+    def _identity_items(self, /):
+        # Validate raw names before reconstructing any case-sensitive keys.
+        # A str subclass can override hashing and comparison.
+        # Request construction can use instance-level public methods. Raw
+        # storage equality is insufficient when such behavior is shadowed.
+        state = vars(self)
+        if type(state) is not dict or any(type(k) is not str for k in state) or any(
+                k not in ('_HTTPHeaderDict__sensitive_map', '_identity_items') for k in state):
+            raise ValueError('Unsupported header instance state')
+        spellings = state.get('_HTTPHeaderDict__sensitive_map')
+        if type(spellings) is not dict or any(
+                type(k) is not str or type(v) is not str for k, v in spellings.items()):
+            raise ValueError('Unsupported header spelling')
+        if any(type(k) is not str or type(v) is not str for k, v in dict.items(self)):
+            raise ValueError('Unsupported header value')
+        if spellings.keys() != dict.keys(self) or any(
+                spelling.title() != key for key, spelling in spellings.items()):
+            raise ValueError('Inconsistent header spelling')
+        return tuple((spellings[k], v) for k, v in dict.items(self))
+
     def __contains__(self, key: str, /) -> bool:
         return super().__contains__(key.title() if isinstance(key, str) else key)
 
