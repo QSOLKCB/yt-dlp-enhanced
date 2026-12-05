@@ -6,6 +6,7 @@ import io
 import os
 import ssl
 import stat
+import string
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -42,7 +43,12 @@ from .exceptions import (
 from ..dependencies import brotli
 from ..socks import ProxyError as SocksProxyError
 from ..utils import update_url_query
-from ..utils.networking import normalize_url, select_proxy
+from ..utils.networking import (
+    normalize_url,
+    preserve_empty_query,
+    resolve_url_reference,
+    select_proxy,
+)
 
 SUPPORTED_ENCODINGS = ['gzip', 'deflate']
 CONTENT_DECODE_ERRORS = [zlib.error, OSError]
@@ -204,6 +210,12 @@ class RedirectHandler(urllib.request.HTTPRedirectHandler):
     """
 
     def http_error_302(self, req, fp, code, msg, headers):
+        # CPython quotes spaces before redirect_request. Remove HTTP field
+        # padding before the Location is parsed, validated or quoted as a URI.
+        for field in ('Location', 'URI'):
+            if field in headers:
+                headers.replace_header(field, headers[field].strip(' \t'))
+                break
         try:
             return super().http_error_302(req, fp, code, msg, headers)
         except ValueError:
@@ -238,6 +250,18 @@ class RedirectHandler(urllib.request.HTTPRedirectHandler):
         if code not in (301, 302, 303, 307, 308):
             raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
 
+        # CPython has validated the redirect and quoted its header bytes. Its
+        # urljoin can discard empty segments when merging a relative path.
+        # Restore just the path, keeping the authority chosen by urllib.
+        location = headers.get('Location', headers.get('URI', ''))
+        try:
+            target = resolve_url_reference(req.full_url, location)
+        except ValueError as err:
+            raise urllib.error.HTTPError(req.full_url, code, 'Invalid HTTP redirect target', headers, fp) from err
+        path = urllib.parse.urlsplit(target).path
+        path = urllib.parse.quote(path, safe=string.punctuation, encoding='iso-8859-1')
+        newurl = urllib.parse.urlsplit(newurl)._replace(path=path).geturl()
+        newurl = preserve_empty_query(newurl, location, req.full_url)
         new_data = req.data
 
         # Technically the Cookie header should be in unredirected_hdrs,
@@ -348,7 +372,15 @@ class UrllibResponseAdapter(Response):
                 # urllib's addinfourl does not close the underlying fp automatically when fully read
                 if isinstance(underlying, io.BytesIO):
                     # data URLs or in-memory responses (e.g. gzip/deflate/brotli decoded)
-                    if underlying.tell() >= len(underlying.getvalue()):
+                    position = underlying.tell()
+                    # Avoid getbuffer(): it triggers the Python Buffer Protocol & creates a "lock" on the memory
+                    # Use seek() instead of getvalue():
+                    # on PyPy, after a partial read, every call to getvalue() rebuilds the whole buffer
+                    # https://github.com/pypy/pypy/blob/release-pypy3.12-v8.0.1/rpython/rlib/rStringIO.py#L129-L149
+                    # https://github.com/pypy/pypy/blob/release-pypy3.12-v8.0.1/rpython/rlib/rStringIO.py#L42-L50
+                    size = underlying.seek(0, io.SEEK_END)
+                    underlying.seek(position)
+                    if position >= size:
                         self.close()
                 elif isinstance(underlying, io.BufferedReader) and (
                     amt is None or (type(amt) is int and amt == -1 and self._can_autoclose(underlying))

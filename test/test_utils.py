@@ -145,6 +145,7 @@ from yt_dlp.utils.networking import (
     escape_rfc3986,
     normalize_url,
     remove_dot_segments,
+    resolve_url_reference,
 )
 
 
@@ -489,7 +490,7 @@ class TestUtil(unittest.TestCase):
         self.assertEqual(unified_timestamp('28/01/2014 21:00:00 +0100'), 1390939200)
         self.assertEqual(
             unified_timestamp('11/26/2014 11:30:00 AM PST', day_first=False),
-            1417001400)
+            1417030200)
         self.assertEqual(
             unified_timestamp('2/2/2015 6:47:40 PM', day_first=False),
             1422902860)
@@ -504,7 +505,16 @@ class TestUtil(unittest.TestCase):
         self.assertEqual(unified_timestamp('December 15, 2017 at 7:49 am'), 1513324140)
         self.assertEqual(unified_timestamp('2018-03-14T08:32:43.1493874+00:00'), 1521016363)
         self.assertEqual(unified_timestamp('Sunday, 26 Nov 2006, 19:00'), 1164567600)
-        self.assertEqual(unified_timestamp('wed, aug 16, 2008, 12:00pm'), 1218931200)
+        self.assertEqual(unified_timestamp('wed, aug 16, 2008, 12:00pm'), 1218888000)
+
+        for am_pm, timestamp in (('AM', 1767219300), ('PM', 1767262500)):
+            for date_str in (
+                f'2026-01-01 12:15 {am_pm} +0200',
+                f'Jan 1, 2026 12:15 {am_pm} +0200',
+                f'Jan 1st 2026 12:15{am_pm} +0200',
+            ):
+                with self.subTest(date_str=date_str):
+                    self.assertEqual(unified_timestamp(date_str), timestamp)
 
         self.assertEqual(unified_timestamp('December 31 1969 20:00:01 EDT'), 1)
         self.assertEqual(unified_timestamp('Wednesday 31 December 1969 18:01:26 MDT'), 86)
@@ -513,6 +523,15 @@ class TestUtil(unittest.TestCase):
         self.assertEqual(unified_timestamp('2026-01-01 00:00:00', tz_offset=0), 1767225600)
         self.assertEqual(unified_timestamp('2026-01-01 00:00:00', tz_offset=8), 1767196800)
         self.assertEqual(unified_timestamp('2026-01-01 00:00:00 +0800', tz_offset=-5), 1767196800)
+        self.assertEqual(unified_timestamp('2026-01-01T12:00:00Z', tz_offset=2), 1767268800)
+        self.assertEqual(unified_timestamp('2026.01.01.Z', tz_offset=2), 1767225600)
+        self.assertEqual(unified_timestamp(' 2026-01-01 12:00PM pst '), 1767297600)
+        self.assertEqual(unified_timestamp('12:00 PM 01-Jan-2026 PST'), 1767297600)
+        for timezone in ('AMT', 'XYZ'):
+            with self.subTest(timezone=timezone):
+                self.assertEqual(unified_timestamp(f'2026-01-01 12:00 {timezone}', tz_offset=2), 1767261600)
+        self.assertEqual(unified_timestamp('2026-01-01 1:00 PMT', tz_offset=2), 1767222000)
+        self.assertEqual(unified_timestamp('2026-01-01 12:00 Z_'), None)
 
     def test_determine_ext(self):
         self.assertEqual(determine_ext('http://example.com/foo/bar.mp4/?download'), 'mp4')
@@ -800,6 +819,28 @@ class TestUtil(unittest.TestCase):
         self.assertEqual(fix_xml_ampersands('&#;'), '&amp;#;')
         self.assertEqual(fix_xml_ampersands('&#x;'), '&amp;#x;')
 
+    def test_fix_xml_ampersands_long_numeric_references(self):
+        # The value, not the number of leading zeros, determines validity.
+        for prefix, digits, expected_digits in (
+            ('&#', '0' * 5000 + '65', '65'),
+            ('&#x', '0' * 5000 + '41', '41'),
+            ('&#', '0' * 5000 + '1114111', '1114111'),
+            ('&#x', '0' * 5000 + '10FFFF', '10FFFF'),
+        ):
+            with self.subTest(prefix=prefix, digits=expected_digits):
+                reference = f'{prefix}{digits};'
+                self.assertEqual(fix_xml_ampersands(reference), reference)
+
+        for prefix, digits in (
+            ('&#', '9' * 5000),
+            ('&#x', 'f' * 5000),
+            ('&#', '0' * 5000 + '1114112'),
+            ('&#x', '0' * 5000 + '110000'),
+        ):
+            with self.subTest(prefix=prefix, significant_digits=digits.lstrip('0')[:16]):
+                reference = f'{prefix}{digits};'
+                self.assertEqual(fix_xml_ampersands(reference), f'&amp;{reference[1:]}')
+
     def test_paged_list(self):
         def testPL(size, pagesize, sliceargs, expected):
             def get_page(pagenum):
@@ -871,6 +912,17 @@ class TestUtil(unittest.TestCase):
             'http://example.com/path', {'test': '第二行тест'})),
             parse_qs('http://example.com/path?test=%E7%AC%AC%E4%BA%8C%E8%A1%8C%D1%82%D0%B5%D1%81%D1%82'))
 
+    def test_update_encoded_query(self):
+        url = 'http://example.com/a;?k=1&&b=%2f+%20&k=2&bare&empty=#id'
+        self.assertEqual(update_url_query(url, 'c=&c&d=%2B'),
+                         'http://example.com/a;?k=1&&b=%2f+%20&k=2&bare&empty=&c=&c&d=%2B#id')
+        self.assertEqual(update_url_query(url, '%6B=&b=a%26b&k'),
+                         'http://example.com/a;?&bare&empty=&%6B=&b=a%26b&k#id')
+        self.assertEqual(update_url_query(url, {'k': ['3', '4'], 'empty': []}),
+                         'http://example.com/a;?k=3&k=4&&b=%2f+%20&bare#id')
+        self.assertEqual(update_url_query('http://example.com/a?#f', {'gone': []}), 'http://example.com/a?#f')
+        self.assertEqual(update_url_query('http://example.com/a#f', 'v=1#2'), 'http://example.com/a?v=1%232#f')
+
     def test_multipart_encode(self):
         self.assertEqual(
             multipart_encode({b'field': b'value'}, boundary='AAAAAA')[0],
@@ -901,6 +953,9 @@ class TestUtil(unittest.TestCase):
         self.assertEqual(parse_iso8601('2014-03-23T23:04:26-07:00', timezone=dt.timedelta(hours=-10)), 1395641066)
         self.assertEqual(parse_iso8601('2014-03-23T22:04:26+0000'), 1395612266)
         self.assertEqual(parse_iso8601('2014-03-23T22:04:26Z'), 1395612266)
+        self.assertEqual(parse_iso8601('2014-03-23T22:04:26 UTC', timezone=dt.timedelta(hours=-7)), 1395612266)
+        self.assertEqual(parse_iso8601('2014-03-23T22:04:26Z', timezone=NO_DEFAULT), 1395612266)
+        self.assertEqual(parse_iso8601('2014-03-23T22:04:26Z_'), None)
         self.assertEqual(parse_iso8601('2014-03-23T22:04:26.1234Z'), 1395612266)
         self.assertEqual(parse_iso8601('2015-09-29T08:27:31.727'), 1443515251)
         self.assertEqual(parse_iso8601('2015-09-29T08-27-31.727'), None)
@@ -1090,11 +1145,39 @@ class TestUtil(unittest.TestCase):
             normalize_url('http://тест.рф/абв?абв=абв#абв'),
             'http://xn--e1aybc.xn--p1ai/%D0%B0%D0%B1%D0%B2?%D0%B0%D0%B1%D0%B2=%D0%B0%D0%B1%D0%B2#%D0%B0%D0%B1%D0%B2',
         )
+        for query in ('?', '?#part', '?signature=%3F?', '#fragment?'):
+            url = f'https://example.com/f{query}'
+            self.assertEqual(normalize_url(url), url)
+
         self.assertEqual(normalize_url('http://vimeo.com/56015672#at=0'), 'http://vimeo.com/56015672#at=0')
 
         self.assertEqual(normalize_url('http://www.example.com/../a/b/../c/./d.html'), 'http://www.example.com/a/c/d.html')
         self.assertEqual(normalize_url('file:///..//dir/media/video.mp4'), 'file:///dir/media/video.mp4')
         self.assertEqual(normalize_url('file:////server/share/dir/../video.mp4'), 'file:////server/share/video.mp4')
+
+    def test_normalize_url_path_parameters(self):
+        for path in ('clip;', 'clip;;', 'clip;row=2', 'clip%3B', '..;row=2', '.;row=2',
+                     '..;', '.;', 'dir;p//clip;?', 'clip;?sig=%2F#part'):
+            with self.subTest(path=path):
+                self.assertEqual(normalize_url(f'https://example.org/b/./tmp/../{path}'), f'https://example.org/b/{path}')
+
+    def test_resolve_url_reference(self):
+        base = 'https://example.org/d//index?sig=a%2Fb'
+        for ref, expected in (
+                ('clip', '/d//clip'), ('p///clip?sig=%2F', '/d//p///clip?sig=%2F'),
+                ('./x/../clip', '/d//clip'), ('../clip', '/d/clip'),
+                ('/f//clip?', '/f//clip?'), ('?new', '/d//index?new'),
+                ('?', '/d//index?'), ('#t', '/d//index?sig=a%2Fb#t'),
+                ('.//x', '/d///x')):
+            with self.subTest(ref=ref):
+                self.assertEqual(resolve_url_reference(base, ref), 'https://example.org' + expected)
+        self.assertEqual(resolve_url_reference(base, '//other.test/a//b'), 'https://other.test/a//b')
+        self.assertEqual(resolve_url_reference(base, 'https://other.test/p/../a'), 'https://other.test/a')
+        self.assertEqual(resolve_url_reference(base, '  //other.test/path'), 'https://other.test/path')
+        self.assertEqual(resolve_url_reference(base, '../../..//path'), 'https://example.org//path')
+        for ref in ('///path', '////path', 'https:////path', '//:80/path', 'https://:443/path'):
+            with self.subTest(ref=ref), self.assertRaisesRegex(ValueError, 'authority'):
+                resolve_url_reference(base, ref)
 
     def test_remove_dot_segments(self):
         self.assertEqual(remove_dot_segments('/a/b/c/./../../g'), '/a/g')

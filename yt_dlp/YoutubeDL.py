@@ -3328,7 +3328,11 @@ class YoutubeDL:
         else:
             params = self.params
 
-        fd = get_suitable_downloader(info, params, to_stdout=(name == '-'))(self, params)
+        fd_class = get_suitable_downloader(info, params, to_stdout=(name == '-'))
+        if fd_class is None:
+            self.report_error('No suitable downloader for the requested format')
+            return False, False
+        fd = fd_class(self, params)
         if not test:
             for ph in self._progress_hooks:
                 fd.add_progress_hook(ph)

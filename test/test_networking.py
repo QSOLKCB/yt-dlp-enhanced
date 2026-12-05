@@ -141,13 +141,53 @@ class HTTPTestRequestHandler(http.server.BaseHTTPRequestHandler):
             self._status(404)
 
     def do_GET(self):
-        if self.path == '/video.html':
+        if self.path == '/empty_query?':
+            self._method('GET', b'empty query')
+        elif self.path == '/empty_query':
+            self._method('GET', b'query absent')
+        elif self.path == '/to_empty_query':
+            self.send_response(302)
+            self.send_header('Location', 'empty_query?')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+        elif self.path == '/path-params/redirect%2ftarget':
+            self.send_response(307)
+            self.send_header('Location', '/path-params/after')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+        elif self.path == '/path-params/redirect':
+            self.send_response(302)
+            self.send_header('Location', 'dir//clip;?sig=%2F')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+        elif self.path.startswith('/path-params/'):
+            self._method('GET', self.path.encode())
+        elif self.path.startswith('/location-ows/next'):
+            self._method('GET', self.path.encode())
+        elif self.path.startswith('/location-ows/'):
+            self.send_response(302)
+            self.send_header('Location', {
+                'query': '\tnext?sig=A%2FB \t',
+                'empty': 'next? \t',
+                'encoded': 'next?q=%20 \t',
+                'signed': 'next?sig=a%2fb%3d',
+            }[self.path.rsplit('/', 1)[1]])
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+        elif self.path == '/video.html':
             payload = b'<html><video src="/vid.mp4" /></html>'
             self.send_response(200)
             self.send_header('Content-Type', 'text/html; charset=utf-8')
             self.send_header('Content-Length', str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
+        elif self.path in ('/dir/old', '/dir//old'):
+            self.send_response(302)
+            self.send_header('Location', 'level//clip?sig=%2F' if self.path == '/dir/old' else 'clip?sig=%2F')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+        elif self.path.endswith('clip?sig=%2F'):
+            self._method('GET', self.path.encode())
         elif self.path == '/vid.mp4':
             payload = b'\x00\x00\x00\x00\x20\x66\x74[video]'
             self.send_response(200)
@@ -442,6 +482,67 @@ class TestHTTPRequestHandler(TestRequestHandlerBase):
             r = validate_and_send(rh, Request(f'http://127.0.0.1:{self.http_port}/302-non-ascii-redirect'))
             assert r.url == f'http://127.0.0.1:{self.http_port}/%E4%B8%AD%E6%96%87.html'
             r.close()
+
+    @pytest.mark.parametrize('path', ['/empty_query?', '/to_empty_query'])
+    def test_empty_query(self, handler, path):
+        with handler() as rh:
+            req = Request(f'http://127.0.0.1:{self.http_port}{path}')
+            if rh.RH_KEY == 'Requests' or (rh.RH_KEY == 'CurlCFFI' and path == '/to_empty_query'):
+                with pytest.raises(RequestError, match='preserve an empty query'):
+                    validate_and_send(rh, req)
+            else:
+                with validate_and_send(rh, req) as response:
+                    assert response.read() == b'empty query'
+
+    @pytest.mark.parametrize('path,expected', [
+        ('/dir/old', '/dir/level//clip?sig=%2F'), ('/dir//old', '/dir//clip?sig=%2F'),
+    ])
+    def test_relative_redirect_empty_path_segments(self, handler, path, expected):
+        with handler() as rh, validate_and_send(rh, Request(f'http://127.0.0.1:{self.http_port}{path}')) as res:
+            assert res.read() == expected.encode()
+
+    @pytest.mark.parametrize('path,expected', [
+        ('query', '/location-ows/next?sig=A%2FB'),
+        ('empty', '/location-ows/next?'),
+        ('encoded', '/location-ows/next?q=%20'),
+    ])
+    def test_location_field_whitespace(self, handler, path, expected):
+        with handler() as rh:
+            url = f'http://127.0.0.1:{self.http_port}/location-ows/{path}'
+            if path == 'empty' and rh.RH_KEY != 'Urllib':
+                with pytest.raises(RequestError, match='empty query'):
+                    validate_and_send(rh, Request(url))
+            else:
+                with validate_and_send(rh, Request(url)) as response:
+                    assert response.read() == expected.encode()
+
+    @pytest.mark.parametrize('path,expected', [
+        ('dir//clip;', 'dir//clip;'), ('..;row=2', '..;row=2'), ('redirect', 'dir//clip;?sig=%2F'),
+    ])
+    def test_path_parameters(self, handler, path, expected):
+        with handler() as rh, validate_and_send(rh, Request(f'http://127.0.0.1:{self.http_port}/path-params/{path}')) as res:
+            assert res.read() == f'/path-params/{expected}'.encode()
+
+    def test_direct_path_preserves_literal_escape(self, handler):
+        with handler() as rh:
+            for path in ('a%2fb?sig=q%2f', 'ordinary'):
+                url = f'http://127.0.0.1:{self.http_port}/path-params/{path}#local'
+                with validate_and_send(rh, Request(url)) as response:
+                    assert response.read() == f'/path-params/{path}'.encode()
+
+    def test_redirect_preserves_literal_percent_escapes(self, handler):
+        with handler() as rh:
+            direct = f'http://127.0.0.1:{self.http_port}/location-ows/next?sig=a%2fb%3d'
+            with validate_and_send(rh, Request(direct)) as response:
+                assert response.read() == b'/location-ows/next?sig=a%2fb%3d'
+            redirect = f'http://127.0.0.1:{self.http_port}/location-ows/signed'
+            try:
+                response = validate_and_send(rh, Request(redirect))
+            except RequestError as err:
+                assert rh.RH_KEY == 'CurlCFFI' and 'escaped redirect target' in str(err)
+            else:
+                with response:
+                    assert response.read() == b'/location-ows/next?sig=a%2fb%3d'
 
     def test_raise_http_error(self, handler):
         with handler() as rh:
@@ -1357,6 +1458,18 @@ class TestRequestsRequestHandler(TestRequestHandlerBase):
 @pytest.mark.handler_flaky('CurlCFFI', reason='segfaults')
 class TestCurlCFFIRequestHandler(TestRequestHandlerBase):
 
+    def test_literal_request_target_limitations(self, handler):
+        from yt_dlp.networking._curlcffi import curl_cffi_version
+
+        if curl_cffi_version < (0, 17):
+            pytest.skip('binding preserves direct path spelling')
+        url = f'http://127.0.0.1:{self.http_port}/path-params/redirect%2ftarget'
+        with handler() as rh:
+            with pytest.raises(RequestError, match='literal request target across redirects'):
+                validate_and_send(rh, Request(url))
+            with pytest.raises(RequestError, match='literal request target through a proxy'):
+                validate_and_send(rh, Request(url, proxies={'all': 'http://127.0.0.1:1'}))
+
     @pytest.mark.parametrize('params,extensions', [
         ({'impersonate': ImpersonateTarget('chrome', '110')}, {}),
         ({'impersonate': ImpersonateTarget('chrome', '99')}, {'impersonate': ImpersonateTarget('chrome', '110')}),
@@ -1455,6 +1568,57 @@ class TestCurlCFFIRequestHandler(TestRequestHandlerBase):
                 rh.send(Request('http://fake'))
 
             assert exc_info.type is expected
+
+    @pytest.mark.parametrize('history_count', [0, 1, 3])
+    def test_validate_all_redirect_locations(self, handler, monkeypatch, history_count):
+        from yt_dlp.networking._curlcffi import CurlCFFISession, check_redirect_targets
+
+        native = curl_cffi.requests.Response()
+        native.url = 'https://example.invalid/file'
+        native.history = [native] * history_count
+        native.redirect_count = 3
+        monkeypatch.setattr(curl_cffi.requests.Session, '_parse_response', lambda *args: native)
+
+        def check(fields, terminal=200):
+            raw = b'HTTP/1.1 100 Continue\r\n\r\n' + b''.join(
+                b'HTTP/1.1 302 Found\r\n' + field + b'\r\n' for field in fields)
+            raw += f'HTTP/1.1 {terminal} Last\r\nLocation: unused\r\n\r\n'.encode()
+            with CurlCFFISession() as session:
+                response = session._parse_response(None, None, io.BytesIO(raw))
+            check_redirect_targets(response, 'https://example.invalid/start')
+
+        valid = [b'Location: /first\r\n', b'Location: //example.invalid/second\r\n', b'Location: /file\r\n']
+        check(valid)
+        for i in range(3):
+            for field in (b'Location: https:/missing-authority\r\n', b'Location: ///path\r\n',
+                          b'', valid[i] * 2):
+                with pytest.raises(RequestError, match='redirect target'):
+                    check([*valid[:i], field, *valid[i + 1:]])
+        with pytest.raises(RequestError, match='verify all redirect targets'):
+            check(valid[:2])
+        with pytest.raises(RequestError, match='verify all redirect targets'):
+            check(valid[:2], terminal=302)
+
+        with pytest.raises(RequestError, match='escaped redirect target'):
+            check([b'Location: /first?sig=%2f\r\n', *valid[1:]])
+        native.url += '?sig=%2F'
+        check([*valid[:2], b'Location: /file?sig=%2F\r\n'])
+
+    def test_empty_query_without_redirect_history(self, handler, monkeypatch):
+        # Older supported curl_cffi versions only expose the final response.
+        parse = curl_cffi.requests.Session._parse_response
+
+        def without_history(*args, **kwargs):
+            response = parse(*args, **kwargs)
+            response.history = []
+            return response
+
+        monkeypatch.setattr(curl_cffi.requests.Session, '_parse_response', without_history)
+        with handler() as rh:
+            with pytest.raises(RequestError, match='preserve an empty query'):
+                validate_and_send(rh, Request(f'http://127.0.0.1:{self.http_port}/to_empty_query'))
+            with validate_and_send(rh, Request(f'http://127.0.0.1:{self.http_port}/redirect_301')) as response:
+                assert response.status == 200
 
     def test_response_reader(self, handler):
         class FakeResponse:
@@ -2193,6 +2357,16 @@ class TestRequest:
         assert req.url == 'http://example.com?q=something&v=123'
         req.update(url='http://example.com', query={'v': 'xyz'})
         assert req.url == 'http://example.com?v=xyz'
+
+        req = Request('http://example.com/clip;?edition=&a=1&sig=%2F%2B&a=2', query={'lang': 'en'})
+        assert req.url == 'http://example.com/clip;?edition=&a=1&sig=%2F%2B&a=2&lang=en'
+        req.update(query={'edition': 'live', 'a': []})
+        assert req.url == 'http://example.com/clip;?edition=live&sig=%2F%2B&lang=en'
+
+        req = Request('http://example.com/clip;', query={'v': '1'})
+        assert req.url == 'http://example.com/clip;?v=1'
+        req.update(query={'v': '2'})
+        assert req.url == 'http://example.com/clip;?v=2'
 
     def test_method(self):
         req = Request('http://example.com')

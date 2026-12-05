@@ -95,6 +95,7 @@ TIMEZONE_NAMES = {
     'MST': -7, 'MDT': -6,  # Mountain
     'PST': -8, 'PDT': -7,   # Pacific
 }
+_TIMEZONE_NAME_RE = re.compile(r'(?P<tz>(?<=[\d\s])[A-Za-z]+|(?<=\.)Z)$')
 
 # needed for sanitizing filenames in restricted mode
 ACCENT_CHARS = dict(zip('ÂÃÄÀÁÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖŐØŒÙÚÛÜŰÝÞßàáâãäåæçèéêëìíîïðñòóôõöőøœùúûüűýþÿ',
@@ -754,16 +755,30 @@ def sanitize_url(url, *, scheme='http'):
     return url
 
 
+def has_empty_query(url):
+    return '?' in url and url.partition('#')[0].partition('?')[1:] == ('?', '')
+
+
+def preserve_empty_query(url, reference, base=''):
+    # Python's parsed URL tuples use the same value for absent and empty queries.
+    # A fragment-only reference inherits the base query (RFC 3986 section 5.2).
+    if has_empty_query(reference) or (
+            not reference.partition('#')[0] and has_empty_query(base)):
+        target, delimiter, fragment = url.partition('#')
+        return target.partition('?')[0] + '?' + delimiter + fragment
+    return url
+
+
 def extract_basic_auth(url):
     parts = urllib.parse.urlsplit(url)
     if parts.username is None:
         return url, None
-    url = urllib.parse.urlunsplit(parts._replace(netloc=(
+    stripped = urllib.parse.urlunsplit(parts._replace(netloc=(
         parts.hostname if parts.port is None
         else f'{parts.hostname}:{parts.port}')))
     auth_payload = base64.b64encode(
         ('{}:{}'.format(parts.username, parts.password or '')).encode())
-    return url, f'Basic {auth_payload.decode()}'
+    return preserve_empty_query(stripped, url), f'Basic {auth_payload.decode()}'
 
 
 def expand_path(s):
@@ -1189,32 +1204,31 @@ def is_path_like(f):
 def extract_timezone(date_str, default=None):
     m = re.search(
         r'''(?x)
-            ^.{8,}?                                              # >=8 char non-TZ prefix, if present
-            (?P<tz>Z|                                            # just the UTC Z, or
+            ^.{8,}?                                              # At least 8 characters before the timezone
+            (?P<tz>
                 (?:(?<=.\b\d{4}|\b\d{2}:\d\d)|                   # preceded by 4 digits or hh:mm or
                    (?<!.\b[a-zA-Z]{3}|[a-zA-Z]{4}|..\b\d\d))     # not preceded by 3 alpha word or >= 4 alpha or 2 digits
                    [ ]?                                          # optional space
-                (?P<sign>\+|-)                                   # +/-
+                (?P<sign>[+-])                                   # +/-
                 (?P<hours>[0-9]{2}):?(?P<minutes>[0-9]{2})       # hh[:]mm
-            $)
+            )$
         ''', date_str)
     timezone = None
 
-    if not m:
-        m = re.search(r'\d{1,2}:\d{1,2}(?:\.\d+)?(?P<tz>\s*[A-Z]+)$', date_str)
-        timezone = TIMEZONE_NAMES.get(m and m.group('tz').strip())
-        if timezone is not None:
-            date_str = date_str[:-len(m.group('tz'))]
-            timezone = dt.timedelta(hours=timezone)
+    if m:
+        sign = 1 if m.group('sign') == '+' else -1
+        timezone = dt.timedelta(
+            hours=sign * int(m.group('hours')),
+            minutes=sign * int(m.group('minutes')))
     else:
-        date_str = date_str[:-len(m.group('tz'))]
-        if m.group('sign'):
-            sign = 1 if m.group('sign') == '+' else -1
-            timezone = dt.timedelta(
-                hours=sign * int(m.group('hours')),
-                minutes=sign * int(m.group('minutes')))
+        m = _TIMEZONE_NAME_RE.search(date_str)
+        offset = TIMEZONE_NAMES.get(m and m.group('tz').upper())
+        if offset is not None:
+            timezone = dt.timedelta(hours=offset)
 
-    if timezone is None and default is not NO_DEFAULT:
+    if timezone is not None:
+        date_str = date_str[:m.start('tz')].rstrip()
+    elif default is not NO_DEFAULT:
         timezone = default or dt.timedelta()
 
     return timezone, date_str
@@ -1271,19 +1285,24 @@ def unified_timestamp(date_str, day_first=True, tz_offset=0):
         return None
 
     date_str = re.sub(r'\s+', ' ', re.sub(
-        r'(?i)[,|]|(mon|tues?|wed(nes)?|thu(rs)?|fri|sat(ur)?|sun)(day)?', '', date_str))
+        r'(?i)[,|]|(mon|tues?|wed(nes)?|thu(rs)?|fri|sat(ur)?|sun)(day)?', '', date_str)).strip()
 
-    pm_delta = 12 if re.search(r'(?i)PM', date_str) else 0
-    timezone, date_str = extract_timezone(
-        date_str, default=dt.timedelta(hours=tz_offset) if tz_offset else None)
-
-    # Remove AM/PM + timezone
-    date_str = re.sub(r'(?i)\s*(?:AM|PM)(?:\s+[A-Z]+)?', '', date_str)
-
-    # Remove unrecognized timezones from ISO 8601 alike timestamps
-    m = re.search(r'\d{1,2}:\d{1,2}(?:\.\d+)?(?P<tz>\s*[A-Z]+)$', date_str)
+    m = re.search(r'(?i)(?<=\d)\s*(AM|PM)\b', date_str)
     if m:
-        date_str = date_str[:-len(m.group('tz'))]
+        date_str = date_str[:m.start()] + date_str[m.end():]
+    am_pm = m.group(1).lower() if m else None
+
+    def am_pm_delta(hour):
+        if am_pm == 'pm' and hour != 12:
+            return 12
+        if am_pm == 'am' and hour == 12:
+            return -12
+        return 0
+
+    timezone, date_str = extract_timezone(date_str, default=dt.timedelta(hours=tz_offset or 0))
+
+    # Remove unrecognized timezones
+    date_str = _TIMEZONE_NAME_RE.sub('', date_str).rstrip()
 
     # Python only supports microseconds, so remove nanoseconds
     m = re.search(r'^([0-9]{4,}-[0-9]{1,2}-[0-9]{1,2}T[0-9]{1,2}:[0-9]{1,2}:[0-9]{1,2}\.[0-9]{6})[0-9]+$', date_str)
@@ -1292,12 +1311,14 @@ def unified_timestamp(date_str, day_first=True, tz_offset=0):
 
     for expression in date_formats(day_first):
         with contextlib.suppress(ValueError):
-            dt_ = dt.datetime.strptime(date_str, expression) - timezone + dt.timedelta(hours=pm_delta)
-            return calendar.timegm(dt_.timetuple())
+            dt_ = dt.datetime.strptime(date_str, expression)
+            dt_ += dt.timedelta(hours=am_pm_delta(dt_.hour))
+
+            return calendar.timegm((dt_ - timezone).timetuple())
 
     timetuple = email.utils.parsedate_tz(date_str)
     if timetuple:
-        return calendar.timegm(timetuple) + pm_delta * 3600 - int(timezone.total_seconds())
+        return calendar.timegm(timetuple) + am_pm_delta(timetuple[3]) * 3600 - int(timezone.total_seconds())
 
 
 @partial_application
@@ -1932,19 +1953,24 @@ def month_by_abbreviation(abbrev):
         return None
 
 
-_XML_OUT_OF_RANGE_RE = re.compile(r'&#(?:[xX]([0-9a-fA-F]{1,6})|([0-9]{1,7}));')
+_XML_OUT_OF_RANGE_RE = re.compile(r'&#(?:[xX]([0-9a-fA-F]+)|([0-9]+));')
 
 
 def fix_xml_ampersands(xml_str):
     """Replace all the '&' by '&amp;' in XML"""
     def _fix_out_of_range(m):
         hex_val, dec_val = m.group(1), m.group(2)
-        val = int(hex_val, 16) if hex_val is not None else int(dec_val, 10)
+        digits = (hex_val if hex_val is not None else dec_val).lstrip('0')
+        base, max_digits = (16, 6) if hex_val is not None else (10, 7)
+        # Bound integer conversion without rejecting valid zero-padded references.
+        if len(digits) > max_digits:
+            return f'&amp;{m.group(0)[1:]}'
+        val = int(digits or '0', base)
         return f'&amp;{m.group(0)[1:]}' if val > 0x10FFFF else m.group(0)
 
     xml_str = _XML_OUT_OF_RANGE_RE.sub(_fix_out_of_range, xml_str)
     return re.sub(
-        r'&(?!(?:amp|lt|gt|apos|quot);|#[xX][0-9a-fA-F]{1,6};|#[0-9]{1,7};)',
+        r'&(?!amp;|lt;|gt;|apos;|quot;|#x[0-9a-fA-F]+;|#[0-9]+;)',
         '&amp;',
         xml_str,
     )
@@ -2019,7 +2045,7 @@ def urljoin(base, path):
     if not isinstance(base, str) or not re.match(
             r'^(?:https?:)?//', base):
         return None
-    return urllib.parse.urljoin(base, path)
+    return preserve_empty_query(urllib.parse.urljoin(base, path), path, base)
 
 
 @partial_application
@@ -2613,25 +2639,59 @@ def urlencode_postdata(*args, **kargs):
     return urllib.parse.urlencode(*args, **kargs).encode('ascii')
 
 
+def _merge_url_query(query, update):
+    # Decode only field names for comparison. Unchanged fields may be signed,
+    # interleaved, bare, or empty, so retain their literal spelling and order.
+    def field_name(field):
+        return urllib.parse.unquote_plus(field.partition('=')[0], errors='surrogateescape')
+
+    if isinstance(update, str):
+        # The caller supplied a query component. Keep its fields together and
+        # protect delimiters outside the query grammar, particularly '#'.
+        extra = urllib.parse.quote(update, safe="!$&'()*+,;=:@/?%")
+        replacements = dict.fromkeys(field_name(field) for field in extra.split('&') if field)
+    else:
+        extra = None
+        replacements = {key: urllib.parse.urlencode({key: value}, doseq=True) for key, value in update.items()}
+
+    fields = []
+    for field in query.split('&') if query else ():
+        if field and (key := field_name(field)) in replacements:
+            if replacements[key]:
+                fields.append(replacements[key])
+                replacements[key] = None
+        else:
+            fields.append(field)
+    fields.extend(filter(None, replacements.values()))
+    if extra:
+        fields.append(extra)
+    return '&'.join(fields)
+
+
 @partial_application
 def update_url(url, *, query_update=None, **kwargs):
     """Replace URL components specified by kwargs
        @param url           str or parse url tuple
-       @param query_update  update query
+       @param query_update  mapping of replacement values, or an encoded query string to append, replacing matching keys
        @returns             str
     """
+    original_url = url
     if isinstance(url, str):
         if not kwargs and not query_update:
             return url
-        else:
+        # Keep the final path parameter when replacing other components. A path
+        # or params override uses the legacy separate params field.
+        if 'path' in kwargs or 'params' in kwargs:
             url = urllib.parse.urlparse(url)
+        else:
+            url = urllib.parse.urlsplit(url)
     if query_update:
         assert 'query' not in kwargs, 'query_update and query cannot be specified at the same time'
-        kwargs['query'] = urllib.parse.urlencode({
-            **urllib.parse.parse_qs(url.query),
-            **query_update,
-        }, True)
-    return urllib.parse.urlunparse(url._replace(**kwargs))
+        kwargs['query'] = _merge_url_query(url.query, query_update)
+    result = url._replace(**kwargs).geturl()
+    if query_update and not kwargs['query'] and isinstance(original_url, str):
+        return preserve_empty_query(result, original_url)
+    return result
 
 
 @partial_application

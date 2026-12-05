@@ -1,12 +1,36 @@
 from ..utils import NO_DEFAULT, determine_protocol
 
 
+def has_dash_byte_ranges(info_dict):
+    # Do not consume lazy fragment iterators during downloader selection.
+    fragments = info_dict.get('fragments')
+    return isinstance(fragments, (list, tuple)) and any(
+        isinstance(fragment, dict) and fragment.get('byte_range') is not None
+        for fragment in fragments)
+
+
+def requires_native_dash(info_dict):
+    fragments = info_dict.get('fragments')
+    return has_dash_byte_ranges(info_dict) or (
+        fragments is not None and not isinstance(fragments, (list, tuple)))
+
+
 def get_suitable_downloader(info_dict, params={}, default=NO_DEFAULT, protocol=None, to_stdout=False):
     info_dict['protocol'] = determine_protocol(info_dict)
     info_copy = info_dict.copy()
     info_copy['to_stdout'] = to_stdout
 
     protocols = (protocol or info_copy['protocol']).split('+')
+    if any(proto in ('http_dash_segments', 'http_dash_segments_generator', 'dash_frag_urls')
+           for proto in protocols) and any(
+            requires_native_dash(fmt) for fmt in [
+                info_copy, *({**info_copy, **child} for child in info_copy.get('requested_formats') or [])]):
+        # External fragment downloaders cannot promise per-segment ranges.
+        if protocols == ['dash_frag_urls']:
+            return None
+        if len(protocols) == 1:
+            return DashSegmentsFD
+        return None
     downloaders = [_get_suitable_downloader(info_copy, proto, params, default) for proto in protocols]
 
     if set(downloaders) == {FFmpegFD} and FFmpegFD.can_merge_formats(info_copy, params):
@@ -91,6 +115,11 @@ def _get_suitable_downloader(info_dict, protocol, params, default):
     if (info_dict.get('section_start') or info_dict.get('section_end')) and FFmpegFD.can_download(info_dict):
         return FFmpegFD
 
+    # A generic external downloader cannot enforce the native ranged-DASH
+    # continuity and publication contract.
+    if protocol == 'http_dash_segments' and requires_native_dash(info_dict):
+        return DashSegmentsFD
+
     info_dict['protocol'] = protocol
     downloaders = params.get('external_downloader')
     external_downloader = (
@@ -128,5 +157,6 @@ def _get_suitable_downloader(info_dict, protocol, params, default):
 __all__ = [
     'FileDownloader',
     'get_suitable_downloader',
+    'requires_native_dash',
     'shorten_protocol_name',
 ]

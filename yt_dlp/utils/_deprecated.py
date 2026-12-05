@@ -6,7 +6,6 @@ import json
 import uuid
 import warnings
 
-from ._utils import preferredencoding
 from ..compat.compat_utils import passthrough_module
 
 # XXX: Implement this the same way as other DeprecationWarnings without circular import
@@ -68,6 +67,10 @@ def random_uuidv4():
     return str(uuid.uuid4())
 
 
+def encodeArgument(s):
+    return s if isinstance(s, str) else s.decode('ascii')
+
+
 def bytes_to_long(s):
     return int.from_bytes(s, 'big')
 
@@ -81,14 +84,6 @@ def long_to_bytes(n, blocksize=0):
     if blocksize > 0:
         length += -length % blocksize
     return n.to_bytes(length, 'big')
-
-
-def encode_compat_str(string, encoding=preferredencoding(), errors='strict'):
-    return string if isinstance(string, str) else str(string, encoding, errors)
-
-
-def encodeArgument(s):
-    return s if isinstance(s, str) else s.decode('ascii')
 
 
 compiled_regex_type = type(re.compile(''))

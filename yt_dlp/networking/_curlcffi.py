@@ -1,13 +1,14 @@
 from __future__ import annotations
 
+import email.parser
 import io
 import itertools
 import math
 import re
 import urllib.parse
 
-from ._helper import InstanceStoreMixin
-from ..utils.networking import select_proxy
+from ._helper import InstanceStoreMixin, close_http_resource
+from ..utils.networking import escape_rfc3986, resolve_url_reference, select_proxy
 from .common import (
     Features,
     Request,
@@ -21,12 +22,13 @@ from .exceptions import (
     HTTPError,
     IncompleteRead,
     ProxyError,
+    RequestError,
     SSLError,
     TransportError,
 )
 from .impersonate import ImpersonateRequestHandler, ImpersonateTarget
 from ..dependencies import curl_cffi, certifi
-from ..utils import int_or_none, version_tuple
+from ..utils import has_empty_query, int_or_none, version_tuple
 
 if curl_cffi is None:
     raise ImportError('curl_cffi is not installed')
@@ -42,6 +44,51 @@ import curl_cffi.requests
 from curl_cffi.const import CurlECode, CurlOpt
 
 
+class CurlCFFISession(curl_cffi.requests.Session):
+    def _parse_response(self, curl, buffer, header_buffer, *args, **kwargs):
+        response = super()._parse_response(curl, buffer, header_buffer, *args, **kwargs)
+        # The bindings do not consistently expose the original Location fields
+        # in history. Keep exactly one field per followed redirect.
+        response.redirect_locations = []
+        if response.redirect_count:
+            blocks = [block for block in re.split(br'\r?\n\r?\n', header_buffer.getvalue()) if block.startswith(b'HTTP/')]
+            # A terminal 3xx (e.g. a redirect limit) was never followed.
+            for block in blocks[:-1]:
+                status, _, headers = block.partition(b'\n')
+                if not re.match(br'HTTP/\S+ +3\d\d\b', status):
+                    continue
+                fields = email.parser.HeaderParser().parsestr(headers.decode('latin-1')).get_all('Location', ())
+                response.redirect_locations.append(fields[0].strip(' \t') if len(fields) == 1 else None)
+        return response
+
+
+def check_redirect_targets(response, base):
+    if not response.redirect_count:
+        return
+    if len(response.redirect_locations) != response.redirect_count:
+        raise RequestError('curl_cffi could not verify all redirect targets')
+    history = getattr(response, 'history', ()) or ()
+    complete = len(history) == response.redirect_count
+    intermediate = [r.url for r in history[1:]] if complete else [None] * (response.redirect_count - 1)
+    for location, destination in zip(response.redirect_locations, (*intermediate, response.url), strict=True):
+        if not location or '\r' in location or '\n' in location:
+            raise RequestError('Invalid HTTP redirect target')
+        try:
+            base = resolve_url_reference(base, location)
+            expected = urllib.parse.urlsplit(base)
+            actual = urllib.parse.urlsplit(destination or '')
+        except ValueError as err:
+            raise RequestError('Invalid HTTP redirect target', cause=err) from err
+        if ((has_empty_query(base) and (not complete or not destination or not has_empty_query(destination)))
+                or (not complete and location.startswith('#'))):
+            raise RequestError('curl_cffi could not preserve an empty query in a redirect')
+        # Some origins sign the literal request target, including escape case.
+        if '%' in expected.path or '%' in expected.query:
+            if (not destination or (actual.path or '/', actual.query) != (
+                    escape_rfc3986(expected.path or '/'), escape_rfc3986(expected.query))):
+                raise RequestError('curl_cffi could not preserve an escaped redirect target')
+
+
 class CurlCFFIResponseReader(io.IOBase):
     def __init__(self, response: curl_cffi.requests.Response):
         self._response = response
@@ -53,7 +100,6 @@ class CurlCFFIResponseReader(io.IOBase):
         return True
 
     def read(self, size=None):
-        exception_raised = True
         try:
             while self._iterator and (size is None or len(self._buffer) < size):
                 chunk = next(self._iterator, None)
@@ -68,21 +114,23 @@ class CurlCFFIResponseReader(io.IOBase):
             data = self._buffer[:size]
             self._buffer = self._buffer[size:]
 
-            # "free" the curl instance if the response is fully read.
-            # curl_cffi doesn't do this automatically and only allows one open response per thread
-            if not self._iterator and not self._buffer:
-                self.close()
-            exception_raised = False
-            return data
-        finally:
-            if exception_raised:
-                self.close()
+        except BaseException as err:
+            close_http_resource(self, err)
+            raise
+
+        # Release the curl instance when the response is fully read. curl_cffi
+        # only allows one open response per thread.
+        if not self._iterator and not self._buffer:
+            self.close()
+        return data
 
     def close(self):
         if not self.closed:
-            self._response.close()
-            self._buffer = b''
-        super().close()
+            try:
+                self._response.close()
+            finally:
+                self._buffer = b''
+                super().close()
 
 
 class CurlCFFIResponseAdapter(Response):
@@ -241,7 +289,7 @@ class CurlCFFIRH(ImpersonateRequestHandler, InstanceStoreMixin):
     }
 
     def _create_instance(self, cookiejar=None):
-        return curl_cffi.requests.Session(cookies=cookiejar)
+        return CurlCFFISession(cookies=cookiejar)
 
     def _check_extensions(self, extensions):
         super()._check_extensions(extensions)
@@ -280,6 +328,20 @@ class CurlCFFIRH(ImpersonateRequestHandler, InstanceStoreMixin):
 
         # curl doesn't support per protocol proxies, so we select the one that matches the request protocol
         proxy = select_proxy(request.url, proxies=proxies)
+        literal_target = None
+        if curl_cffi_version >= (0, 17):
+            parts = urllib.parse.urlsplit(request.url)
+            if re.search(r'%(?:[a-f][0-9a-fA-F]|[0-9A-F][a-f])', parts.path):
+                if proxy:
+                    raise RequestError('curl_cffi cannot preserve a literal request target through a proxy')
+                # 0.17 can uppercase escaped path octets on the wire even when
+                # the effective URL reports their original spelling.
+                literal_target = parts.path
+                if parts.query or has_empty_query(request.url):
+                    literal_target += f'?{parts.query}'
+                session.curl.setopt(CurlOpt.PROXY, '')
+            session.curl.setopt(CurlOpt.REQUEST_TARGET, literal_target or curl_cffi.ffi.NULL)
+
         if proxy:
             session.curl.setopt(CurlOpt.PROXY, proxy)
             scheme = urllib.parse.urlparse(request.url).scheme.lower()
@@ -323,6 +385,7 @@ class CurlCFFIRH(ImpersonateRequestHandler, InstanceStoreMixin):
                 headers=headers,
                 data=request.data,
                 verify=self.verify,
+                allow_redirects=literal_target is None,
                 max_redirects=5,
                 timeout=(timeout, timeout),
                 impersonate=self._SUPPORTED_IMPERSONATE_TARGET_MAP.get(
@@ -352,9 +415,16 @@ class CurlCFFIRH(ImpersonateRequestHandler, InstanceStoreMixin):
 
         response = CurlCFFIResponseAdapter(curl_response)
 
+        try:
+            if literal_target and 300 <= response.status < 400 and 'Location' in response.headers:
+                raise RequestError('curl_cffi cannot preserve a literal request target across redirects')
+            check_redirect_targets(curl_response, request.url)
+        except BaseException as err:
+            close_http_resource(response, err)
+            raise
+
         if not 200 <= response.status < 300:
             raise HTTPError(response, redirect_loop=max_redirects_exceeded)
-
         return response
 
 
