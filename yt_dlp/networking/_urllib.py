@@ -30,7 +30,7 @@ from ._helper import (
     get_redirect_method,
     make_socks_proxy_opts,
 )
-from .common import Features, RequestHandler, Response, register_rh
+from .common import Features, RequestHandler, Response, _uses_owned_headers, register_rh
 from .exceptions import (
     CertificateVerifyError,
     HTTPError,
@@ -44,7 +44,6 @@ from ..dependencies import brotli
 from ..socks import ProxyError as SocksProxyError
 from ..utils import update_url_query
 from ..utils.networking import (
-    _should_strip_sensitive_headers,
     normalize_url,
     preserve_empty_query,
     resolve_url_reference,
@@ -217,9 +216,35 @@ class RedirectHandler(urllib.request.HTTPRedirectHandler):
             if field in headers:
                 headers.replace_header(field, headers[field].strip(' \t'))
                 break
-        return super().http_error_302(req, fp, code, msg, headers)
+        try:
+            return super().http_error_302(req, fp, code, msg, headers)
+        except ValueError:
+            # Malformed redirect URLs may fail before urllib closes the response.
+            fp.close()
+            raise
 
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+    @staticmethod
+    def _should_strip_auth(old_url, new_url):
+        default_ports = {'http': 80, 'https': 443}
+        try:
+            old = urllib.parse.urlsplit(normalize_url(old_url))
+            new = urllib.parse.urlsplit(normalize_url(new_url))
+            old_port = old.port if old.port is not None else default_ports.get(old.scheme)
+            new_port = new.port if new.port is not None else default_ports.get(new.scheme)
+        except ValueError:
+            # Leave malformed redirect validation to the normal request handling.
+            return True
+        if old.hostname != new.hostname or old.scheme not in ('http', 'https') or new.scheme not in ('http', 'https'):
+            return True
+
+        # Match requests' compatibility exception for same-host standard-port
+        # HTTP to HTTPS upgrades. This is allowed forwarding, not same-origin.
+        if old.scheme == 'http' and old_port == 80 and new.scheme == 'https' and new_port == 443:
+            return False
+
+        return (old.scheme, old_port) != (new.scheme, new_port)
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if code not in (301, 302, 303, 307, 308):
@@ -242,24 +267,8 @@ class RedirectHandler(urllib.request.HTTPRedirectHandler):
         # Technically the Cookie header should be in unredirected_hdrs,
         # however in practice some may set it in normal headers anyway.
         # We will remove it here to prevent any leaks.
-        # We also strip the Proxy-Authorization header to align
-        # our behavior with a pending CPython security patch PR:
-        # - https://github.com/python/cpython/pull/157584
-        # - https://github.com/python/cpython/issues/157583
-        # Since we are overriding this method where part of the CPython
-        # fix is being applied, we'll need to keep it in our remove_headers
-        remove_headers = ['Cookie', 'Proxy-Authorization']
-
-        # We can always strip the Cookie header because it will be
-        # recalculated for the redirected request using the cookiejar,
-        # but we need to actually check if this is a cross-origin redirect
-        # before stripping any other potentially sensitive headers.
-        if _should_strip_sensitive_headers(req.full_url, newurl):
-            # There is a pending CPython PR to strip Authorization:
-            # - https://github.com/python/cpython/pull/11292
-            # - https://github.com/python/cpython/issues/77842
-            # However, since we are overriding the method where the
-            # CPython fix is being applied, we'll still need our fix
+        remove_headers = ['Cookie']
+        if req.has_header('Authorization') and self._should_strip_auth(req.full_url, newurl):
             remove_headers.append('Authorization')
 
         new_method = get_redirect_method(req.get_method(), code)
@@ -268,6 +277,8 @@ class RedirectHandler(urllib.request.HTTPRedirectHandler):
             new_data = None
             remove_headers.extend(['Content-Length', 'Content-Type'])
 
+        # ProxyHandler will add credentials for the proxy selected for the new URL.
+        remove_headers.append('Proxy-Authorization')
         new_headers = {k: v for k, v in req.headers.items() if k.title() not in remove_headers}
 
         return urllib.request.Request(
@@ -455,8 +466,9 @@ class UrllibRH(RequestHandler, InstanceStoreMixin):
     def _prepare_headers(self, _, headers):
         add_accept_encoding_header(headers, SUPPORTED_ENCODINGS)
 
+    @_uses_owned_headers
     def _send(self, request):
-        headers = self._get_headers(request)
+        headers = RequestHandler._get_headers(self, request)
         urllib_req = urllib.request.Request(
             url=request.url,
             data=request.data,

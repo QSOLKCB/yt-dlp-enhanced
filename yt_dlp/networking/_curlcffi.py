@@ -13,6 +13,7 @@ from .common import (
     Features,
     Request,
     Response,
+    _uses_owned_headers,
     register_preference,
     register_rh,
 )
@@ -309,10 +310,13 @@ class CurlCFFIRH(ImpersonateRequestHandler, InstanceStoreMixin):
         response.extensions['impersonate'] = target
         return response
 
+    @_uses_owned_headers
     def _send(self, request: Request):
         max_redirects_exceeded = False
+        headers = ImpersonateRequestHandler._get_impersonate_headers(self, request)
         session: curl_cffi.requests.Session = self._get_instance(
-            cookiejar=self._get_cookiejar(request) if 'cookie' not in request.headers else None)
+            cookiejar=self._get_cookiejar(request)
+            if not any(key.lower() == 'cookie' for key in headers) else None)
 
         if self.verbose:
             session.curl.setopt(CurlOpt.VERBOSE, 1)
@@ -353,8 +357,6 @@ class CurlCFFIRH(ImpersonateRequestHandler, InstanceStoreMixin):
             if not self.verify:
                 session.curl.setopt(CurlOpt.PROXY_SSL_VERIFYPEER, 0)
                 session.curl.setopt(CurlOpt.PROXY_SSL_VERIFYHOST, 0)
-
-        headers = self._get_impersonate_headers(request)
 
         if self._client_cert:
             session.curl.setopt(CurlOpt.SSLCERT, self._client_cert['client_certificate'])

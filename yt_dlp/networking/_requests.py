@@ -47,6 +47,7 @@ from .common import (
     Features,
     RequestHandler,
     Response,
+    _uses_owned_headers,
     register_preference,
     register_rh,
 )
@@ -254,6 +255,12 @@ class RequestsSession(requests.sessions.Session):
             del response._real_status_code
         return super().rebuild_auth(prepared_request, response)
 
+    def rebuild_proxies(self, prepared_request, proxies):
+        # The adapter's proxy manager supplies credentials for the selected proxy,
+        # including CONNECT. Rebuilding them here can leak them when `no` bypasses it.
+        prepared_request.headers.pop('Proxy-Authorization', None)
+        return requests.utils.resolve_proxies(prepared_request, proxies, self.trust_env)
+
 
 class Urllib3LoggingFilter(logging.Filter):
 
@@ -351,10 +358,11 @@ class RequestsRH(RequestHandler, InstanceStoreMixin):
         add_accept_encoding_header(headers, SUPPORTED_ENCODINGS)
         headers.setdefault('Connection', 'keep-alive')
 
+    @_uses_owned_headers
     def _send(self, request):
         self._check_url_scheme(request)
 
-        headers = self._get_headers(request)
+        headers = RequestHandler._get_headers(self, request)
         max_redirects_exceeded = False
 
         session = self._get_instance(

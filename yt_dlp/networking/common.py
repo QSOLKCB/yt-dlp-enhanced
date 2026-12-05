@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import abc
 import copy
+import contextvars
 import enum
 import functools
 import io
@@ -9,10 +10,11 @@ import typing
 import urllib.parse
 import urllib.request
 import urllib.response
+import weakref
 from collections.abc import Iterable, Mapping
 from email.message import Message
 from http import HTTPStatus
-from types import NoneType
+from types import FunctionType, MethodType, NoneType
 
 from ._helper import make_ssl_context, wrap_request_errors
 from .exceptions import (
@@ -32,6 +34,75 @@ from ..utils import (
 from ..utils.networking import HTTPHeaderDict, normalize_url
 
 DEFAULT_TIMEOUT = 20
+# Dispatch records are mutable [handler, request, owned headers, source headers]
+# so copied contexts can be invalidated without retaining request state.
+_REQUEST_HEADERS = contextvars.ContextVar('_REQUEST_HEADERS', default=())
+_OWNED_HEADER_SENDS = weakref.WeakSet()
+_TYPE_MRO_DESCRIPTOR = type.__dict__['__mro__']
+_TYPE_DICT_DESCRIPTOR = type.__dict__['__dict__']
+
+
+def _uses_owned_headers(send):
+    """Mark a RequestHandler._send implementation that uses an owned header conversion boundary."""
+    if not isinstance(send, FunctionType):
+        raise TypeError('owned-header dispatch markers require a function')
+    _OWNED_HEADER_SENDS.add(send)
+    return send
+
+
+def _check_request_send(handler, request, send):
+    if not isinstance(request, Request):
+        raise TypeError('Expected an instance of Request')
+    request_type = type(request)
+    for base in _TYPE_MRO_DESCRIPTOR.__get__(request_type, type(request_type)):
+        namespace = _TYPE_DICT_DESCRIPTOR.__get__(base, type(base))
+        if '__getattribute__' in namespace:
+            request_getattribute = namespace['__getattribute__']
+            break
+    if isinstance(send, MethodType):
+        uses_owned_headers = send.__self__ is handler and send.__func__ in _OWNED_HEADER_SENDS
+    else:
+        uses_owned_headers = isinstance(send, FunctionType) and send in _OWNED_HEADER_SENDS
+    if (
+        request_getattribute is not _REQUEST_GETATTRIBUTE
+        and not uses_owned_headers
+    ):
+        raise UnsupportedRequest(
+            'Request subclasses overriding __getattribute__ require a handler '
+            'that declares owned-header dispatch')
+
+
+def _get_checked_send(handler, request):
+    send = object.__getattribute__(handler, '_send')
+    _check_request_send(handler, request, send)
+    return send
+
+
+def _get_dispatch_headers(request, handler=None):
+    for dispatch in reversed(_REQUEST_HEADERS.get()):
+        if dispatch and dispatch[1] is request and (handler is None or dispatch[0] is handler):
+            return dispatch[2]
+
+
+def _get_source_headers(request):
+    for dispatch in reversed(_REQUEST_HEADERS.get()):
+        if dispatch and dispatch[1] is request:
+            return dispatch[3]
+    return request.headers
+
+
+def _serialize_headers(headers, keep_header_casing):
+    sensitive_map = (
+        object.__getattribute__(headers, '_HTTPHeaderDict__sensitive_map')
+        if keep_header_casing else None)
+    result = {}
+    for key, value in dict.items(headers):
+        if sensitive_map is not None:
+            key = dict.__getitem__(sensitive_map, key)
+        if not isinstance(key, str):
+            raise TypeError('HTTP header names must be strings')
+        result[str.__str__(key)] = value
+    return result
 
 
 def register_preference(*handlers: type[RequestHandler]):
@@ -181,6 +252,9 @@ class RequestHandler(abc.ABC):
     Parameters:
     @param logger: logger instance
     @param headers: HTTP Headers to include when sending requests.
+                    Caller-supplied Proxy-Authorization is unsupported. Configure
+                    proxy URL credentials for supported Basic authentication; this
+                    does not replace arbitrary Bearer or Negotiate authentication.
     @param cookiejar: Cookiejar to use for requests.
     @param timeout: Socket timeout to use when sending requests.
     @param proxies: Proxies to use for sending requests.
@@ -197,6 +271,11 @@ class RequestHandler(abc.ABC):
 
     Requests may have additional optional parameters defined as extensions.
      RequestHandler subclasses may choose to support custom extensions.
+
+    Request subclasses may override attribute lookup only when the effective
+    _send implementation uses the internal owned-header boundary. The built-in
+    handlers do so. Custom handlers combined with such Request subclasses are
+    unsupported; the private marker is not an extension API.
 
     If an extension is supported, subclasses should extend _check_extensions(extensions)
     to pop and validate the extension.
@@ -260,6 +339,12 @@ class RequestHandler(abc.ABC):
     def _merge_headers(self, request_headers):
         return HTTPHeaderDict(self.headers, request_headers)
 
+    def _get_request_headers(self, request: Request) -> HTTPHeaderDict:
+        headers = _get_dispatch_headers(request, self)
+        if headers is not None:
+            return headers
+        return RequestHandler._merge_headers(self, _get_source_headers(request))
+
     def _prepare_headers(self, request: Request, headers: HTTPHeaderDict) -> None:  # noqa: B027
         """Additional operations to prepare headers before building. To be extended by subclasses.
         @param request: Request object
@@ -271,11 +356,13 @@ class RequestHandler(abc.ABC):
         Get headers for external use.
         Subclasses may define a _prepare_headers method to modify headers after merge but before building.
         """
-        headers = self._merge_headers(request.headers)
+        headers = RequestHandler._get_request_headers(self, request)
         self._prepare_headers(request, headers)
-        if request.extensions.get('keep_header_casing'):
-            return headers.sensitive()
-        return dict(headers)
+        keep_header_casing = bool(request.extensions.get('keep_header_casing'))
+        RequestHandler._check_caller_proxy_auth(self, headers)
+        headers = _serialize_headers(headers, keep_header_casing)
+        RequestHandler._check_caller_proxy_auth(self, headers)
+        return headers
 
     def _calculate_timeout(self, request):
         return float(request.extensions.get('timeout') or self.timeout)
@@ -337,6 +424,18 @@ class RequestHandler(abc.ABC):
         assert isinstance(extensions.get('legacy_ssl'), (bool, NoneType))
         assert isinstance(extensions.get('keep_header_casing'), (bool, NoneType))
 
+    def _check_caller_proxy_auth(self, headers):
+        # Proxy credentials belong to the selected transport, never origin headers.
+        # Proxy-URL credentials support Basic authentication only; arbitrary caller
+        # Bearer/Negotiate headers require a separate transport-owned interface.
+        keys = dict.keys(headers) if isinstance(headers, dict) else headers
+        for key in keys:
+            if not isinstance(key, str):
+                raise TypeError('HTTP header names must be strings')
+            if str.__str__(key).lower() == 'proxy-authorization':
+                raise RequestError('Caller-supplied Proxy-Authorization is unsupported; '
+                                   'configure proxy URL credentials for Basic authentication')
+
     def _validate(self, request):
         self._check_url_scheme(request)
         self._check_proxies(request.proxies or self.proxies)
@@ -348,15 +447,28 @@ class RequestHandler(abc.ABC):
 
     @wrap_request_errors
     def validate(self, request: Request):
-        if not isinstance(request, Request):
-            raise TypeError('Expected an instance of Request')
+        send = _get_checked_send(self, request)
+        headers = RequestHandler._merge_headers(self, _get_source_headers(request))
+        RequestHandler._check_caller_proxy_auth(self, headers)
+        _check_request_send(self, request, send)
         self._validate(request)
 
     @wrap_request_errors
     def send(self, request: Request) -> Response:
-        if not isinstance(request, Request):
-            raise TypeError('Expected an instance of Request')
-        return self._send(request)
+        send = _get_checked_send(self, request)
+        source_headers = _get_source_headers(request)
+        headers = RequestHandler._merge_headers(self, source_headers)
+        RequestHandler._check_caller_proxy_auth(self, headers)
+        _check_request_send(self, request, send)
+        dispatch = [self, request, headers, source_headers]
+        token = _REQUEST_HEADERS.set((*_REQUEST_HEADERS.get(), dispatch))
+        try:
+            return send(request)
+        finally:
+            # Context copies share values. Invalidate this record before restoring
+            # the prior scope so a captured context cannot retain or reuse it.
+            dispatch.clear()
+            _REQUEST_HEADERS.reset(token)
 
     @abc.abstractmethod
     def _send(self, request: Request):
@@ -395,6 +507,13 @@ class Request:
     @param method: HTTP method to use. If no method specified, will use POST if payload data is present else GET
     @param extensions: Dictionary of Request extensions to add, as supported by handlers.
     """
+
+    def __getattribute__(self, name):
+        if name == 'headers':
+            headers = _get_dispatch_headers(self)
+            if headers is not None:
+                return headers
+        return super().__getattribute__(name)
 
     def __init__(
             self,
@@ -475,7 +594,8 @@ class Request:
 
     @property
     def headers(self) -> HTTPHeaderDict:
-        return self._headers
+        headers = _get_dispatch_headers(self)
+        return self._headers if headers is None else headers
 
     @headers.setter
     def headers(self, new_headers: Mapping):
@@ -502,6 +622,9 @@ class Request:
             extensions=copy.copy(self.extensions),
             method=self._method,
         )
+
+
+_REQUEST_GETATTRIBUTE = _TYPE_DICT_DESCRIPTOR.__get__(Request, type(Request))['__getattribute__']
 
 
 HEADRequest = functools.partial(Request, method='HEAD')
