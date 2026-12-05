@@ -62,6 +62,33 @@ class DummyIE(InfoExtractor):
 class TestInfoExtractor(unittest.TestCase):
     def setUp(self):
         self.ie = DummyIE(FakeYDL())
+        self.ie._allow_native_dash_ranges = True
+
+    def test_default_gate_withholds_complete_connected_identity(self):
+        import xml.etree.ElementTree as ET
+
+        ie = DummyIE(FakeYDL())
+        ie._allow_native_dash_ranges = False
+        for reverse in (False, True):
+            periods = []
+            for index in range(2):
+                addressing = ' mediaRange="0-0"' if bool(index) == reverse else ''
+                edge = ('<SupplementalProperty schemeIdUri="urn:mpeg:dash:period-connectivity:2015" '
+                        'value="p0"/>') if index else ''
+                periods.append(
+                    f'<Period id="p{index}" duration="PT1S">'
+                    '<AssetIdentifier schemeIdUri="urn:example:id" value="episode"/>'
+                    f'<AdaptationSet id="1" mimeType="video/mp4">{edge}'
+                    '<Representation id="v"><SegmentList>'
+                    f'<SegmentURL media="p{index}"{addressing}/>'
+                    '</SegmentList></Representation></AdaptationSet></Period>')
+            sibling = ('<Period id="s" duration="PT1S"><AdaptationSet mimeType="video/mp4">'
+                       '<Representation id="s"><SegmentList><SegmentURL media="s"/>'
+                       '</SegmentList></Representation></AdaptationSet></Period>')
+            formats = ie._parse_mpd_formats(ET.fromstring(
+                '<MPD>' + ''.join(periods) + sibling + '</MPD>'), mpd_url='http://example.org/a.mpd')
+            self.assertEqual(len(formats), 1)
+            self.assertEqual(formats[0]['fragments'][0]['path'], 's')
 
     def test_publication_date_compatibility(self):
         from yt_dlp.extractor.generic import GenericIE
@@ -1126,7 +1153,7 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
     def test_remove_duplicate_formats_shared_sequence_work(self):
         from unittest.mock import patch
 
-        from yt_dlp.utils import urljoin
+        from yt_dlp.utils.networking import resolve_url_reference
 
         url = 'https://example.com/'
         for malformed in (False, True):
@@ -1136,7 +1163,7 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
             formats = [{'url': url + 'manifest', 'protocol': 'http_dash_segments',
                         'fragment_base_url': url, 'fragments': fragments, 'format_id': str(n)}
                        for n in range(16)]
-            with patch('yt_dlp.extractor.common.urljoin', wraps=urljoin) as join:
+            with patch('yt_dlp.extractor.common.resolve_url_reference', wraps=resolve_url_reference) as join:
                 self.ie._remove_duplicate_formats(formats)
             self.assertEqual(len(formats), 16)
             self.assertEqual(join.call_count, 64)
@@ -1144,14 +1171,14 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
     def test_remove_duplicate_formats_duplicate_first_sequence_work(self):
         from unittest.mock import patch
 
-        from yt_dlp.utils import urljoin
+        from yt_dlp.utils.networking import resolve_url_reference
 
         url = 'https://example.com/'
         shared = [{'path': f'{n}.m4s'} for n in range(128)]
         seed = {'url': url + 'manifest', 'protocol': 'http_dash_segments',
                 'fragment_base_url': url, 'fragments': [f.copy() for f in shared]}
         formats = [seed, *({**seed, 'fragments': shared} for _ in range(64))]
-        with patch('yt_dlp.extractor.common.urljoin', wraps=urljoin) as join:
+        with patch('yt_dlp.extractor.common.resolve_url_reference', wraps=resolve_url_reference) as join:
             self.ie._remove_duplicate_formats(formats)
         self.assertEqual(len(formats), 1)
         self.assertIs(formats[0], seed)
@@ -1189,7 +1216,7 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
     def test_remove_duplicate_formats_distinct_discriminators(self):
         from unittest.mock import patch
 
-        from yt_dlp.utils import urljoin
+        from yt_dlp.utils.networking import resolve_url_reference
 
         url = 'https://example.com/'
         base = {'url': url + 'manifest', 'protocol': 'http_dash_segments',
@@ -1197,7 +1224,7 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
         a = {**base, 'format_id': 'same', 'ext': 'mp4'}
         b = {**base, 'format_id': 'same', 'ext': 'm4a'}
         c = {**base, 'format_id': 'other', 'ext': 'mp4'}
-        with patch('yt_dlp.extractor.common.urljoin', wraps=urljoin) as join:
+        with patch('yt_dlp.extractor.common.resolve_url_reference', wraps=resolve_url_reference) as join:
             formats = [a, b, c]
             self.ie._remove_duplicate_formats(formats)
             self.assertEqual(join.call_count, 0)
@@ -1217,7 +1244,7 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
     def test_remove_duplicate_formats_alternating_duplicate_sequences(self):
         from unittest.mock import patch
 
-        from yt_dlp.utils import urljoin
+        from yt_dlp.utils.networking import resolve_url_reference
 
         url = 'https://example.com/'
         first = [{'path': f'{n}.m4s'} for n in range(128)]
@@ -1225,7 +1252,7 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
         seed = {'url': url + 'manifest', 'protocol': 'http_dash_segments',
                 'fragment_base_url': url, 'fragments': [f.copy() for f in first]}
         formats = [seed, *({**seed, 'fragments': (first, second)[i % 2]} for i in range(64))]
-        with patch('yt_dlp.extractor.common.urljoin', wraps=urljoin) as join:
+        with patch('yt_dlp.extractor.common.resolve_url_reference', wraps=resolve_url_reference) as join:
             self.ie._remove_duplicate_formats(formats)
         self.assertEqual(len(formats), 1)
         self.assertIs(formats[0], seed)
@@ -1263,6 +1290,66 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
             tracemalloc.stop()
             if gc_enabled:
                 gc.enable()
+
+    def test_remove_duplicate_formats_dash_resource_resolution(self):
+        from yt_dlp.utils.networking import resolve_url_reference
+
+        base = 'https://example.com/d//index?sig=1'
+        for protocol in ('http_dash_segments', 'http_dash_segments_generator'):
+            for path, different in (('clip', 'https://example.com/d/clip'),
+                                    ('?', 'https://example.com/d//index?sig=1')):
+                with self.subTest(protocol=protocol, path=path):
+                    target = resolve_url_reference(base, path)
+                    self.assertNotEqual(target, different)
+                    fmt = {'url': base, 'protocol': protocol}
+                    relative = {**fmt, 'fragment_base_url': base, 'fragments': [{'path': path}]}
+                    absolute = {**fmt, 'fragments': [{'url': target}]}
+                    distinct = {**fmt, 'fragments': [{'url': different}]}
+                    formats = [relative, distinct, absolute, relative.copy()]
+                    self.ie._remove_duplicate_formats(formats)
+                    self.assertEqual(formats, [relative, distinct])
+                    self.assertIs(formats[0], relative)
+                    self.assertIs(formats[1], distinct)
+
+        # The shared list resolves differently under DASH and MHTML.
+        shared = [{'path': 'clip'}]
+        dash = {'url': base, 'protocol': 'http_dash_segments',
+                'fragment_base_url': base, 'fragments': shared}
+        mhtml = {**dash, 'protocol': 'mhtml'}
+        dash_abs = {**dash, 'fragments': [{'url': 'https://example.com/d//clip'}]}
+        mhtml_abs = {**mhtml, 'fragments': [{'url': 'https://example.com/d/clip'}]}
+        formats = [dash, mhtml, dash_abs, mhtml_abs]
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(formats, [dash, mhtml])
+
+        # Invalid explicit ranges must not become equivalent to no range.
+        plain = {'url': base, 'protocol': 'http_dash_segments', 'fragments': [{'url': base}]}
+        for bounds in ({}, {'start': 0, 'end': (1 << 63) + 1}):
+            invalid = {**plain, 'fragments': [{'url': base, 'byte_range': bounds}]}
+            formats = [plain, invalid, invalid.copy()]
+            self.ie._remove_duplicate_formats(formats)
+            self.assertEqual(len(formats), 3)
+
+    def test_remove_duplicate_formats(self):
+        a = {'url': 'https://example.com/a.mp4'}
+        b = {'url': 'https://example.com/b.mp4'}
+        expected = [{
+            'url': 'https://example.com/manifest.mpd',
+            'fragments': fragments,
+        } for fragments in (
+            [a, b],
+            [{**a, 'byte_range': {'start': 0, 'end': 10}}, b],
+            [{**a, 'byte_range': {'start': 1, 'end': 10}}, b],
+            [{**a, 'byte_range': {'start': 0, 'end': 20}}, b],
+        )]
+        formats = expected * 2
+        distinct = {
+            'url': 'https://example.com/manifest.mpd',
+            'fragments': [b, a, a],
+        }
+        formats.append(distinct)
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(formats, [*expected, distinct])
 
     def test_parse_m3u8_formats(self):
         _TEST_CASES = [
@@ -1715,6 +1802,613 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
                 mpd_doc = xml.etree.ElementTree.fromstring(mpd.format(media=media, initialization=initialization))
                 formats, _ = self.ie._parse_mpd_formats_and_subtitles(mpd_doc, mpd_url='https://example.com/manifest.mpd')
                 self.assertEqual([fragment['path'] for fragment in formats[0]['fragments']], expected)
+
+    def test_generic_fragment_query(self):
+        for option, expected in (
+                ('mode=left?right&cap=', 'mode=left?right&cap='),
+                ('mode=left%3Fright', 'mode=left%3Fright'),
+                ('https://example.com/p=a?mode=left?right', 'mode=left?right'),
+                ('?mode=left?right', 'mode=left?right'), ('file.mpd?k=v', 'k=v'),
+                ('./clip;edition=1?lang=en', 'lang=en'), ('../clip;edition=1?lang=en', 'lang=en'),
+                ('/clip;edition=1?lang=en', 'lang=en'), ('/clip&x?lang=en', 'lang=en'),
+                ('clip;edition=1?lang=en', 'clip;edition=1?lang=en'),
+                ('', 'manifest=1'), ('?', None)):
+            with self.subTest(option=option):
+                ie = get_info_extractor('Generic')(FakeYDL({'extractor_args': {'generic': {'fragment_query': [option]}}}))
+                info = {'formats': []}
+                ie._extra_manifest_info(info, 'https://example.com/show.mpd?manifest=1')
+                self.assertEqual(info['extra_param_to_segment_url'], expected)
+
+    def test_mpd_segment_list_byte_ranges(self):
+        for timeline in ('', '<SegmentTimeline><S d="2" r="1"/></SegmentTimeline>'):
+            with self.subTest(timeline=timeline):
+                doc = xml.etree.ElementTree.fromstring(
+                    '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" mediaPresentationDuration="PT4S">'
+                    '<Period><AdaptationSet mimeType="audio/mp4" codecs="mp4a.40.2">'
+                    '<SegmentList duration="2"><Initialization range="0-0"/>'
+                    f'{timeline}<SegmentURL mediaRange="1-2"/>'
+                    '<SegmentURL media="https://example.com/other.mp4" mediaRange="3-5"/>'
+                    '</SegmentList><Representation id="a"><BaseURL>track.mp4</BaseURL></Representation>'
+                    '</AdaptationSet></Period></MPD>')
+                formats, _ = self.ie._parse_mpd_formats_and_subtitles(
+                    doc, mpd_url='https://example.com/manifest.mpd', mpd_base_url='https://example.com/')
+                self.assertEqual(len(formats), 1)
+                self.assertEqual(formats[0]['fragments'], [
+                    {'url': 'https://example.com/track.mp4', 'byte_range': {'start': 0, 'end': 1}},
+                    {'url': 'https://example.com/track.mp4', 'byte_range': {'start': 1, 'end': 3}, 'duration': 2.0},
+                    {'url': 'https://example.com/other.mp4', 'byte_range': {'start': 3, 'end': 6}, 'duration': 2.0},
+                ])
+
+    def test_mpd_range_activation(self):
+        doc = xml.etree.ElementTree.fromstring(
+            '<MPD><Period><AdaptationSet mimeType="video/mp4">'
+            '<Representation id="ranged"><BaseURL>media.bin</BaseURL><SegmentList>'
+            '<SegmentURL mediaRange="0-0"/></SegmentList></Representation>'
+            '<Representation id="ordinary"><BaseURL>ordinary.mp4</BaseURL></Representation>'
+            '</AdaptationSet></Period></MPD>')
+        formats = DummyIE(FakeYDL())._parse_mpd_formats(
+            doc, mpd_url='https://example.com/manifest.mpd')
+        self.assertEqual([f['format_id'] for f in formats], ['ranged', 'ordinary'])
+
+    def test_mpd_ranged_alternatives_and_open_repeat(self):
+        doc = xml.etree.ElementTree.fromstring(
+            '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" mediaPresentationDuration="PT2S">'
+            '<BaseURL>/season/</BaseURL><Period><AdaptationSet mimeType="audio/mp4" codecs="mp4a.40.2">'
+            '<Representation id="a"><BaseURL>/files/b.mp4</BaseURL><SegmentList>'
+            '<Initialization range="0-0"/><SegmentTimeline><S d="1" r="-1"/></SegmentTimeline>'
+            '<SegmentURL mediaRange="2-2"/><SegmentURL mediaRange="4-4"/>'
+            '</SegmentList></Representation>'
+            '<Representation id="b"><BaseURL>/files/b.mp4</BaseURL><SegmentList>'
+            '<Initialization range="0-0"/><SegmentTimeline><S d="1" r="-1"/></SegmentTimeline>'
+            '<SegmentURL mediaRange="4-4"/><SegmentURL mediaRange="2-2"/>'
+            '</SegmentList></Representation></AdaptationSet></Period></MPD>')
+        formats, _ = self.ie._parse_mpd_formats_and_subtitles(
+            doc, mpd_url='https://example.com/manifest.mpd', mpd_base_url='https://example.com/')
+        self.assertEqual([f['format_id'] for f in formats], ['a', 'b'])
+        for f, starts in zip(formats, ([0, 2, 4], [0, 4, 2]), strict=True):
+            self.assertEqual([fragment['url'] for fragment in f['fragments']], ['https://example.com/files/b.mp4'] * 3)
+            self.assertEqual([fragment['byte_range'] for fragment in f['fragments']],
+                             [{'start': start, 'end': start + 1} for start in starts])
+
+    def test_mpd_generated_descriptor_budget(self):
+        self.ie._MPD_GENERATED_DESCRIPTOR_LIMIT = 8
+
+        def parse(adaptation):
+            return self.ie._parse_mpd_formats(xml.etree.ElementTree.fromstring(
+                '<MPD><Period duration="PT1S"><AdaptationSet mimeType="video/mp4">'
+                + adaptation + '</AdaptationSet></Period></MPD>'))
+
+        for final_size in (2, 3, 4):
+            for timeline in (False, True):
+                def representation(i, count):
+                    if timeline:
+                        template = (f'<SegmentTemplate initialization="i" media="p-$Time$"><SegmentTimeline>'
+                                    f'<S d="1" r="{count - 1}"/></SegmentTimeline></SegmentTemplate>')
+                    else:
+                        template = f'<SegmentTemplate initialization="i" media="p-$Number$" duration="1" timescale="{count}"/>'
+                    return f'<Representation id="{i}">{template}</Representation>'
+
+                with self.subTest(size=final_size, timeline=timeline):
+                    reps = representation('a', 3) + representation('b', final_size)
+                    if final_size == 4:
+                        with self.assertRaisesRegex(ExtractorError, 'generated fragment budget'):
+                            parse(reps)
+                    else:
+                        self.assertEqual(sum(len(f['fragments']) for f in parse(reps)), 5 + final_size)
+
+        explicit = '<SegmentList>' + '<SegmentURL media="p"/>' * 9 + '</SegmentList>'
+        self.assertEqual(len(parse(f'<Representation id="v">{explicit}</Representation>')[0]['fragments']), 9)
+        with self.assertRaisesRegex(ExtractorError, 'generated fragment budget'):
+            parse(explicit + '<Representation id="a"/><Representation id="b"/>')
+
+    def test_mpd_inherited_invalid_timeline_planning_budget(self):
+        self.ie._MPD_INHERITED_TIMELINE_LIMIT = 2
+        template = ('<SegmentTemplate media="s-$Time$"><SegmentTimeline><S d="1"/>'
+                    '<S d="1" r="-2"/></SegmentTimeline></SegmentTemplate>')
+
+        def parse(count):
+            reps = ''.join(f'<Representation id="v{i}"/>' for i in range(count))
+            doc = xml.etree.ElementTree.fromstring(
+                f'<MPD><Period><AdaptationSet mimeType="video/mp4">{template}{reps}</AdaptationSet>'
+                '<AdaptationSet mimeType="video/mp4"><Representation id="good"><BaseURL>good.mp4</BaseURL>'
+                '</Representation></AdaptationSet></Period></MPD>')
+            return self.ie._parse_mpd_formats(doc)
+
+        self.assertEqual([f['format_id'] for f in parse(2)], ['good'])
+        with self.assertRaisesRegex(ExtractorError, 'inherited timeline scan budget'):
+            parse(3)
+
+    def test_mpd_plans_all_periods_before_expansion(self):
+        self.ie._MPD_GENERATED_DESCRIPTOR_LIMIT = 3
+        period = ('<Period duration="PT2S"><AdaptationSet mimeType="video/mp4"><Representation id="v">'
+                  '<SegmentTemplate duration="1" media="$Number$"/></Representation></AdaptationSet></Period>')
+        periods = self.ie._parse_mpd_periods(xml.etree.ElementTree.fromstring(f'<MPD>{period}{period}</MPD>'))
+        with self.assertRaisesRegex(ExtractorError, 'generated fragment budget'):
+            next(periods)
+
+    def test_mpd_template_padding(self):
+        for spec, expected in [('04X', ['0001']), ('065d', []), ('s', [])]:
+            with self.subTest(spec=spec):
+                doc = xml.etree.ElementTree.fromstring(
+                    '<MPD><Period duration="PT1S"><AdaptationSet mimeType="video/mp4"><Representation id="v">'
+                    f'<SegmentTemplate media="$Number%{spec}$" duration="1"/></Representation></AdaptationSet></Period></MPD>')
+                self.assertEqual([frag['path'] for f in self.ie._parse_mpd_formats(doc) for frag in f['fragments']], expected)
+
+    def test_mpd_duration_lexical_forms(self):
+        for duration in ('2', ' 2 ', '+2', '000000000000000000002'):
+            with self.subTest(duration=duration):
+                doc = xml.etree.ElementTree.fromstring(
+                    '<MPD><Period duration="PT1S"><AdaptationSet mimeType="video/mp4"><Representation id="v">'
+                    f'<SegmentTemplate media="s-$Number$" timescale="10" duration="{duration}"/>'
+                    '</Representation></AdaptationSet></Period></MPD>')
+                self.assertEqual([f['path'] for f in self.ie._parse_mpd_formats(doc)[0]['fragments']],
+                                 ['s-1', 's-2', 's-3', 's-4', 's-5'])
+
+    def test_mpd_seconds_decimal_point(self):
+        for duration, timescale in (('PT.07S', 100), ('PT7.S', 1)):
+            with self.subTest(duration=duration):
+                doc = xml.etree.ElementTree.fromstring(
+                    f'<MPD><Period duration="{duration}"><AdaptationSet mimeType="video/mp4"><Representation id="v">'
+                    f'<SegmentTemplate media="s-$Number$" timescale="{timescale}" duration="1"/>'
+                    '</Representation></AdaptationSet></Period></MPD>')
+                self.assertEqual([f['path'] for fmt in self.ie._parse_mpd_formats(doc) for f in fmt['fragments']],
+                                 [f's-{i}' for i in range(1, 8)])
+
+    def test_mpd_complete_connected_representation(self):
+        def period(index, *, source=None, exclude=False, good=False, bandwidth=100):
+            connection = (f'<SupplementalProperty schemeIdUri="urn:mpeg:dash:period-connectivity:2015" '
+                          f'value="{source}"/>' if source else '')
+            return (f'<Period id="p{index}" duration="PT1S"><AdaptationSet id="1" mimeType="video/mp4">'
+                    f'{connection}<Representation id="v" bandwidth="{bandwidth}">'
+                    f'<SegmentTemplate media="p{index}-$Number$" timescale="{100001 if exclude else 1}" duration="1"/>'
+                    '</Representation></AdaptationSet>'
+                    + ('<AdaptationSet id="2" mimeType="video/mp4"><Representation id="other">'
+                       '<BaseURL>other.mp4</BaseURL></Representation></AdaptationSet>' if good else '')
+                    + '</Period>')
+
+        def formats(parts):
+            return self.ie._parse_mpd_formats(
+                xml.etree.ElementTree.fromstring('<MPD>' + ''.join(parts) + '</MPD>'),
+                mpd_url='https://example.com/manifest.mpd', mpd_base_url='https://example.com/')
+
+        for rejected in range(3):
+            with self.subTest(rejected=rejected):
+                result = formats([period(i, source=f'p{i - 1}' if i else None,
+                                         exclude=i == rejected, good=i == 2) for i in range(3)])
+                self.assertEqual([f['format_id'] for f in result], ['other'])
+
+        for source in ('p1', 'p2', 'unknown'):
+            with self.subTest(source=source):
+                result = formats([period(0), period(1, source=source), period(2, source='p1', good=True)])
+                self.assertEqual([f['format_id'] for f in result], ['other'])
+
+        result = formats([period(0), period(1, source='p0', bandwidth=200)])
+        self.assertEqual([[fragment['path'] for fragment in f['fragments']] for f in result], [['p0-1', 'p1-1']])
+
+    def test_mpd_connected_media_configuration(self):
+        def period(idx, layout, *, child_layout=None, sample_rates='48000 96000', codec='mp4a.40.2'):
+            def channels(value):
+                return (f'<AudioChannelConfiguration schemeIdUri="urn:mpeg:dash:23003:3:audio_channel_configuration:2011" '
+                        f'value="{value}"/>') if value else ''
+
+            link = '<SupplementalProperty schemeIdUri="urn:mpeg:dash:period-connectivity:2015" value="p0"/>' if idx else ''
+            alternative = ('<AdaptationSet id="2" mimeType="audio/mp4"><Representation id="independent">'
+                           '<BaseURL>complete.m4a</BaseURL></Representation></AdaptationSet>') if idx else ''
+            return (f'<Period id="p{idx}"><AdaptationSet id="1" mimeType="audio/mp4" codecs="{codec}" '
+                    f'audioSamplingRate="{sample_rates}">{channels(layout)}{link}<Representation id="v">{channels(child_layout)}'
+                    f'<SegmentList><SegmentURL media="p{idx}"/></SegmentList></Representation></AdaptationSet>{alternative}</Period>')
+
+        for second, compatible in ((period(1, '2'), True), (period(1, '6', child_layout='2'), True),
+                                   (period(1, None, child_layout='2'), True), (period(1, '6'), False),
+                                   (period(1, '2', sample_rates='44100 48000'), False),
+                                   (period(1, '2', codec='mp4a.40.5'), False)):
+            with self.subTest(second=second):
+                doc = xml.etree.ElementTree.fromstring('<MPD>' + period(0, '2') + second + '</MPD>')
+                formats = self.ie._parse_mpd_formats(doc)
+                self.assertEqual([f['format_id'] for f in formats], ['v', 'independent'] if compatible else ['independent'])
+                if compatible:
+                    self.assertEqual([frag['path'] for frag in formats[0]['fragments']], ['p0', 'p1'])
+
+    def test_mpd_adaptation_id_lexical_space(self):
+        canonical = self.ie._mpd_adaptation_id
+        for value, expected in (
+                ('0', 0), ('-00', 0), (' +0001\t', 1), ('0' * 6000 + '1', 1),
+                ('4294967295', 4294967295), ('+04294967295', 4294967295)):
+            with self.subTest(value=value):
+                self.assertEqual(canonical(value), expected)
+        self.assertEqual(len({canonical(v) for v in (
+            None, '', 'video', '1x', '１', '1', '1.0', '1e0', '-1', '4294967296', '\xa01')}), 11)
+
+    def test_mpd_scoped_rendition_plans(self):
+        def period(pid, aid, reps, *, source=None, asset='show'):
+            link = (f'<SupplementalProperty schemeIdUri="urn:mpeg:dash:period-connectivity:2015" value="{source}"/>'
+                    if source is not None else '')
+            adaptation = f' id="{aid}"' if aid is not None else ''
+            body = ''.join(
+                f'<Representation id="{rid}" bandwidth="{bandwidth}" sar="{sar}">'
+                + (f'<SegmentList><SegmentURL media="{marker}" mediaRange="0-0"/></SegmentList>' if marker else
+                   '<SegmentTemplate media="bad-$Number$" duration="1" timescale="100001"/>')
+                + '</Representation>' for rid, marker, bandwidth, sar in reps)
+            return (f'<Period id="{pid}" duration="PT1S"><AssetIdentifier schemeIdUri="fixture" value="{asset}"/>'
+                    f'<AdaptationSet{adaptation} mimeType="video/mp4">{link}{body}</AdaptationSet></Period>')
+
+        def plans(*periods):
+            mpd = xml.etree.ElementTree.fromstring('<MPD>' + ''.join(periods) + '</MPD>')
+            return [''.join(frag['path'] for frag in fmt['fragments']) for fmt in self.ie._parse_mpd_formats(mpd)]
+
+        first = [('red', 'A', 1, '1:1'), ('blue', 'X', 2, '1:1')]
+        second = [('blue', 'Y', 1, '1:1'), ('red', 'B', 2, '1:1')]
+        for source in (None, '1'):
+            with self.subTest(source=source):
+                self.assertEqual(plans(period('1', '1', first), period('01', ' +01 ', second, source=source)), ['AB', 'XY'])
+        # A change shared by every rendition does not distinguish cameras.
+        # A transfer shape that distinguishes competing cameras remains a
+        # barrier when the rendition switches to the competing shape.
+        whole = period('2', '1', second).replace(' mediaRange="0-0"', '')
+        self.assertEqual(plans(period('1', '1', first), whole), ['AB', 'XY'])
+        mixed_first = period('1', '1', first).replace('media="X" mediaRange="0-0"', 'media="X"')
+        mixed_second = whole.replace('media="Y"', 'media="Y" mediaRange="0-0"')
+        self.assertEqual(plans(mixed_first, mixed_second), ['A', 'X', 'Y', 'B'])
+        # A stable independent configuration distinguishes the otherwise
+        # ambiguous cameras even when both rate and addressing exchange places.
+        self.assertEqual(plans(*(document.replace('id="blue" bandwidth=', 'id="blue" width="1920" bandwidth=')
+                                 for document in (mixed_first, mixed_second))), ['AB', 'XY'])
+        self.assertEqual(plans(period('1', '1', first), period('2', '1', [second[0], ('red', 'B', 2, '2:1')])), ['XY'])
+
+        def single(marker):
+            return [('red', marker, 1, '1:1')]
+
+        self.assertEqual(plans(period('p0', None, [*single(None), ('other', 'X', 1, '1:1')]),
+                               period('p1', None, single('B'))), ['X', 'B'])
+        self.assertEqual(plans(period('p0', None, first), period('p1', None, single('B'))), ['AB', 'X'])
+        for asset in ('show', 'other'):
+            with self.subTest(asset=asset):
+                self.assertEqual(plans(period('p0', '1', single('A')), period('p1', '1', single('B'), source='p0'),
+                                       period('p2', '1', single('X'), asset=asset),
+                                       period('p3', '1', single('Y'), source='p2', asset=asset)), ['AB', 'XY'])
+        rejected = period('1', '1', [*single(None), ('blue', 'X', 2, '1:1')]).replace(' mediaRange="0-0"', '')
+        self.assertEqual(plans(*(document.replace('id="blue" bandwidth=', 'id="blue" width="1920" bandwidth=')
+                                 for document in (rejected, mixed_second))), ['XY'])
+        # Even within one asset, a bad forward reference in a different
+        # explicitly bounded component does not invalidate a healthy pair.
+        self.assertEqual(plans(period('p0', '1', single('A')), period('p1', '1', single('B'), source='p0'),
+                               period('p2', '1', single('X')), period('p3', '1', single('Y'), source='p4'),
+                               period('p4', '1', single('Z'), source='p2')), ['AB'])
+        self.assertEqual(plans(period('duplicate', '1', single('A')), period('p1', '1', single('B'), source='duplicate'),
+                               period('duplicate', '1', single('X')), period('p3', '1', single('Y'), source='duplicate'),
+                               period('p4', '1', single('U')), period('p5', '1', single('V'), source='p4')), ['UV'])
+        self.assertEqual(plans(period('p0', '1', single('A')), period('p1', '1', single('B'), source='missing'),
+                               period('p2', '1', single('U')), period('p3', '1', single('V'), source='p2')), ['UV'])
+        # Unresolved identity cannot publish the predecessor alone.
+        for bad_id, source in (('2', '1'), ('1x', '1'), ('4294967296', '1'), ('1', '01')):
+            with self.subTest(aid=bad_id, source=source), self.assertRaises(ExtractorError):
+                plans(period('1', '1', single('A')), period('2', bad_id, single('B'), source=source))
+        # A duplicate in the source period remains a duplicate after typing.
+        duplicate = period('1', '01', single('A')).replace('</Period>', (
+            '<AdaptationSet id="1" mimeType="video/mp4"><Representation id="blue">'
+            '<SegmentList><SegmentURL media="X"/></SegmentList></Representation></AdaptationSet></Period>'))
+        with self.assertRaises(ExtractorError):
+            plans(duplicate, period('2', '1', single('B'), source='1'))
+
+    def test_mpd_asset_association(self):
+        def period(idx, *, asset='show', invalid=False):
+            address = (f'<SegmentTemplate media="s{idx}-$Number$" duration="1" timescale="100001"/>' if invalid
+                       else f'<SegmentList><SegmentURL media="s{idx}" mediaRange="0-0"/></SegmentList>')
+            return (f'<Period duration="PT1S"><AssetIdentifier schemeIdUri="urn:asset" value="{asset}"/>'
+                    f'<AdaptationSet id="a" mimeType="video/mp4"><Representation id="v" bandwidth="{100 + idx}">'
+                    f'{address}</Representation></AdaptationSet></Period>')
+
+        def paths(*parts):
+            doc = xml.etree.ElementTree.fromstring('<MPD>' + ''.join(parts) + '</MPD>')
+            return [[f['path'] for f in fmt['fragments']] for fmt in self.ie._parse_mpd_formats(doc)]
+
+        for rejected in range(3):
+            with self.subTest(rejected=rejected):
+                self.assertEqual(paths(*(period(i, invalid=i == rejected) for i in range(3)),
+                                       period(3, asset='other')), [['s3']])
+        self.assertEqual(paths(*(period(i) for i in range(3))), [['s0', 's1', 's2']])
+        self.assertEqual(paths(period(0, invalid=True), period(1, asset='other'), period(2)), [['s1']])
+
+    def test_mpd_connected_sar(self):
+        def period(idx, sar):
+            link = '<SupplementalProperty schemeIdUri="urn:mpeg:dash:period-connectivity:2015" value="p0"/>' if idx else ''
+            attr = f' sar="{sar}"' if sar is not None else ''
+            return (f'<Period id="p{idx}"><AdaptationSet id="a" mimeType="video/mp4">{link}'
+                    f'<Representation id="v" width="96" height="64"{attr}>'
+                    f'<SegmentList><SegmentURL media="s{idx}"/></SegmentList></Representation></AdaptationSet></Period>')
+
+        for left, right, compatible in (('1:1', '2:2', True), ('08:06', '4:3', True),
+                                        ('1:1', '2:1', False), ('1:0', '1:1', False),
+                                        ('x', None, False), ('0:1', '0:2', False)):
+            with self.subTest(left=left, right=right):
+                doc = xml.etree.ElementTree.fromstring('<MPD>' + period(0, left) + period(1, right) + '</MPD>')
+                if compatible:
+                    formats = self.ie._parse_mpd_formats(doc)
+                    self.assertEqual([[f['path'] for f in fmt['fragments']] for fmt in formats], [['s0', 's1']])
+                else:
+                    with self.assertRaises(ExtractorError):
+                        self.ie._parse_mpd_formats(doc)
+
+    def test_mpd_associated_whole_resource(self):
+        def period(idx, mode, explicit):
+            link = (f'<SupplementalProperty schemeIdUri="urn:mpeg:dash:period-connectivity:2015" value="p{idx - 1}"/>'
+                    if idx and explicit else '')
+            bounds = ' mediaRange="0-0"' if mode == 'range' else ''
+            address = {
+                'direct': f'<BaseURL>p{idx}.mp4</BaseURL><SegmentBase/>',
+                'excluded': '<SegmentTemplate media="s-$Number$" duration="1" timescale="100001"/>',
+            }.get(mode, f'<SegmentList><SegmentURL media="p{idx}.mp4"{bounds}/></SegmentList>')
+            independent = ('<AdaptationSet id="2" mimeType="video/mp4"><Representation id="other">'
+                           '<BaseURL>independent.mp4</BaseURL></Representation></AdaptationSet>' if idx == 0 else '')
+            return (f'<Period id="p{idx}" duration="PT1S"><AssetIdentifier schemeIdUri="asset" value="show"/>'
+                    f'<AdaptationSet id="1" mimeType="video/mp4">{link}<Representation id="v">{address}'
+                    f'</Representation></AdaptationSet>{independent}</Period>')
+
+        for modes in (('range', 'range'), ('range', 'list'), ('range', 'direct'), ('direct', 'range'),
+                      ('direct', 'direct'), ('range', 'direct', 'list'), ('direct', 'excluded', 'range')):
+            for explicit in (True, False):
+                with self.subTest(modes=modes, explicit=explicit):
+                    mpd = xml.etree.ElementTree.fromstring('<MPD>' + ''.join(
+                        period(idx, mode, explicit) for idx, mode in enumerate(modes)) + '</MPD>')
+                    formats = self.ie._parse_mpd_formats(mpd, mpd_url='https://example.com/show.mpd')
+                    self.assertEqual([f['format_id'] for f in formats], ['other'] if 'direct' in modes else ['v', 'other'])
+                    self.assertEqual(formats[-1]['url'], 'https://example.com/independent.mp4')
+                    if 'direct' not in modes:
+                        self.assertEqual([f['path'] for f in formats[0]['fragments']], ['p0.mp4', 'p1.mp4'])
+
+    def test_mpd_missing_connected_alternative(self):
+        def period(idx, representations, link=''):
+            reps = ''.join(
+                f'<Representation id="{rid}"><SegmentList><SegmentURL media="{rid}{idx}"/></SegmentList></Representation>'
+                for rid in representations)
+            return (f'<Period id="p{idx}"><AdaptationSet id="1" mimeType="video/mp4">'
+                    + link + reps + '</AdaptationSet></Period>')
+
+        link = '<SupplementalProperty schemeIdUri="urn:mpeg:dash:period-connectivity:2015" value="p0"/>'
+        doc = xml.etree.ElementTree.fromstring('<MPD>' + period(0, ['a', 'b']) + period(1, ['a', 'c'], link) + '</MPD>')
+        self.assertEqual([[g['path'] for g in f['fragments']] for f in self.ie._parse_mpd_formats(doc)], [['a0', 'a1']])
+        empty = xml.etree.ElementTree.fromstring('<MPD>' + period(0, ['a']) + period(1, [], link) + '</MPD>')
+        with self.assertRaises(ExtractorError):
+            self.ie._parse_mpd_formats(empty)
+
+    def test_mpd_document_directory(self):
+        doc = xml.etree.ElementTree.fromstring(
+            '<MPD><Period><AdaptationSet mimeType="video/mp4"><Representation id="v">'
+            '<SegmentList><SegmentURL media="clip.bin" mediaRange="0-0"/></SegmentList>'
+            '</Representation></AdaptationSet></Period></MPD>')
+        for directory in ('https://example.com/d//', 'https://example.com/d///'):
+            for supplied_base in (None, directory):
+                with self.subTest(directory=directory, supplied_base=supplied_base):
+                    fmt, = self.ie._parse_mpd_formats(
+                        doc, mpd_url=directory + 'index.mpd', mpd_base_url=supplied_base)
+                    self.assertEqual(fmt['fragments'], [{
+                        'url': directory + 'clip.bin', 'byte_range': {'start': 0, 'end': 1},
+                    }])
+
+    def test_mpd_ranged_period_continuity(self):
+        def representation(rep_id, bounds, base):
+            return (f'<Representation id="{rep_id}"><BaseURL>{base}</BaseURL><SegmentList>'
+                    f'<SegmentURL mediaRange="{bounds}"/></SegmentList></Representation>')
+
+        periods = (
+            representation('a', '0-0', 'one/pack.mp4'),
+            representation('a', '2-2', 'two/pack.mp4') + representation('b', '3-3', 'two/pack.mp4'),
+            representation('a', '4-4', 'three/pack.mp4'),
+        )
+        doc = xml.etree.ElementTree.fromstring(
+            '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011">'
+            + ''.join(f'<Period><AdaptationSet mimeType="audio/mp4" codecs="mp4a.40.2">{p}</AdaptationSet></Period>'
+                      for p in periods) + '</MPD>')
+        formats, _ = self.ie._parse_mpd_formats_and_subtitles(
+            doc, mpd_url='https://example.com/manifest.mpd', mpd_base_url='https://example.com/')
+        self.assertEqual([f['format_id'] for f in formats], ['a', 'b'])
+        self.assertEqual([fragment['byte_range']['start'] for fragment in formats[0]['fragments']], [0, 2, 4])
+        self.assertEqual([fragment['url'] for fragment in formats[0]['fragments']],
+                         [f'https://example.com/{part}/pack.mp4' for part in ('one', 'two', 'three')])
+
+    def test_mpd_query_only_base_and_period_boundary(self):
+        doc = xml.etree.ElementTree.fromstring(
+            '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" mediaPresentationDuration="PT3S">'
+            '<BaseURL>?media=1</BaseURL><Period start="PT0S"><AdaptationSet mimeType="audio/mp4">'
+            '<Representation id="a"><SegmentList><SegmentTimeline><S d="1" r="-1"/></SegmentTimeline>'
+            '<SegmentURL mediaRange="0-0"/><SegmentURL mediaRange="1-1"/>'
+            '</SegmentList></Representation></AdaptationSet></Period>'
+            '<Period start="PT2S"><AdaptationSet mimeType="audio/mp4"><Representation id="a">'
+            '<SegmentList><SegmentURL mediaRange="2-2"/></SegmentList></Representation></AdaptationSet></Period></MPD>')
+        formats, _ = self.ie._parse_mpd_formats_and_subtitles(
+            doc, mpd_url='https://example.com/show/index.mpd', mpd_base_url='https://example.com/show/')
+        self.assertEqual(len(formats), 1)
+        self.assertEqual([f['byte_range']['start'] for f in formats[0]['fragments']], [0, 1, 2])
+        self.assertEqual([f['url'] for f in formats[0]['fragments']], ['https://example.com/show/index.mpd?media=1'] * 3)
+
+    def test_mpd_ranged_ambiguous_period_is_barrier(self):
+        for rep_id in (' id="a"', ''):
+            def rep(n):
+                return (f'<Representation{rep_id}><BaseURL>pack.mp4</BaseURL><SegmentList>'
+                        f'<SegmentURL mediaRange="{n}-{n}"/></SegmentList></Representation>')
+
+            doc = xml.etree.ElementTree.fromstring(
+                '<MPD><Period><AdaptationSet mimeType="audio/mp4">' + rep(0)
+                + '</AdaptationSet></Period><Period><AdaptationSet mimeType="audio/mp4">' + rep(1) + rep(2)
+                + '</AdaptationSet></Period><Period><AdaptationSet mimeType="audio/mp4">' + rep(3)
+                + '</AdaptationSet></Period></MPD>')
+            formats, _ = self.ie._parse_mpd_formats_and_subtitles(
+                doc, mpd_url='https://example.com/manifest.mpd', mpd_base_url='https://example.com/')
+            self.assertEqual([[f['byte_range']['start'] for f in fmt['fragments']] for fmt in formats],
+                             [[0], [1], [2], [3]])
+
+    def test_mpd_effective_content_components(self):
+        def view(value):
+            return f'<Viewpoint schemeIdUri="urn:camera" value="{value}"/>'
+
+        def component(cid, descriptors, attrs=''):
+            return f'<ContentComponent id="{cid}" {attrs}>{descriptors}</ContentComponent>'
+
+        def plans(*parts, explicit=False, links=None, attrs=(), rep_attrs=(), exclude=None, duplicate=False):
+            periods = []
+            sources = {1: 0} if explicit else links or {}
+            for idx, descriptors in enumerate(parts):
+                attr = attrs[idx] if idx < len(attrs) else ''
+                rep_attr = rep_attrs[idx] if idx < len(rep_attrs) else ''
+                bounds = ' mediaRange="invalid"' if idx == exclude else ''
+                link = (f'<SupplementalProperty schemeIdUri="urn:mpeg:dash:period-connectivity:2015" value="p{sources[idx]}"/>'
+                        if idx in sources else '')
+                other = ('<AdaptationSet id="3" mimeType="video/mp4"><Representation id="other">'
+                         '<BaseURL>else.mp4</BaseURL></Representation></AdaptationSet>' if idx == 1 else '')
+                periods.append(
+                    f'<Period id="p{idx}"><AssetIdentifier schemeIdUri="urn:asset" value="scene"/>'
+                    f'<AdaptationSet id="1" mimeType="video/mp4" {attr}>{link}{descriptors}'
+                    f'<Representation id="v" {rep_attr}><SegmentList><SegmentURL media="p{idx}"{bounds}/></SegmentList></Representation>'
+                    f'</AdaptationSet>{other}</Period>')
+            doc = xml.etree.ElementTree.fromstring(f'<MPD>{"".join(periods)}</MPD>')
+            if duplicate:
+                sibling = xml.etree.ElementTree.fromstring(xml.etree.ElementTree.tostring(doc[-1].find('AdaptationSet')))
+                sibling.find('Representation').set('id', 'alternative')
+                doc[-1].append(sibling)
+            formats = self.ie._parse_mpd_formats(doc)
+            self.assertIn('other', [f['format_id'] for f in formats])
+            return [[frag['path'] for frag in f['fragments']] for f in formats if f['format_id'] == 'v']
+
+        west, east = view('west'), view('east')
+        nested_west = component(1, west, 'contentType="video"')
+        both = [['p0', 'p1']]
+        apart = [['p0'], ['p1']]
+        for explicit in (False, True):
+            with self.subTest(explicit=explicit):
+                self.assertEqual(plans(west, nested_west, explicit=explicit), both)
+                self.assertEqual(plans(west, west + nested_west, explicit=explicit), both)
+                self.assertEqual(plans(component(1, west), component(1, east), explicit=explicit),
+                                 [] if explicit else apart)
+                self.assertEqual(plans(west, component(1, west, 'lang="en"'), explicit=explicit,
+                                       attrs=('lang="en"', '')), both)
+        for key, value, equivalent in (('lang', 'en-US', 'EN-us'), ('lang', 'zxx', 'ZXX'), ('par', '3:2', '6:4')):
+            direct, right = f'{key}="{value}"', f'{key}="{equivalent}"'
+            with self.subTest(key=key, value=value):
+                self.assertEqual(plans('', component(1, '', right), explicit=True, attrs=(direct, direct)), both)
+                self.assertEqual(plans(component(1, west, direct) + component(2, east),
+                                       component(2, east) + component('01', west, right), explicit=True), both)
+                self.assertEqual(plans('', component(1, '', right), attrs=(direct, ''), exclude=1), [])
+        self.assertEqual(plans('', component(1, '', 'lang="&#9;EN-us&#13;"'), explicit=True, attrs=('lang=" en-US "',)), both)
+        for bad in (('lang="en_US"', 'lang="fr_FR"'), ('par="1:0"', 'par="3:0"')):
+            self.assertEqual(plans('', '', explicit=True, rep_attrs=bad), [])
+        special = (None, 'mul', 'und', 'mis', 'zxx', 'en')
+        for first in special:
+            for second in special:
+                attrs = tuple(f'lang="{value}"' if value else '' for value in (first, second))
+                self.assertEqual(plans('', '', explicit=True, attrs=attrs), both if first == second else [])
+        for key, invalid in (('lang', 'en_US'), ('lang', 'KSH'), ('par', '1:0'), ('par', '0:1'),
+                             ('par', '1e0:2'), ('par', '1' * 4097 + ':1')):
+            with self.subTest(invalid=invalid[:12]):
+                attrs = (f'{key}="{invalid}"',) * 2
+                self.assertEqual(plans('', '', explicit=True, attrs=attrs), [])
+        for tag in ('Viewpoint', 'Label', 'Role'):
+            before = f'<{tag} schemeIdUri="urn:scheme" value="main" id="local1"/>'
+            after = before.replace('local1', 'local2')
+            self.assertEqual(plans(before, after, explicit=True), both)
+        multiplex = component(1, east) + component(2, west)
+        self.assertEqual(plans(multiplex, component(2, west) + component('01', east)), both)
+        self.assertEqual(plans(multiplex, component(1, west) + component(2, east)), apart)
+        self.assertEqual(plans(multiplex, component(2, west)), apart)
+        for ambiguous in (west + component(1, east), component(1, west) + component('01', east),
+                          west + multiplex, component(1, '<x:unknown xmlns:x="urn:vendor"/>'),
+                          '<Viewpoint schemeIdUri="urn:struct"><x:value xmlns:x="urn:vendor"/></Viewpoint>'):
+            with self.subTest(ambiguous=ambiguous):
+                self.assertEqual(plans(ambiguous, ambiguous), [])
+                self.assertEqual(plans(ambiguous, ambiguous, explicit=True), [])
+                self.assertEqual(plans(west, ambiguous), [])
+                self.assertEqual(plans(west, ambiguous, exclude=1), [])
+                self.assertEqual(plans(ambiguous, west, exclude=0), [])
+        unknown = component(1, '<x:unknown xmlns:x="urn:vendor"/>')
+        for left, right in ((unknown, unknown), (unknown, west), (west, unknown)):
+            self.assertEqual(plans(west, west, left, right, links={1: 0, 3: 2}), both)
+        for duplicate in (False, True):
+            self.assertEqual(plans(west, west, unknown, links={1: 0}, exclude=2, duplicate=duplicate), [])
+        self.assertEqual(plans(west, west, unknown, links={1: 0, 2: 1}, exclude=2), [])
+
+    def test_mpd_distinct_adaptation_lanes(self):
+        def adaptation(view, adaptation_id, start, connect=''):
+            return (f'<AdaptationSet id="{adaptation_id}" mimeType="video/mp4"><Label>{view}</Label>'
+                    f'{connect}<BaseURL>{view}/</BaseURL><Representation id="v"><SegmentList>'
+                    f'<SegmentURL media="pack.mp4" mediaRange="{start}-{start}"/>'
+                    '</SegmentList></Representation></AdaptationSet>')
+
+        doc = xml.etree.ElementTree.fromstring(
+            '<MPD><Period id="p0">' + adaptation('left', 1, 0)
+            + '</Period><Period id="p1">' + adaptation('right', 2, 1)
+            + '</Period><Period id="p2">' + adaptation(
+                'left', 1, 2, '<SupplementalProperty schemeIdUri="urn:mpeg:dash:period-connectivity:2015" value="p0"/>')
+            + '</Period></MPD>')
+        formats, _ = self.ie._parse_mpd_formats_and_subtitles(
+            doc, mpd_url='https://example.com/manifest.mpd', mpd_base_url='https://example.com/')
+        self.assertEqual([[f['byte_range']['start'] for f in fmt['fragments']] for fmt in formats], [[0, 2], [1]])
+
+    def test_mpd_exact_decimal_and_query_resolution(self):
+        doc = xml.etree.ElementTree.fromstring(
+            '<MPD><BaseURL>  ?old=1  </BaseURL><Period duration="PT1.14S">'
+            '<AdaptationSet mimeType="audio/mp4"><Representation id="a"><SegmentList timescale="100">'
+            '<SegmentTimeline><S d="57" r="-1"/></SegmentTimeline>'
+            '<SegmentURL media="?" mediaRange="0-0"/><SegmentURL media="?" mediaRange="1-1"/>'
+            '</SegmentList></Representation></AdaptationSet></Period></MPD>')
+        formats, _ = self.ie._parse_mpd_formats_and_subtitles(
+            doc, mpd_url='https://example.com/show/index.mpd', mpd_base_url='https://example.com/show/')
+        self.assertEqual(len(formats), 1)
+        self.assertEqual([f['url'] for f in formats[0]['fragments']], ['https://example.com/show/index.mpd?'] * 2)
+        self.assertEqual([f['duration'] for f in formats[0]['fragments']], [0.57, 0.57])
+
+    def test_mpd_template_open_repeat(self):
+        doc = xml.etree.ElementTree.fromstring(
+            '<MPD><Period duration="PT4S"><AdaptationSet mimeType="audio/mp4"><Representation id="a">'
+            '<SegmentTemplate initialization="init" media="s-$Time$"><SegmentTimeline>'
+            '<S t="0" d="1" r="-1"/></SegmentTimeline></SegmentTemplate>'
+            '</Representation></AdaptationSet></Period></MPD>')
+        formats, _ = self.ie._parse_mpd_formats_and_subtitles(
+            doc, mpd_url='https://example.com/manifest.mpd', mpd_base_url='https://example.com/')
+        self.assertEqual([f['path'] for f in formats[0]['fragments']], ['init', 's-0', 's-1', 's-2', 's-3'])
+
+    def test_mpd_segment_addressing_override(self):
+        doc = xml.etree.ElementTree.fromstring(
+            '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" mediaPresentationDuration="PT2S">'
+            '<Period><AdaptationSet mimeType="audio/mp4"><SegmentList>'
+            '<SegmentURL media="parent.mp4" mediaRange="0-0"/></SegmentList>'
+            '<Representation id="child"><SegmentTemplate duration="1" '
+            'initialization="init.mp4" media="child-$Number$.mp4"/></Representation>'
+            '</AdaptationSet></Period></MPD>')
+        formats, _ = self.ie._parse_mpd_formats_and_subtitles(
+            doc, mpd_url='https://example.com/manifest.mpd', mpd_base_url='https://example.com/')
+        self.assertEqual(len(formats), 1)
+        self.assertEqual([f['path'] for f in formats[0]['fragments']],
+                         ['init.mp4', 'child-1.mp4', 'child-2.mp4'])
+        self.assertTrue(all('byte_range' not in f for f in formats[0]['fragments']))
+
+    def test_mpd_inconsistent_timeline_preserves_sibling(self):
+        doc = xml.etree.ElementTree.fromstring(
+            '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011"><Period>'
+            '<AdaptationSet mimeType="audio/mp4" codecs="mp4a.40.2">'
+            '<Representation id="bad"><SegmentList><SegmentTimeline><S d="1" r="2"/></SegmentTimeline>'
+            '<SegmentURL media="bad.mp4" mediaRange="0-0"/></SegmentList></Representation>'
+            '<Representation id="good"><SegmentList><SegmentURL media="good.mp4" mediaRange="1-1"/>'
+            '</SegmentList></Representation></AdaptationSet></Period></MPD>')
+        formats, _ = self.ie._parse_mpd_formats_and_subtitles(
+            doc, mpd_url='https://example.com/manifest.mpd', mpd_base_url='https://example.com/')
+        self.assertEqual([f['format_id'] for f in formats], ['good'])
+
+    def test_mpd_segment_list_range_validation(self):
+        for value in ('', '3-2', '-1-3', '1-', '1 - 3', '1-3,5-6'):
+            with self.subTest(value=value):
+                doc = xml.etree.ElementTree.fromstring(
+                    '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011"><Period>'
+                    '<AdaptationSet mimeType="audio/mp4" codecs="mp4a.40.2">'
+                    '<Representation id="bad"><SegmentList>'
+                    f'<SegmentURL media="track.mp4" mediaRange="{value}"/>'
+                    '</SegmentList></Representation>'
+                    '<Representation id="good"><SegmentList>'
+                    '<Initialization sourceURL="init.mp4"/><SegmentURL media="track.mp4"/>'
+                    '</SegmentList></Representation></AdaptationSet></Period></MPD>')
+                formats, _ = self.ie._parse_mpd_formats_and_subtitles(
+                    doc, mpd_url='https://example.com/manifest.mpd', mpd_base_url='https://example.com/')
+                self.assertEqual(len(formats), 1)
+                self.assertEqual(formats[0]['format_id'], 'good')
+                self.assertEqual(formats[0]['fragments'], [{'path': 'init.mp4'}, {'path': 'track.mp4'}])
 
     def test_parse_mpd_formats(self):
         _TEST_CASES = [

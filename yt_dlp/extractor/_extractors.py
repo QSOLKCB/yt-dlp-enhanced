@@ -378,6 +378,7 @@ from .cpac import (
 )
 from .cracked import CrackedIE
 from .craftsy import CraftsyIE
+from .crazygames import CrazyGamesIE
 from .croatianfilm import CroatianFilmIE
 from .crooksandliars import CrooksAndLiarsIE
 from .crowdbunker import (
@@ -505,7 +506,10 @@ from .dw import (
     DWArticleIE,
 )
 from .ebaumsworld import EbaumsWorldIE
-from .ebay import EbayIE
+from .ebay import (
+    EbayIE,
+    EbayLiveIE,
+)
 from .egghead import (
     EggheadCourseIE,
     EggheadLessonIE,
@@ -1608,6 +1612,7 @@ from .rentv import (
     RENTVArticleIE,
 )
 from .restudy import RestudyIE
+from .retinalatina import RetinaLatinaIE
 from .reuters import ReutersIE
 from .reverbnation import ReverbNationIE
 from .ridehome import RideHomeIE
@@ -2359,6 +2364,7 @@ from .xinpianchang import XinpianchangIE
 from .xminus import XMinusIE
 from .xnxx import XNXXIE
 from .xvideos import (
+    XVideosChannelIE,
     XVideosIE,
     XVideosQuickiesIE,
 )

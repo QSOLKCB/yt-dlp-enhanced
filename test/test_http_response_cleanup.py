@@ -1,0 +1,89 @@
+import email.message
+import pathlib
+import tempfile
+import unittest
+from unittest.mock import Mock
+
+import pytest
+
+from yt_dlp import YoutubeDL
+from yt_dlp.downloader.http import HttpFD
+from yt_dlp.networking.exceptions import TransportError
+from yt_dlp.utils import DownloadError
+from yt_dlp.utils._utils import _YDLLogger as FakeLogger
+
+
+class TestHTTPResponseCleanup(unittest.TestCase):
+    def test_response_and_stream_ownership(self):
+        for mode, exception, message in (
+                ('read', RuntimeError, 'read failed'),
+                ('retryable', DownloadError, 'read interrupted'),
+                ('success', OSError, 'close failed'),
+                ('both', OSError, 'stream close failed')):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                path = pathlib.Path(directory) / 'result'
+                headers = email.message.Message()
+                headers['Content-Length'] = '2'
+                reads = {
+                    'read': [b'x', RuntimeError('read failed')],
+                    'retryable': [b'x', TransportError('read interrupted')],
+                }
+                response = Mock(status=200, headers=headers)
+                response.read.side_effect = reads.get(mode, [b'xy', b''])
+                response.close.side_effect = OSError('close failed')
+                params = {'quiet': True, 'noprogress': True, 'logger': FakeLogger(), 'retries': 0}
+                with YoutubeDL(params, auto_init=False) as ydl:
+                    ydl.urlopen = Mock(return_value=response)
+                    fd = HttpFD(ydl, params)
+                    if mode == 'both':
+                        output = Mock()
+                        output.write.return_value = 2
+                        output.close.side_effect = OSError('stream close failed')
+                        fd.sanitize_open = lambda name, mode: (output, name)
+                    with self.assertRaisesRegex(exception, message):
+                        fd.real_download(str(path), {'url': 'http://fixture.invalid/data'})
+                response.close.assert_called_once_with()
+                if mode == 'both':
+                    output.close.assert_called_once_with()
+                self.assertFalse(path.exists())
+
+
+@pytest.mark.parametrize('handler', ['Requests'], indirect=True)
+def test_requests_adapter_read_and_close_failure():
+    from yt_dlp.networking import _requests as adapter
+
+    native = adapter.requests.Response()
+    native.raw = Mock(closed=False, headers={})
+    native.raw.close.side_effect = [OSError('close failed'), None]
+    primary = adapter.urllib3.exceptions.TimeoutError('read failed')
+    native.raw.read.side_effect = primary
+    response = adapter.RequestsResponseAdapter(native)
+    with pytest.raises(TransportError) as caught:
+        response.read()
+    native.raw.close.assert_called_once_with()
+    assert caught.value.cause is primary
+    assert 'OSError' in primary.__notes__[0]
+    response.close()
+
+
+@pytest.mark.parametrize('handler', ['CurlCFFI'], indirect=True)
+def test_curl_adapter_read_and_close_failure():
+    from yt_dlp.networking import _curlcffi as adapter
+
+    native = adapter.curl_cffi.requests.Response()
+    primary = adapter.curl_cffi.requests.errors.RequestsError(
+        'read failed', code=adapter.CurlECode.RECV_ERROR)
+
+    def chunks():
+        yield b'x'
+        raise primary
+
+    native.iter_content = chunks
+    native.close = Mock(side_effect=OSError('close failed'))
+    response = adapter.CurlCFFIResponseAdapter(native)
+    with pytest.raises(TransportError) as caught:
+        response.read()
+    native.close.assert_called_once_with()
+    assert caught.value.cause is primary
+    assert 'OSError' in primary.__notes__[0]
+    assert response.fp.closed
