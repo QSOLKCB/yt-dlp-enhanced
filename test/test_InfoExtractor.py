@@ -1106,10 +1106,26 @@ jwplayer("mediaplayer").setup({"abouttext":"Visit Indie DB","aboutlink":"http:\/
         headers[key] = 'value'
         url = 'https://example.com/data'
         f = {'url': url, 'fragments': [{'url': url}], 'http_headers': headers}
-        formats = [f, f.copy()]
         key.armed = True
+
+        # Public insertion normalizes string subclasses to plain strings.
+        spelling, = headers.sensitive()
+        self.assertIs(type(spelling), str)
+        self.assertEqual(spelling, 'X-Test')
+        formats = [f, f.copy()]
+        self.ie._remove_duplicate_formats(formats)
+        self.assertEqual(len(formats), 1)
+        self.assertIs(formats[0], f)
+
+        # Reconstruct unsupported internal spelling metadata directly.
+        # Deduplication must retain both formats without invoking its hooks.
+        headers._HTTPHeaderDict__sensitive_map['X-Test'] = key
+        formats = [f, f.copy()]
+        expected = formats.copy()
         self.ie._remove_duplicate_formats(formats)
         self.assertEqual(len(formats), 2)
+        for actual, original in zip(formats, expected, strict=True):
+            self.assertIs(actual, original)
 
     def test_remove_duplicate_formats_unsupported_type_hooks(self):
         class Meta(type):
