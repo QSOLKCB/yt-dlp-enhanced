@@ -1,7 +1,6 @@
 import itertools
 
 from .common import (
-    ExtractorError,
     InfoExtractor,
 )
 from ..utils import (
@@ -76,9 +75,10 @@ class RutubeBaseIE(InfoExtractor):
             video_id, 'Downloading options JSON',
             'Unable to download options JSON',
             headers=self.geo_verification_headers(), query=query)
-        if traverse_obj(resp, ('detail', 'type')) == 'blocking_rule':
+        if traverse_obj(resp, ('detail', 'type')) in ('blocking_rule', 'action_reason'):
             raise ExtractorError(traverse_obj(
-                resp, ('detail', 'languages', ..., 'title', {str}, any))
+                resp, ('detail', 'languages', lambda _, v: v.get('lang') == 'eng', 'title', {str}, any))
+                or traverse_obj(resp, ('detail', 'languages', ..., 'title', {str}, any))
                 or 'Request is blocked for unknown reasons', expected=True)
         return resp
 
@@ -137,7 +137,7 @@ class RutubeIE(RutubeBaseIE):
             'upload_date': '20131016',
             'age_limit': 0,
             'view_count': int,
-            'thumbnail': r're:https?://pic\.rutubelist\.ru/video/.+\.(?:jpg|png)',
+            'thumbnail': r're:https?://pic\.(?:rutubelist|rtbcdn)\.ru/video/.+\.(?:jpg|png)',
             'categories': ['Новости и СМИ'],
             'chapters': [],
         },
@@ -168,7 +168,7 @@ class RutubeIE(RutubeBaseIE):
             'upload_date': '20221210',
             'age_limit': 0,
             'view_count': int,
-            'thumbnail': 'https://pic.rutubelist.ru/video/f2/d4/f2d42b54be0a6e69c1c22539e3152156.jpg',
+            'thumbnail': r're:https?://pic\.(?:rutubelist|rtbcdn)\.ru/video/f2/d4/f2d42b54be0a6e69c1c22539e3152156\.jpg',
             'categories': ['Видеоигры'],
             'chapters': [],
         },
@@ -181,7 +181,7 @@ class RutubeIE(RutubeBaseIE):
             'chapters': 'count:4',
             'categories': ['Бизнес и предпринимательство'],
             'description': 'md5:252feac1305257d8c1bab215cedde75d',
-            'thumbnail': r're:https?://pic\.rutubelist\.ru/video/.+\.(?:jpg|png)',
+            'thumbnail': r're:https?://pic\.(?:rutubelist|rtbcdn)\.ru/video/.+\.(?:jpg|png)',
             'duration': 782,
             'age_limit': 0,
             'uploader_id': '23491359',
@@ -199,7 +199,7 @@ class RutubeIE(RutubeBaseIE):
             'ext': 'mp4',
             'categories': ['Телепередачи'],
             'description': '',
-            'thumbnail': r're:https?://pic\.rutubelist\.ru/video/.+\.(?:jpg|png)',
+            'thumbnail': r're:https?://pic\.(?:rutubelist|rtbcdn)\.ru/video/.+\.(?:jpg|png)',
             'live_status': 'is_live',
             'age_limit': 0,
             'uploader_id': '23460655',
@@ -223,12 +223,13 @@ class RutubeIE(RutubeBaseIE):
             'duration': 293,
             'uploader': 'MOEX - Московская биржа',
             'timestamp': 1724946628,
-            'thumbnail': r're:https?://pic\.rutubelist\.ru/video/.+\.(?:jpg|png)',
+            'thumbnail': r're:https?://pic\.(?:rutubelist|rtbcdn)\.ru/video/.+\.(?:jpg|png)',
             'view_count': int,
             'uploader_id': '38420507',
             'categories': ['Интервью'],
         },
         'params': {'skip_download': 'm3u8'},
+        'skip': 'Video has been hidden by author',
     }, {
         'url': 'https://rutube.ru/video/5ab908fccfac5bb43ef2b1e4182256b0/',
         'only_matching': True,
@@ -247,7 +248,7 @@ class RutubeIE(RutubeBaseIE):
             'chapters': [],
             'description': 'md5:2ed82e6b81958a43da6fb4d56f949e1f',
             'duration': 182,
-            'thumbnail': r're:https?://pic\.rutubelist\.ru/video/.+\.(?:jpg|png)',
+            'thumbnail': r're:https?://pic\.(?:rutubelist|rtbcdn)\.ru/video/.+\.(?:jpg|png)',
             'timestamp': 1749950158,
             'upload_date': '20250615',
             'uploader': 'Novate',
@@ -289,7 +290,7 @@ class RutubeEmbedIE(RutubeBaseIE):
             'chapters': [],
             'description': 'md5:a5acea57bbc3ccdc3cacd1f11a014b5b',
             'view_count': int,
-            'thumbnail': r're:https?://pic\.rutubelist\.ru/video/.+\.(?:jpg|png)',
+            'thumbnail': r're:https?://pic\.(?:rutubelist|rtbcdn)\.ru/video/.+\.(?:jpg|png)',
             'categories': ['Сериалы'],
         },
         'params': {'skip_download': 'm3u8'},
