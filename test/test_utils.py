@@ -875,7 +875,7 @@ class TestUtil(unittest.TestCase):
         self.assertEqual(data, {'c': 'd'})
         res_url, res_data = unsmuggle_url(smug_smug_url)
         self.assertEqual(res_url, url)
-        self.assertEqual(res_data, {'a': 'b', 'c': 'd'})
+        self.assertEqual(res_data, {'a': 'b', 'c': 'old'})
 
     def test_smuggle_url_preserves_input_and_precedence(self):
         url = 'https://example.com/video#original'

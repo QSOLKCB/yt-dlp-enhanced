@@ -1923,12 +1923,10 @@ def smuggle_url(url, data):
 
     Previously smuggled values take precedence over new values.
     """
-
     url, url_data = unsmuggle_url(url, {})
     fragment = urllib.parse.urlencode({
-        '__youtubedl_smuggle': json.dumps({**url_data, **data}),
+        '__youtubedl_smuggle': json.dumps({**data, **url_data}),
     })
-
     return f'{url}#{fragment}'
 
 
@@ -1938,6 +1936,8 @@ def unsmuggle_url(smug_url, default=None):
     url, _, sdata = smug_url.rpartition('#')
     jsond = urllib.parse.parse_qs(sdata)['__youtubedl_smuggle'][0]
     data = json.loads(jsond)
+    if isinstance(data, list):
+        data = dict(data)
     return url, data
 
 
