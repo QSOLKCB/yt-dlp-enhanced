@@ -2835,30 +2835,31 @@ def _merge_url_query(query, update, safe=''):
     def field_name(field):
         return urllib.parse.unquote_plus(field.partition('=')[0], errors='surrogateescape')
 
+    safe_chars = "!$&'()*+,;=:@/?%" + safe
     if isinstance(update, str):
-        extra = urllib.parse.quote(update, safe="!$&'()*+,;=:@/?%" + safe)
-        raw_fields = [(field_name(part), part) for part in extra.split('&') if part]
-        replacements = dict(raw_fields)
-    else:
-        replacements = {
-            key: urllib.parse.urlencode({key: value}, doseq=True, safe=safe)
-            for key, value in update.items()
-        }
+        parts = [(field_name(p), urllib.parse.quote(p, safe=safe_chars)) for p in update.split('&') if p]
+        keys = {k for k, _ in parts}
+        out = [f for f in (query.split('&') if query else ()) if field_name(f) not in keys]
+        out.extend(p for _, p in parts)
+        return '&'.join(out)
 
-    fields = []
-    for field in query.split('&') if query else ():
-        if not field:
-            continue
+    replacements = {
+        k: urllib.parse.urlencode({k: v}, doseq=True, safe=safe)
+        for k, v in update.items()
+    }
+    seen = set()
+    out = []
+    for field in (query.split('&') if query else ()):
         key = field_name(field)
-        if key in replacements:
+        if key not in replacements:
+            out.append(field)
+        elif key not in seen:
+            seen.add(key)
             if replacements[key]:
-                fields.append(replacements[key])
-            replacements[key] = None
-        else:
-            fields.append(field)
+                out.append(replacements[key])
 
-    fields.extend(val for val in replacements.values() if val)
-    return '&'.join(fields)
+    out.extend(v for k, v in replacements.items() if k not in seen and v)
+    return '&'.join(out)
 
 
 @partial_application
