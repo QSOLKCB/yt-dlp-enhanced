@@ -1050,6 +1050,19 @@ class TestNativeDASHActivation(unittest.TestCase):
                     self.download(info, endpoint)
                 self.assertFalse((self.root / endpoint).exists())
 
+    def test_fragment_query_preserves_empty_fields(self):
+        info = self.info([
+            {'path': 'data?a=1', 'byte_range': {'start': 0, 'end': 4}},
+            {'path': 'data?a=1', 'byte_range': {'start': 4, 'end': 8}},
+        ])
+        info['extra_param_to_segment_url'] = 'b=2&&c=3'
+        self.assertTrue(self.download(info, 'query-fields'))
+        self.assertEqual((self.root / 'query-fields').read_bytes(), b'ABCDEFGH')
+        self.assertEqual(self.server.requests, [
+            ('/data?a=1&b=2&&c=3', 'bytes=0-3'),
+            ('/data?a=1&b=2&&c=3', 'bytes=4-7'),
+        ])
+
     def test_parser_to_wire_inclusive_conversion(self):
         doc = xml.etree.ElementTree.fromstring(
             '<MPD mediaPresentationDuration="PT1S"><Period><AdaptationSet mimeType="video/mp4">'

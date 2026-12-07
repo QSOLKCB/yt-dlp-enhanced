@@ -1182,6 +1182,32 @@ class TestUtil(unittest.TestCase):
         self.assertEqual(update_url_query('http://example.com/a?#f', {'gone': []}), 'http://example.com/a?#f')
         self.assertEqual(update_url_query('http://example.com/a#f', 'v=1#2'), 'http://example.com/a?v=1%232#f')
 
+    def test_update_query_preserves_empty_fields(self):
+        cases = (
+            ('a=1', 'b=2&&c=3', 'a=1&b=2&&c=3'),
+            ('a=1', '&b=2', 'a=1&&b=2'),
+            ('a=1', 'b=2&', 'a=1&b=2&'),
+            ('a=1', '&&', 'a=1&&&'),
+            ('', '&&a=1&&', '&&a=1&&'),
+            ('a=1&&b=2', '=value', 'a=1&&b=2&=value'),
+            ('a=1&&b=2', {'': 'value'}, 'a=1&&b=2&=value'),
+            ('a=1&=old&&b=2', '=new', 'a=1&&b=2&=new'),
+            ('a=1&=old&&b=2', {'': []}, 'a=1&&b=2'),
+            ('a=1&=old&&b=2', {'': 'new'}, 'a=1&=new&&b=2'),
+            ('a=1', 'a=2&a=3', 'a=2&a=3'),
+            ('a=1&b=2', 'a=3', 'b=2&a=3'),
+            ('a=1&b=2', {'a': '3'}, 'a=3&b=2'),
+            ('a=1&%61=2', 'a=3', 'a=3'),
+            ('a=1&&b=2', {'a': []}, '&b=2'),
+            ('a=1', '', 'a=1'),
+        )
+        base = 'https://example.com/video'
+        for query, update, expected in cases:
+            with self.subTest(query=query, update=update):
+                self.assertEqual(
+                    update_url_query(f'{base}?{query}#id', update),
+                    f'{base}?{expected}#id')
+
     def test_multipart_encode(self):
         self.assertEqual(
             multipart_encode({b'field': b'value'}, boundary='AAAAAA')[0],

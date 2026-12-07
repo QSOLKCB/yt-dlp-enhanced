@@ -2837,9 +2837,9 @@ def _merge_url_query(query, update, safe=''):
 
     safe_chars = "!$&'()*+,;=:@/?%" + safe
     if isinstance(update, str):
-        parts = [(field_name(p), urllib.parse.quote(p, safe=safe_chars)) for p in update.split('&') if p]
-        keys = {k for k, _ in parts}
-        out = [f for f in (query.split('&') if query else ()) if field_name(f) not in keys]
+        parts = [(field_name(p), urllib.parse.quote(p, safe=safe_chars)) for p in (update.split('&') if update else ())]
+        keys = {k for k, p in parts if p}
+        out = [f for f in (query.split('&') if query else ()) if not f or field_name(f) not in keys]
         out.extend(p for _, p in parts)
         return '&'.join(out)
 
@@ -2851,7 +2851,7 @@ def _merge_url_query(query, update, safe=''):
     out = []
     for field in (query.split('&') if query else ()):
         key = field_name(field)
-        if key not in replacements:
+        if not field or key not in replacements:
             out.append(field)
         elif key not in seen:
             seen.add(key)
