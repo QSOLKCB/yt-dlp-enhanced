@@ -538,7 +538,7 @@ class PatreonIE(PatreonBaseIE):
 
             info['duration'] = traverse_obj(post_file, ('full_content_duration', {float_or_none}))
 
-        for media_id in traverse_obj(attributes, (
+        embedded_media_ids = traverse_obj(attributes, (
             'content', {find_elements(attr='data-media-id', value=r'\d+', regex=True, html=True)},
             ..., {extract_attributes}, 'data-media-id'))
 
