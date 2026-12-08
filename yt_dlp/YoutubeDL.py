@@ -2262,8 +2262,7 @@ class YoutubeDL:
                     comparison_value = parse_filesize(raw_value + 'B')
                 if comparison_value is None:
                     raise ValueError(
-                        'Invalid value {!r} in format specification {!r}'.format(
-                            raw_value, filter_spec))
+                        f'Invalid value {raw_value!r} in format specification {filter_spec!r}')
             op = OPERATORS[m.group('op')]
         else:
             m = None
