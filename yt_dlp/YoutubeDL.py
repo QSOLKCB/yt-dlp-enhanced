@@ -633,10 +633,10 @@ class YoutubeDL:
 
     _NUMERIC_FIELDS = {
         *_numeric_format_fields,
-        'timestamp', 'release_timestamp',
+        'timestamp', 'release_timestamp', 'modified_timestamp',
         'duration', 'view_count', 'like_count', 'dislike_count', 'repost_count', 'save_count',
-        'average_rating', 'comment_count', 'age_limit',
-        'start_time', 'end_time',
+        'average_rating', 'comment_count', 'age_limit', 'channel_follower_count',
+        'start_time', 'end_time', 'section_start', 'section_end',
         'chapter_number', 'season_number', 'episode_number',
         'track_number', 'disc_number', 'release_year',
     }
@@ -2252,19 +2252,21 @@ class YoutubeDL:
             '''.format('|'.join(map(re.escape, OPERATORS.keys()))))
         m = operator_rex.fullmatch(filter_spec)
         raw_value = None
-        if m:
+        if m and m.group('key') in self._NUMERIC_FIELDS:
             raw_value = m.group('value')
             try:
-                comparison_value = float(m.group('value'))
+                comparison_value = float(raw_value)
             except ValueError:
-                comparison_value = parse_filesize(m.group('value'))
+                comparison_value = parse_filesize(raw_value)
                 if comparison_value is None:
-                    comparison_value = parse_filesize(m.group('value') + 'B')
+                    comparison_value = parse_filesize(raw_value + 'B')
                 if comparison_value is None:
                     raise ValueError(
                         'Invalid value {!r} in format specification {!r}'.format(
-                            m.group('value'), filter_spec))
+                            raw_value, filter_spec))
             op = OPERATORS[m.group('op')]
+        else:
+            m = None
 
         if not m:
             STR_OPERATORS = {
@@ -2296,10 +2298,13 @@ class YoutubeDL:
         if not m:
             raise SyntaxError(f'Invalid filter specification {filter_spec!r}')
 
+        key = m.group('key')
+        none_inclusive = bool(m.group('none_inclusive'))
+
         def _filter(f):
-            actual_value = f.get(m.group('key'))
+            actual_value = f.get(key)
             if actual_value is None:
-                return m.group('none_inclusive')
+                return none_inclusive
             if raw_value is not None and isinstance(actual_value, str):
                 return op(actual_value, raw_value)
             return op(actual_value, comparison_value)
