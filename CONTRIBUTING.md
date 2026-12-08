@@ -5,7 +5,7 @@
     - [Are you using the latest version?](#are-you-using-the-latest-version)
     - [Is the issue already documented?](#is-the-issue-already-documented)
     - [Why are existing options not enough?](#why-are-existing-options-not-enough)
-    - [Have you read and understood the changes, between youtube-dl and yt-dlp](#have-you-read-and-understood-the-changes-between-youtube-dl-and-yt-dlp)
+    - [Are you aware of the differences between youtube-dl and yt-dlp?](#are-you-aware-of-the-differences-between-youtube-dl-and-yt-dlp)
     - [Is there enough context in your bug report?](#is-there-enough-context-in-your-bug-report)
     - [Does the issue involve one problem, and one problem only?](#does-the-issue-involve-one-problem-and-one-problem-only)
     - [Is anyone going to need the feature?](#is-anyone-going-to-need-the-feature)
@@ -89,7 +89,7 @@ Additionally, it is also helpful to see if the issue has already been documented
 
 Before requesting a new feature, please have a quick peek at [the list of supported options](README.md#usage-and-options). Many feature requests are for features that actually exist already! Please, absolutely do show off your work in the issue report and detail how the existing similar options do *not* solve your problem.
 
-###  Have you read and understood the changes, between youtube-dl and yt-dlp
+###  Are you aware of the differences between youtube-dl and yt-dlp?
 
 There are many changes between youtube-dl and yt-dlp [(changes to default behavior)](README.md#differences-in-default-behavior), and some of the options available have a different behaviour in yt-dlp, or have been removed all together [(list of changes to options)](README.md#deprecated-options). Make sure you have read and understand the differences in the options and how this may impact your downloads before opening an issue.
 
