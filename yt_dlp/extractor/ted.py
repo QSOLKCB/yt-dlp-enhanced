@@ -4,6 +4,7 @@ import urllib.parse
 
 from .common import InfoExtractor
 from ..utils import (
+    ExtractorError,
     int_or_none,
     parse_duration,
     str_to_int,
@@ -60,7 +61,8 @@ class TedTalkIE(TedBaseIE):
                         and parsed.username is None and parsed.port != 0 and not parsed.fragment):
                     return parsed
             except ValueError:
-                pass
+                return None
+            return None
 
         originals = {f.get(key) for f in original_formats for key in ('url', 'manifest_url')}
         manifests = {}
@@ -84,9 +86,13 @@ class TedTalkIE(TedBaseIE):
         for index, (url, language) in enumerate(manifests.items(), 1):
             if not language or ('all' not in requested and language not in requested):
                 continue
-            fmts, _ = self._extract_m3u8_formats_and_subtitles(
-                url, video_id, 'mp4', m3u8_id=f'hls-dub-{language}-{index}',
-                preference=-10, fatal=False)
+            try:
+                fmts, _ = self._extract_m3u8_formats_and_subtitles(
+                    url, video_id, 'mp4', m3u8_id=f'hls-dub-{language}-{index}',
+                    preference=-10, fatal=False)
+            except (ExtractorError, ValueError):
+                self.report_warning(f'Ignoring malformed or unavailable TED dub manifest ({language})', video_id=video_id)
+                continue
             other_language = any(
                 f.get('acodec') != 'none' and f.get('language') and f['language'].lower() != language
                 for f in fmts)

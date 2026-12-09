@@ -142,6 +142,23 @@ class TestTedDubs(unittest.TestCase):
         self.assertEqual(info, baseline)
         self.assertEqual(requests, [ORIGINAL, RU, ES])
 
+    def test_malformed_playlist_does_not_discard_other_dubs(self):
+        info, requests = self.extract(
+            [dub('ru', RU), dub('es', ES)], ['all'],
+            {RU: MASTER + '//[invalid/playlist.m3u8\n', ES: AUDIO + 'es-audio.m3u8\n'})
+        self.assertEqual(requests, [ORIGINAL, RU, ES])
+        self.assertEqual([f['language'] for f in info['formats'] if f.get('language')], ['es'])
+
+    def test_drm_and_original_child_alias_are_not_advertised(self):
+        baseline, _ = self.extract(None)
+        drm = '#EXTM3U\n#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,URI="skd://key"\n'
+        info, requests = self.extract(
+            [dub('ru', RU), dub('es', ES)], ['all'],
+            {RU: drm + MASTER.split('\n', 1)[1] + 'ru-video.m3u8\n',
+             ES: MASTER + 'original-video.m3u8\n'})
+        self.assertEqual(info, baseline)
+        self.assertEqual(requests, [ORIGINAL, RU, ES])
+
     def test_conflicting_child_urls(self):
         baseline, _ = self.extract(None)
         info, requests = self.extract(
