@@ -1,0 +1,139 @@
+import io
+import json
+import unittest
+
+from test.helper import FakeYDL
+from yt_dlp.extractor.ted import TedTalkIE
+from yt_dlp.networking import Response
+
+PAGE_URL = 'https://www.ted.com/talks/test_talk'
+CDN = 'https://cdn.example.invalid/'
+ORIGINAL = CDN + 'original.m3u8'
+RU = CDN + 'ru.m3u8'
+ES = CDN + 'es.m3u8'
+MASTER = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=400000,CODECS="avc1.64001f,mp4a.40.2"\n'
+AUDIO = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=128000,CODECS="mp4a.40.2"\n'
+
+
+def dub(language, url):
+    return {'languageCode': language, 'url': url}
+
+
+class TestTedDubs(unittest.TestCase):
+    def extract(self, streams, requested=None, manifests=None):
+        player = {
+            'resources': {
+                'hls': {'stream': ORIGINAL},
+                'h264': [{'file': CDN + 'original.mp4', 'bitrate': 400}],
+            },
+            'dubbedVideoStreams': streams,
+            'thumb': CDN + 'cover.jpg',
+        }
+        data = {'props': {'pageProps': {'videoData': {
+            'id': '123', 'title': 'Test talk', 'description': 'Synthetic fixture',
+            'duration': 10, 'audioDownload': CDN + 'original.mp3',
+            'videoPlayerData': player,
+        }}}}
+        page = '<script id="__NEXT_DATA__" type="application/json">' + json.dumps(data) + '</script>'
+        responses = {ORIGINAL: MASTER + 'original-video.m3u8\n', **(manifests or {})}
+        requests = []
+
+        def request(url, *args, **kwargs):
+            requests.append(url)
+            self.assertIn(url, responses)
+            if responses[url] is None:
+                self.assertFalse(kwargs['fatal'])
+                return False
+            return Response(io.BytesIO(responses[url].encode()), url, {'Content-Type': 'application/vnd.apple.mpegurl'})
+
+        options = {'extractor_args': {'tedtalk': {'dub_languages': requested}}} if requested is not None else {}
+        with FakeYDL(options) as ydl:
+            ie = TedTalkIE(ydl)
+            ie._download_webpage = lambda *args, **kwargs: page
+            ie._request_webpage = request
+            result = ie.extract(PAGE_URL)
+        return result, requests
+
+    def test_default_preserves_original_and_avoids_dub_requests(self):
+        baseline, _ = self.extract(None)
+        for requested in (None, [], ['original'], ['de']):
+            with self.subTest(requested=requested):
+                info, requests = self.extract([dub('ru', RU)], requested)
+                self.assertEqual(info, baseline)
+                self.assertEqual(requests, [ORIGINAL])
+
+    def test_multiple_languages_and_duplicate_declarations(self):
+        baseline, _ = self.extract(None)
+        info, requests = self.extract(
+            [dub('RU', RU), dub('ru', RU), dub('es', ES)], ['all'],
+            {RU: MASTER + 'ru-video.m3u8\n', ES: AUDIO + 'es-audio.m3u8\n'})
+        self.assertEqual(requests, [ORIGINAL, RU, ES])
+        self.assertEqual(info['formats'][:len(baseline['formats'])], baseline['formats'])
+        self.assertEqual(info['subtitles'], baseline['subtitles'])
+        dubs = info['formats'][len(baseline['formats']):]
+        self.assertEqual([f['language'] for f in dubs], ['ru', 'es'])
+        self.assertEqual(dubs[1]['vcodec'], 'none')
+        self.assertTrue(all(f['language_preference'] == -10 for f in dubs))
+        self.assertEqual(len({f['format_id'] for f in info['formats']}), len(info['formats']))
+
+    def test_selected_language_and_signed_query(self):
+        url = RU + '?token=x%2Fy&&flag='
+        info, requests = self.extract(
+            [dub('es', ES), dub('ru', url)], ['RU', 'ru'],
+            {url: MASTER + 'ru-video.m3u8\n'})
+        self.assertEqual(requests, [ORIGINAL, url])
+        self.assertEqual(info['formats'][-1]['language'], 'ru')
+
+    def test_malformed_metadata_never_requests(self):
+        baseline, _ = self.extract(None)
+        malformed = [
+            None, 1, False, 'ru', {}, {'languageCode': 'ru'},
+            dub([], RU), dub('ru/../../en', RU), dub('all', RU),
+            dub('original', RU), dub('ru', []), dub('ru', 'file:///tmp/a.m3u8'),
+            dub('ru', '//cdn.example.invalid/a.m3u8'), dub('ru', 'https:///a.m3u8'),
+            dub('ru', 'https://[bad/a.m3u8'), dub('ru', 'https://host:bad/a.m3u8'),
+            dub('ru', 'https://user@host/a.m3u8'), dub('ru', 'https://host/a.mp4'),
+            dub('ru', 'https://host/a.m3u8\n'), dub('ru', ORIGINAL),
+        ]
+        for streams in (None, {}, 'text', 42, malformed):
+            with self.subTest(streams=streams):
+                info, requests = self.extract(streams, ['all'])
+                self.assertEqual(info, baseline)
+                self.assertEqual(requests, [ORIGINAL])
+
+    def test_conflicting_manifest_languages(self):
+        baseline, _ = self.extract(None)
+        info, requests = self.extract([dub('ru', RU), dub('es', RU), dub('ru', RU)], ['all'])
+        self.assertEqual(info, baseline)
+        self.assertEqual(requests, [ORIGINAL])
+
+    def test_unavailable_and_non_hls_responses(self):
+        baseline, _ = self.extract(None)
+        info, requests = self.extract([dub('ru', RU), dub('es', ES)], ['all'],
+                                      {RU: None, ES: '<html>not a playlist</html>'})
+        self.assertEqual(info, baseline)
+        self.assertEqual(requests, [ORIGINAL, RU, ES])
+
+    def test_conflicting_child_urls(self):
+        baseline, _ = self.extract(None)
+        info, requests = self.extract(
+            [dub('ru', RU), dub('es', ES)], ['all'],
+            {RU: MASTER + 'shared.m3u8\n', ES: MASTER + 'shared.m3u8\n'})
+        self.assertEqual(info, baseline)
+        self.assertEqual(requests, [ORIGINAL, RU, ES])
+
+    def test_video_only_and_explicit_other_language(self):
+        baseline, _ = self.extract(None)
+        manifest = (
+            '#EXTM3U\n'
+            '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="Spanish",LANGUAGE="es",URI="spanish.m3u8"\n'
+            '#EXT-X-STREAM-INF:BANDWIDTH=500000,CODECS="avc1.64001f,mp4a.40.2",AUDIO="audio"\n'
+            'video-only.m3u8\n'
+            + MASTER.split('\n', 1)[1] + 'unlabelled.m3u8\n')
+        info, requests = self.extract([dub('ru', RU)], ['all'], {RU: manifest})
+        self.assertEqual(info, baseline)
+        self.assertEqual(requests, [ORIGINAL, RU])
+
+
+if __name__ == '__main__':
+    unittest.main()
