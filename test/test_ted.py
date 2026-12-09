@@ -1,3 +1,4 @@
+import copy
 import io
 import json
 import unittest
@@ -299,6 +300,7 @@ class TestTedDubs(unittest.TestCase):
                 self.assertTrue(all(f.get('vcodec') == 'none' for f in info['formats']))
                 with FakeYDL() as ydl:
                     def select(result, spec):
+                        result = copy.deepcopy(result)
                         ydl.sort_formats(result)
                         return ydl._select_formats(result['formats'], ydl.build_format_selector(spec))
 
