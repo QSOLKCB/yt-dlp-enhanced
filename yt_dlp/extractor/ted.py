@@ -72,7 +72,8 @@ class TedTalkIE(TedBaseIE):
                 stream = parse_m3u8_attributes(line)
             elif not line.startswith('#') and line.strip():
                 if stream.get('AUDIO') in conflicting_groups:
-                    blocked_urls.add(urllib.parse.urljoin(m3u8_url, line.strip()))
+                    uri = line.strip()
+                    blocked_urls.add(uri if re.match(r'https?://', uri) else urllib.parse.urljoin(m3u8_url, uri))
                     if stream.get('PROGRESSIVE-URI'):
                         blocked_urls.add(stream['PROGRESSIVE-URI'])
                 stream = {}

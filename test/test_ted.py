@@ -252,6 +252,8 @@ class TestTedDubs(unittest.TestCase):
             '#EXT-X-STREAM-INF:BANDWIDTH=500000,CODECS="avc1.64001f,mp4a.40.2",AUDIO="foreign",'
             'PROGRESSIVE-URI="https://cdn.example.invalid/es.mp4"\n'
             'es-muxed.m3u8\n'
+            '#EXT-X-STREAM-INF:BANDWIDTH=510000,CODECS="avc1.64001f,mp4a.40.2",AUDIO="foreign"\n'
+            'https://cdn.example.invalid/es-exact.m3u8?\n'
             '#EXT-X-STREAM-INF:BANDWIDTH=600000,CODECS="avc1.64001f,mp4a.40.2",AUDIO="local"\n'
             'ru-muxed.m3u8\n'
             + MASTER.split('\n', 1)[1] + 'independent.m3u8\n')
