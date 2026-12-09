@@ -7,6 +7,7 @@ from ..utils import (
     ExtractorError,
     int_or_none,
     parse_duration,
+    parse_m3u8_attributes,
     str_to_int,
     try_get,
     unified_strdate,
@@ -42,6 +43,40 @@ class TedTalkIE(TedBaseIE):
             'release_date': '20211201',
         },
     }]
+
+    def _parse_m3u8_formats_and_subtitles(self, m3u8_doc, m3u8_url=None, *args, **kwargs):
+        formats, subtitles = super()._parse_m3u8_formats_and_subtitles(m3u8_doc, m3u8_url, *args, **kwargs)
+        manifest_id = kwargs.get('m3u8_id') or ''
+        if not manifest_id.startswith('hls-dub-'):
+            return formats, subtitles
+
+        # The shared parser does not emit a format for in-band audio renditions.
+        # Reject variants referencing an explicitly conflicting in-band language.
+        language = manifest_id.removeprefix('hls-dub-').rsplit('-', 1)[0]
+        lines = m3u8_doc.splitlines()
+        conflicting_groups = set()
+        for line in lines:
+            if not line.startswith('#EXT-X-MEDIA:'):
+                continue
+            media = parse_m3u8_attributes(line)
+            if (media.get('TYPE') == 'AUDIO' and media.get('GROUP-ID') and not media.get('URI')
+                    and media.get('LANGUAGE') and media['LANGUAGE'].lower() != language):
+                conflicting_groups.add(media['GROUP-ID'])
+        if not conflicting_groups:
+            return formats, subtitles
+
+        blocked_urls = set()
+        stream = {}
+        for line in lines:
+            if line.startswith('#EXT-X-STREAM-INF:'):
+                stream = parse_m3u8_attributes(line)
+            elif not line.startswith('#') and line.strip():
+                if stream.get('AUDIO') in conflicting_groups:
+                    blocked_urls.add(urllib.parse.urljoin(m3u8_url, line.strip()))
+                    if stream.get('PROGRESSIVE-URI'):
+                        blocked_urls.add(stream['PROGRESSIVE-URI'])
+                stream = {}
+        return [f for f in formats if f.get('url') not in blocked_urls], subtitles
 
     def _extract_dub_formats(self, player_data, video_id, original_formats):
         """Opt-in dubbed HLS; leave original formats and subtitles unchanged."""

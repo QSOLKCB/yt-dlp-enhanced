@@ -227,6 +227,40 @@ class TestTedDubs(unittest.TestCase):
         self.assertEqual(info, baseline)
         self.assertEqual(requests, [ORIGINAL, RU, ES])
 
+    def test_conflicting_in_band_audio_is_not_relabelled(self):
+        baseline, _ = self.extract(None)
+        manifest = (
+            '#EXTM3U\n'
+            '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="Spanish",LANGUAGE="es",DEFAULT=YES,AUTOSELECT=YES\n'
+            '#EXT-X-STREAM-INF:BANDWIDTH=500000,CODECS="avc1.64001f,mp4a.40.2",AUDIO="audio"\n'
+            'spanish-muxed.m3u8\n')
+        info, requests = self.extract(
+            [dub('ru', RU), dub('es', ES)], ['all'],
+            {RU: manifest, ES: AUDIO + 'healthy-spanish.m3u8\n'})
+        self.assertEqual(requests, [ORIGINAL, RU, ES])
+        self.assertEqual(info['formats'][:-1], baseline['formats'])
+        self.assertEqual(info['formats'][-1]['language'], 'es')
+        self.assertEqual(info['formats'][-1]['url'], CDN + 'healthy-spanish.m3u8')
+        self.assertEqual(info['subtitles'], baseline['subtitles'])
+
+    def test_in_band_language_filter_preserves_matching_and_unrelated_groups(self):
+        manifest = (
+            '#EXTM3U\n'
+            '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="foreign",NAME="Spanish",LANGUAGE="es",DEFAULT=YES,AUTOSELECT=YES\n'
+            '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="local",NAME="Russian",LANGUAGE="RU",DEFAULT=YES,AUTOSELECT=YES\n'
+            '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="alternate",NAME="Russian",LANGUAGE="ru",URI="ru-audio.m3u8"\n'
+            '#EXT-X-STREAM-INF:BANDWIDTH=500000,CODECS="avc1.64001f,mp4a.40.2",AUDIO="foreign",'
+            'PROGRESSIVE-URI="https://cdn.example.invalid/es.mp4"\n'
+            'es-muxed.m3u8\n'
+            '#EXT-X-STREAM-INF:BANDWIDTH=600000,CODECS="avc1.64001f,mp4a.40.2",AUDIO="local"\n'
+            'ru-muxed.m3u8\n'
+            + MASTER.split('\n', 1)[1] + 'independent.m3u8\n')
+        info, requests = self.extract([dub('ru', RU)], ['ru'], {RU: manifest})
+        self.assertEqual(requests, [ORIGINAL, RU])
+        self.assertEqual({f['url'] for f in info['formats'] if f.get('language') == 'ru'}, {
+            CDN + 'ru-audio.m3u8', CDN + 'ru-muxed.m3u8', CDN + 'independent.m3u8',
+        })
+
     def test_video_only_and_explicit_other_language(self):
         baseline, _ = self.extract(None)
         manifest = (
