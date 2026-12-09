@@ -227,6 +227,40 @@ class TestTedDubs(unittest.TestCase):
         self.assertEqual(info, baseline)
         self.assertEqual(requests, [ORIGINAL, RU, ES])
 
+    def test_conflicting_explicit_child_languages_are_not_discarded(self):
+        baseline, _ = self.extract(None)
+        russian = '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="Russian",LANGUAGE="ru",URI="shared.m3u8"\n'
+        spanish = '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="Spanish",LANGUAGE="es",URI="shared.m3u8"\n'
+        healthy = '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="Healthy",LANGUAGE="ru",URI="healthy.m3u8"\n'
+        for first, second in ((russian, spanish), (spanish, russian)):
+            with self.subTest(first=first):
+                info, requests = self.extract(
+                    [dub('ru', RU)], ['ru'], {RU: '#EXTM3U\n' + first + second + healthy})
+                self.assertEqual(requests, [ORIGINAL, RU])
+                self.assertEqual(info['formats'][:-1], baseline['formats'])
+                self.assertEqual(info['formats'][-1]['url'], CDN + 'healthy.m3u8')
+                self.assertEqual(info['formats'][-1]['language'], 'ru')
+                self.assertEqual(info['subtitles'], baseline['subtitles'])
+        info, _ = self.extract(
+            [dub('ru', RU)], ['ru'], {RU: '#EXTM3U\n' + russian + russian.replace('LANGUAGE="ru"', 'LANGUAGE="RU"')})
+        self.assertEqual([f['url'] for f in info['formats'] if f.get('language') == 'ru'], [CDN + 'shared.m3u8'])
+
+    def test_rejected_language_evidence_survives_across_requested_manifests(self):
+        baseline, _ = self.extract(None)
+        manifests = {
+            RU: AUDIO + 'shared.m3u8\n',
+            ES: '#EXTM3U\n'
+                '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="French",LANGUAGE="fr",URI="shared.m3u8"\n'
+                '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="Spanish",LANGUAGE="es",URI="healthy.m3u8"\n',
+        }
+        for declarations in ([dub('ru', RU), dub('es', ES)], [dub('es', ES), dub('ru', RU)]):
+            with self.subTest(declarations=declarations):
+                info, requests = self.extract(declarations, ['all'], manifests)
+                self.assertEqual(requests, [ORIGINAL, *(d['url'] for d in declarations)])
+                self.assertEqual(info['formats'][:-1], baseline['formats'])
+                self.assertEqual(info['formats'][-1]['url'], CDN + 'healthy.m3u8')
+                self.assertEqual(info['formats'][-1]['language'], 'es')
+
     def test_conflicting_in_band_audio_is_not_relabelled(self):
         baseline, _ = self.extract(None)
         manifest = (

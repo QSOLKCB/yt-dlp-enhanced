@@ -119,7 +119,7 @@ class TedTalkIE(TedBaseIE):
             if manifests.setdefault(url, language) != language:
                 manifests[url] = None
 
-        candidates = {}
+        candidates, resource_languages = {}, {}
         for index, (url, language) in enumerate(manifests.items(), 1):
             if not language or ('all' not in requested and language not in requested):
                 continue
@@ -134,6 +134,9 @@ class TedTalkIE(TedBaseIE):
                 f.get('acodec') != 'none' and f.get('language') and f['language'].lower() != language
                 for f in fmts)
             for f in fmts:
+                # Retain explicit language evidence even for a rejected rendition.
+                if f.get('acodec') != 'none' and f.get('language') and http_url(f.get('url')):
+                    resource_languages.setdefault(f['url'], set()).add(f['language'].lower())
                 # Require positive audio evidence, not merely absence of a video-only marker.
                 if (f.get('has_drm') or f.get('acodec') == 'none'
                         or not (f.get('acodec') or f.get('vcodec') == 'none')):
@@ -146,12 +149,9 @@ class TedTalkIE(TedBaseIE):
                 if not http_url(f.get('url')) or f['url'] in originals:
                     continue
                 key = (f['url'], f.get('format_index'))
-                candidate = {**f, 'language': language, 'language_preference': -10}
-                if key not in candidates:
-                    candidates[key] = candidate
-                elif candidates[key] and candidates[key]['language'] != language:
-                    candidates[key] = None
-        return [f for f in candidates.values() if f is not None]
+                resource_languages.setdefault(f['url'], set()).add(language)
+                candidates.setdefault(key, {**f, 'language': language, 'language_preference': -10})
+        return [f for f in candidates.values() if resource_languages[f['url']] == {f['language']}]
 
     def _real_extract(self, url):
         display_id = self._match_id(url)
