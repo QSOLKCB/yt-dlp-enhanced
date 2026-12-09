@@ -50,34 +50,36 @@ class TedTalkIE(TedBaseIE):
         if not manifest_id.startswith('hls-dub-'):
             return formats, subtitles
 
-        # The shared parser does not emit a format for in-band audio renditions.
-        # Reject variants referencing an explicitly conflicting in-band language.
-        language = manifest_id.removeprefix('hls-dub-').rsplit('-', 1)[0]
+        # Preserve in-band language evidence until the dub admission boundary.
         lines = m3u8_doc.splitlines()
-        conflicting_groups = set()
+        groups = {}
         for line in lines:
             if not line.startswith('#EXT-X-MEDIA:'):
                 continue
             media = parse_m3u8_attributes(line)
             if (media.get('TYPE') == 'AUDIO' and media.get('GROUP-ID') and not media.get('URI')
-                    and media.get('LANGUAGE') and media['LANGUAGE'].lower() != language):
-                conflicting_groups.add(media['GROUP-ID'])
-        if not conflicting_groups:
+                    and media.get('LANGUAGE')):
+                groups.setdefault(media['GROUP-ID'], set()).add(media['LANGUAGE'].lower())
+        if not groups:
             return formats, subtitles
 
-        blocked_urls = set()
+        in_band_languages = {}
         stream = {}
         for line in lines:
             if line.startswith('#EXT-X-STREAM-INF:'):
                 stream = parse_m3u8_attributes(line)
             elif not line.startswith('#') and line.strip():
-                if stream.get('AUDIO') in conflicting_groups:
+                if languages := groups.get(stream.get('AUDIO')):
                     uri = line.strip()
-                    blocked_urls.add(uri if re.match(r'https?://', uri) else urllib.parse.urljoin(m3u8_url, uri))
+                    url = uri if re.match(r'https?://', uri) else urllib.parse.urljoin(m3u8_url, uri)
+                    in_band_languages.setdefault(url, set()).update(languages)
                     if stream.get('PROGRESSIVE-URI'):
-                        blocked_urls.add(stream['PROGRESSIVE-URI'])
+                        in_band_languages.setdefault(stream['PROGRESSIVE-URI'], set()).update(languages)
                 stream = {}
-        return [f for f in formats if f.get('url') not in blocked_urls], subtitles
+        for f in formats:
+            if languages := in_band_languages.get(f.get('url')):
+                f['_ted_in_band_languages'] = languages
+        return formats, subtitles
 
     def _extract_dub_formats(self, player_data, video_id, original_formats):
         """Opt-in dubbed HLS; leave original formats and subtitles unchanged."""
@@ -120,6 +122,7 @@ class TedTalkIE(TedBaseIE):
                 manifests[url] = None
 
         candidates, resource_languages = {}, {}
+        original_has_video = any(f.get('vcodec') != 'none' for f in original_formats)
         for index, (url, language) in enumerate(manifests.items(), 1):
             if not language or ('all' not in requested and language not in requested):
                 continue
@@ -130,13 +133,24 @@ class TedTalkIE(TedBaseIE):
             except (ExtractorError, ValueError, OverflowError):
                 self.report_warning(f'Ignoring malformed or unavailable TED dub manifest ({language})', video_id=video_id)
                 continue
+            eligible = []
+            for f in fmts:
+                in_band = f.pop('_ted_in_band_languages', set())
+                if http_url(f.get('url')):
+                    # Retain explicit evidence even when the rendition is not admitted.
+                    evidence = resource_languages.setdefault(f['url'], set())
+                    evidence.update(in_band)
+                    if f.get('acodec') != 'none' and f.get('language'):
+                        evidence.add(f['language'].lower())
+                if not (in_band - {language}):
+                    eligible.append(f)
             other_language = any(
                 f.get('acodec') != 'none' and f.get('language') and f['language'].lower() != language
-                for f in fmts)
-            for f in fmts:
-                # Retain explicit language evidence even for a rejected rendition.
-                if f.get('acodec') != 'none' and f.get('language') and http_url(f.get('url')):
-                    resource_languages.setdefault(f['url'], set()).add(f['language'].lower())
+                for f in eligible)
+            for f in eligible:
+                # Do not introduce video where the original selection is audio-only.
+                if not original_has_video and f.get('vcodec') != 'none':
+                    continue
                 # Require positive audio evidence, not merely absence of a video-only marker.
                 if (f.get('has_drm') or f.get('acodec') == 'none'
                         or not (f.get('acodec') or f.get('vcodec') == 'none')):

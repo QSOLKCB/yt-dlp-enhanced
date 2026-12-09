@@ -20,7 +20,7 @@ def dub(language, url):
 
 
 class TestTedDubs(unittest.TestCase):
-    def extract(self, streams, requested=None, manifests=None, *, fail_original_once=False, external=None):
+    def extract(self, streams, requested=None, manifests=None, *, fail_original_once=False, external=None, audio_only=False):
         player = {
             'resources': {
                 'hls': {'stream': ORIGINAL},
@@ -34,6 +34,8 @@ class TestTedDubs(unittest.TestCase):
             'duration': 10, 'audioDownload': CDN + 'original.mp3',
             'videoPlayerData': player,
         }}}}
+        if audio_only:
+            player['resources'] = {}
         if external is not None:
             del player['resources']
             player['external'] = external
@@ -260,6 +262,52 @@ class TestTedDubs(unittest.TestCase):
                 self.assertEqual(info['formats'][:-1], baseline['formats'])
                 self.assertEqual(info['formats'][-1]['url'], CDN + 'healthy.m3u8')
                 self.assertEqual(info['formats'][-1]['language'], 'es')
+
+    def test_rejected_in_band_evidence_survives_across_manifests(self):
+        baseline, _ = self.extract(None)
+        foreign = (
+            '#EXTM3U\n'
+            '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="French",LANGUAGE="fr",DEFAULT=YES,AUTOSELECT=YES\n'
+            '#EXT-X-STREAM-INF:BANDWIDTH=500000,CODECS="avc1.64001f,mp4a.40.2",AUDIO="audio",'
+            'PROGRESSIVE-URI="https://cdn.example.invalid/shared.mp4"\n'
+            'shared.m3u8\n'
+            + AUDIO.split('\n', 1)[1] + 'healthy-spanish.m3u8\n')
+        manifests = {
+            RU: MASTER + 'shared.m3u8\n' + MASTER.split('\n', 1)[1] + 'shared.mp4\n',
+            ES: foreign,
+        }
+        for declarations in ([dub('ru', RU), dub('es', ES)], [dub('es', ES), dub('ru', RU)]):
+            with self.subTest(declarations=declarations):
+                info, requests = self.extract(declarations, ['all'], manifests)
+                self.assertEqual(requests, [ORIGINAL, *(d['url'] for d in declarations)])
+                self.assertEqual(info['formats'][:-1], baseline['formats'])
+                self.assertEqual(info['formats'][-1]['url'], CDN + 'healthy-spanish.m3u8')
+                self.assertEqual(info['formats'][-1]['language'], 'es')
+                self.assertNotIn('_ted_in_band_languages', info['formats'][-1])
+
+    def test_audio_only_original_selection_is_preserved(self):
+        baseline, requests = self.extract(None, audio_only=True)
+        self.assertEqual(requests, [])
+        for manifest in (
+            MASTER + 'ru-video.m3u8\n',
+            MASTER + 'ru-video.m3u8\n' + AUDIO.split('\n', 1)[1] + 'ru-audio.m3u8\n',
+        ):
+            with self.subTest(manifest=manifest):
+                info, requests = self.extract([dub('ru', RU)], ['ru'], {RU: manifest}, audio_only=True)
+                self.assertEqual(requests, [RU])
+                self.assertEqual(info['formats'][:len(baseline['formats'])], baseline['formats'])
+                self.assertTrue(all(f.get('vcodec') == 'none' for f in info['formats']))
+                with FakeYDL() as ydl:
+                    def select(result, spec):
+                        ydl.sort_formats(result)
+                        return ydl._select_formats(result['formats'], ydl.build_format_selector(spec))
+
+                    for spec in ('best', 'bestvideo*+bestaudio/best'):
+                        self.assertEqual(select(info, spec), select(baseline, spec))
+                    if 'ru-audio.m3u8' in manifest:
+                        self.assertEqual(select(info, 'bestaudio[language=ru]')[0]['url'], CDN + 'ru-audio.m3u8')
+                    else:
+                        self.assertEqual(info, baseline)
 
     def test_conflicting_in_band_audio_is_not_relabelled(self):
         baseline, _ = self.extract(None)
