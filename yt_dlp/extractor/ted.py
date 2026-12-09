@@ -65,6 +65,7 @@ class TedTalkIE(TedBaseIE):
             return None
 
         originals = {f.get(key) for f in original_formats for key in ('url', 'manifest_url')}
+        originals.add(url_or_none(try_get(player_data, lambda x: x['resources']['hls']['stream'])))
         manifests = {}
         for stream in streams:
             if not isinstance(stream, dict):
@@ -90,7 +91,7 @@ class TedTalkIE(TedBaseIE):
                 fmts, _ = self._extract_m3u8_formats_and_subtitles(
                     url, video_id, 'mp4', m3u8_id=f'hls-dub-{language}-{index}',
                     preference=-10, fatal=False)
-            except (ExtractorError, ValueError):
+            except (ExtractorError, ValueError, OverflowError):
                 self.report_warning(f'Ignoring malformed or unavailable TED dub manifest ({language})', video_id=video_id)
                 continue
             other_language = any(
@@ -193,13 +194,13 @@ class TedTalkIE(TedBaseIE):
                 'vcodec': 'none',
             })
 
-        formats.extend(self._extract_dub_formats(player_data, video_id, formats))
-
         if not formats:
             external = player_data.get('external') or {}
             service = external.get('service') or ''
             ext_url = external.get('code') if service.lower() == 'youtube' else None
             return self.url_result(ext_url or external['uri'])
+
+        formats.extend(self._extract_dub_formats(player_data, video_id, formats))
 
         thumbnail = player_data.get('thumb') or self._og_search_property('image', webpage)
         if thumbnail:

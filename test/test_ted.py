@@ -20,7 +20,7 @@ def dub(language, url):
 
 
 class TestTedDubs(unittest.TestCase):
-    def extract(self, streams, requested=None, manifests=None):
+    def extract(self, streams, requested=None, manifests=None, *, fail_original_once=False, external=None):
         player = {
             'resources': {
                 'hls': {'stream': ORIGINAL},
@@ -34,6 +34,10 @@ class TestTedDubs(unittest.TestCase):
             'duration': 10, 'audioDownload': CDN + 'original.mp3',
             'videoPlayerData': player,
         }}}}
+        if external is not None:
+            del player['resources']
+            player['external'] = external
+            del data['props']['pageProps']['videoData']['audioDownload']
         page = '<script id="__NEXT_DATA__" type="application/json">' + json.dumps(data) + '</script>'
         responses = {ORIGINAL: MASTER + 'original-video.m3u8\n', **(manifests or {})}
         requests = []
@@ -41,7 +45,7 @@ class TestTedDubs(unittest.TestCase):
         def request(url, *args, **kwargs):
             requests.append(url)
             self.assertIn(url, responses)
-            if responses[url] is None:
+            if responses[url] is None or (fail_original_once and url == ORIGINAL and requests.count(ORIGINAL) == 1):
                 self.assertFalse(kwargs['fatal'])
                 return False
             return Response(io.BytesIO(responses[url].encode()), url, {'Content-Type': 'application/vnd.apple.mpegurl'})
@@ -158,6 +162,40 @@ class TestTedDubs(unittest.TestCase):
              ES: MASTER + 'original-video.m3u8\n'})
         self.assertEqual(info, baseline)
         self.assertEqual(requests, [ORIGINAL, RU, ES])
+
+    def test_overflowing_optional_manifest_preserves_original_and_sibling(self):
+        baseline, _ = self.extract(None)
+        overflow = MASTER.replace('400000', '1e309') + 'ru-video.m3u8\n'
+        info, requests = self.extract(
+            [dub('ru', RU), dub('es', ES)], ['all'],
+            {RU: overflow, ES: AUDIO + 'es-audio.m3u8\n'})
+        self.assertEqual(requests, [ORIGINAL, RU, ES])
+        self.assertEqual(info['formats'][:-1], baseline['formats'])
+        self.assertEqual(info['formats'][-1]['language'], 'es')
+        self.assertEqual(info['formats'][-1]['url'], CDN + 'es-audio.m3u8')
+        self.assertEqual(info['subtitles'], baseline['subtitles'])
+
+    def test_failed_original_manifest_cannot_be_relabelled_as_dub(self):
+        baseline, _ = self.extract(None, fail_original_once=True)
+        info, requests = self.extract(
+            [dub('ru', ORIGINAL), dub('es', ES)], ['all'],
+            {ES: AUDIO + 'es-audio.m3u8\n'}, fail_original_once=True)
+        self.assertEqual(requests, [ORIGINAL, ES])
+        self.assertEqual(info['formats'][:-1], baseline['formats'])
+        self.assertEqual(info['formats'][-1]['language'], 'es')
+        self.assertEqual(info['formats'][-1]['url'], CDN + 'es-audio.m3u8')
+
+    def test_external_original_fallback_precedes_dub_extraction(self):
+        external = {'service': 'YouTube', 'code': 'BaW_jenozKc'}
+        baseline, requests = self.extract(None, external=external)
+        self.assertEqual(baseline['_type'], 'url')
+        self.assertEqual(baseline['url'], 'BaW_jenozKc')
+        self.assertEqual(requests, [])
+        info, requests = self.extract(
+            [dub('ru', RU)], ['ru'], {RU: AUDIO + 'ru-audio.m3u8\n'},
+            external=external)
+        self.assertEqual(info, baseline)
+        self.assertEqual(requests, [])
 
     def test_dub_formats_require_positive_audio_evidence(self):
         cases = (
