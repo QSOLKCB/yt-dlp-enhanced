@@ -159,6 +159,28 @@ class TestTedDubs(unittest.TestCase):
         self.assertEqual(info, baseline)
         self.assertEqual(requests, [ORIGINAL, RU, ES])
 
+    def test_dub_formats_require_positive_audio_evidence(self):
+        cases = (
+            ('header-only', '#EXTM3U\n'),
+            ('bare-uri', '#EXTM3U\narbitrary.mp4\n'),
+            ('arbitrary-text', '#EXTM3U\nthis is not a playlist\n'),
+            ('empty-media', '#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXT-X-ENDLIST\n'),
+            ('missing-uri', '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=128000\n'),
+            ('unknown-codecs', '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=128000\nunknown.m3u8\n'),
+            ('video-only', '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000,CODECS="avc1.64001f"\nvideo.m3u8\n'),
+        )
+        baseline, _ = self.extract(None)
+        for name, manifest in cases:
+            with self.subTest(case=name):
+                info, requests = self.extract(
+                    [dub('ru', RU), dub('es', ES)], ['all'],
+                    {RU: manifest, ES: AUDIO + 'healthy-spanish.m3u8\n'})
+                self.assertEqual(requests, [ORIGINAL, RU, ES])
+                self.assertEqual(info['formats'][:-1], baseline['formats'])
+                self.assertEqual(info['formats'][-1]['language'], 'es')
+                self.assertEqual(info['formats'][-1]['url'], CDN + 'healthy-spanish.m3u8')
+                self.assertEqual(info['subtitles'], baseline['subtitles'])
+
     def test_conflicting_child_urls(self):
         baseline, _ = self.extract(None)
         info, requests = self.extract(

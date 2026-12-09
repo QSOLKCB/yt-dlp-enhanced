@@ -97,7 +97,9 @@ class TedTalkIE(TedBaseIE):
                 f.get('acodec') != 'none' and f.get('language') and f['language'].lower() != language
                 for f in fmts)
             for f in fmts:
-                if f.get('has_drm') or f.get('acodec') == 'none':
+                # Require positive audio evidence, not merely absence of a video-only marker.
+                if (f.get('has_drm') or f.get('acodec') == 'none'
+                        or not (f.get('acodec') or f.get('vcodec') == 'none')):
                     continue
                 if f.get('language'):
                     if f['language'].lower() != language:
