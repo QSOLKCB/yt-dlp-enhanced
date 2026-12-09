@@ -76,6 +76,34 @@ class TestTedDubs(unittest.TestCase):
         self.assertTrue(all(f['language_preference'] == -10 for f in dubs))
         self.assertEqual(len({f['format_id'] for f in info['formats']}), len(info['formats']))
 
+    def test_format_selection_and_exact_child_deduplication(self):
+        baseline, _ = self.extract(None)
+        second = CDN + 'ru-second.m3u8'
+        info, requests = self.extract(
+            [dub('ru', RU), dub('ru', second), dub('es', ES)], ['all'],
+            {RU: MASTER + 'ru-video.m3u8\n', second: MASTER + 'ru-video.m3u8\n',
+             ES: AUDIO + 'es-audio.m3u8\n'})
+        self.assertEqual(requests, [ORIGINAL, RU, second, ES])
+        self.assertEqual(len([f for f in info['formats'] if f.get('language') == 'ru']), 1)
+        with FakeYDL() as ydl:
+            def select(result, spec):
+                ydl.sort_formats(result)
+                return ydl._select_formats(result['formats'], ydl.build_format_selector(spec))
+
+            self.assertEqual(select(info, 'best')[0]['url'], select(baseline, 'best')[0]['url'])
+            self.assertEqual(select(info, 'best[language=ru]')[0]['url'], CDN + 'ru-video.m3u8')
+            self.assertEqual(select(info, 'bestaudio[language=es]')[0]['url'], CDN + 'es-audio.m3u8')
+
+    def test_matching_audio_rendition_does_not_relabel_video(self):
+        manifest = (
+            '#EXTM3U\n'
+            '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="Russian",LANGUAGE="ru",URI="ru-audio.m3u8"\n'
+            '#EXT-X-STREAM-INF:BANDWIDTH=500000,CODECS="avc1.64001f,mp4a.40.2",AUDIO="audio"\n'
+            'video-only.m3u8\n')
+        info, _ = self.extract([dub('ru', RU)], ['ru'], {RU: manifest})
+        dubs = [f for f in info['formats'] if f.get('language') == 'ru']
+        self.assertEqual([(f['url'], f['vcodec']) for f in dubs], [(CDN + 'ru-audio.m3u8', 'none')])
+
     def test_selected_language_and_signed_query(self):
         url = RU + '?token=x%2Fy&&flag='
         info, requests = self.extract(
