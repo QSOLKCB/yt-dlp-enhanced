@@ -3176,6 +3176,8 @@ def limit_length(s, length):
         return None
     ELLIPSES = '...'
     if len(s) > length:
+        if length <= len(ELLIPSES):
+            return ELLIPSES
         return s[:length - len(ELLIPSES)] + ELLIPSES
     return s
 
