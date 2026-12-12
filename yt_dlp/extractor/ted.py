@@ -1,10 +1,13 @@
 import itertools
 import re
+import urllib.parse
 
 from .common import InfoExtractor
 from ..utils import (
+    ExtractorError,
     int_or_none,
     parse_duration,
+    parse_m3u8_attributes,
     str_to_int,
     try_get,
     unified_strdate,
@@ -40,6 +43,129 @@ class TedTalkIE(TedBaseIE):
             'release_date': '20211201',
         },
     }]
+
+    def _parse_m3u8_formats_and_subtitles(self, m3u8_doc, m3u8_url=None, *args, **kwargs):
+        formats, subtitles = super()._parse_m3u8_formats_and_subtitles(m3u8_doc, m3u8_url, *args, **kwargs)
+        manifest_id = kwargs.get('m3u8_id') or ''
+        if not manifest_id.startswith('hls-dub-'):
+            return formats, subtitles
+
+        # Preserve in-band language evidence until the dub admission boundary.
+        lines = m3u8_doc.splitlines()
+        groups = {}
+        for line in lines:
+            if not line.startswith('#EXT-X-MEDIA:'):
+                continue
+            media = parse_m3u8_attributes(line)
+            if (media.get('TYPE') == 'AUDIO' and media.get('GROUP-ID') and not media.get('URI')
+                    and media.get('LANGUAGE')):
+                groups.setdefault(media['GROUP-ID'], set()).add(media['LANGUAGE'].lower())
+        if not groups:
+            return formats, subtitles
+
+        in_band_languages = {}
+        stream = {}
+        for line in lines:
+            if line.startswith('#EXT-X-STREAM-INF:'):
+                stream = parse_m3u8_attributes(line)
+            elif not line.startswith('#') and line.strip():
+                if languages := groups.get(stream.get('AUDIO')):
+                    uri = line.strip()
+                    url = uri if re.match(r'https?://', uri) else urllib.parse.urljoin(m3u8_url, uri)
+                    in_band_languages.setdefault(url, set()).update(languages)
+                    if stream.get('PROGRESSIVE-URI'):
+                        in_band_languages.setdefault(stream['PROGRESSIVE-URI'], set()).update(languages)
+                stream = {}
+        for f in formats:
+            if languages := in_band_languages.get(f.get('url')):
+                f['_ted_in_band_languages'] = languages
+        return formats, subtitles
+
+    def _extract_dub_formats(self, player_data, video_id, original_formats):
+        """Opt-in dubbed HLS; leave original formats and subtitles unchanged."""
+        requested = self._configuration_arg('dub_languages')
+        if not requested or requested == ['original']:
+            return []
+        streams = player_data.get('dubbedVideoStreams')
+        if not isinstance(streams, list):
+            return []
+
+        def http_url(url):
+            if not isinstance(url, str) or re.search(r'[\s\x00-\x1f\x7f\\]', url):
+                return None
+            try:
+                parsed = urllib.parse.urlsplit(url)
+                if (parsed.scheme in ('http', 'https') and parsed.hostname
+                        and parsed.username is None and parsed.port != 0 and not parsed.fragment):
+                    return parsed
+            except ValueError:
+                return None
+            return None
+
+        originals = {f.get(key) for f in original_formats for key in ('url', 'manifest_url')}
+        originals.add(url_or_none(try_get(player_data, lambda x: x['resources']['hls']['stream'])))
+        manifests = {}
+        for stream in streams:
+            if not isinstance(stream, dict):
+                continue
+            language, url = stream.get('languageCode'), stream.get('url')
+            if not isinstance(language, str) or not re.fullmatch(r'[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*', language):
+                continue
+            language = language.lower()
+            if language in ('all', 'original'):
+                continue
+            parsed = http_url(url)
+            if not parsed or not parsed.path.lower().endswith('.m3u8') or url in originals:
+                continue
+            # A single manifest cannot establish two different dub identities.
+            if manifests.setdefault(url, language) != language:
+                manifests[url] = None
+
+        candidates, resource_languages = {}, {}
+        original_has_video = any(f.get('vcodec') != 'none' for f in original_formats)
+        for index, (url, language) in enumerate(manifests.items(), 1):
+            if not language or ('all' not in requested and language not in requested):
+                continue
+            try:
+                fmts, _ = self._extract_m3u8_formats_and_subtitles(
+                    url, video_id, 'mp4', m3u8_id=f'hls-dub-{language}-{index}',
+                    preference=-10, fatal=False)
+            except (ExtractorError, ValueError, OverflowError):
+                self.report_warning(f'Ignoring malformed or unavailable TED dub manifest ({language})', video_id=video_id)
+                continue
+            eligible = []
+            for f in fmts:
+                in_band = f.pop('_ted_in_band_languages', set())
+                if http_url(f.get('url')):
+                    # Retain explicit evidence even when the rendition is not admitted.
+                    evidence = resource_languages.setdefault(f['url'], set())
+                    evidence.update(in_band)
+                    if f.get('acodec') != 'none' and f.get('language'):
+                        evidence.add(f['language'].lower())
+                if not (in_band - {language}):
+                    eligible.append(f)
+            other_language = any(
+                f.get('acodec') != 'none' and f.get('language') and f['language'].lower() != language
+                for f in eligible)
+            for f in eligible:
+                # Do not introduce video where the original selection is audio-only.
+                if not original_has_video and f.get('vcodec') != 'none':
+                    continue
+                # Require positive audio evidence, not merely absence of a video-only marker.
+                if (f.get('has_drm') or f.get('acodec') == 'none'
+                        or not (f.get('acodec') or f.get('vcodec') == 'none')):
+                    continue
+                if f.get('language'):
+                    if f['language'].lower() != language:
+                        continue
+                elif other_language:
+                    continue
+                if not http_url(f.get('url')) or f['url'] in originals:
+                    continue
+                key = (f['url'], f.get('format_index'))
+                resource_languages.setdefault(f['url'], set()).add(language)
+                candidates.setdefault(key, {**f, 'language': language, 'language_preference': -10})
+        return [f for f in candidates.values() if resource_languages[f['url']] == {f['language']}]
 
     def _real_extract(self, url):
         display_id = self._match_id(url)
@@ -123,6 +249,8 @@ class TedTalkIE(TedBaseIE):
             service = external.get('service') or ''
             ext_url = external.get('code') if service.lower() == 'youtube' else None
             return self.url_result(ext_url or external['uri'])
+
+        formats.extend(self._extract_dub_formats(player_data, video_id, formats))
 
         thumbnail = player_data.get('thumb') or self._og_search_property('image', webpage)
         if thumbnail:
