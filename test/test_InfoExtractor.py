@@ -185,7 +185,7 @@ class TestInfoExtractor(unittest.TestCase):
     def test_get_netrc_login_info(self):
         for params in [
             {'usenetrc': True, 'netrc_location': './test/testdata/netrc/netrc'},
-            {'netrc_cmd': f'{sys.executable} ./test/testdata/netrc/print_netrc.py'},
+            {'netrc_cmd': f'"{sys.executable}" ./test/testdata/netrc/print_netrc.py'},
         ]:
             ie = DummyIE(FakeYDL(params))
             self.assertEqual(ie._get_netrc_login_info(netrc_machine='normal_use'), ('user', 'pass'))
