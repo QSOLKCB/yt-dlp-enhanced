@@ -117,6 +117,7 @@ class FragmentFD(FileDownloader):
             'ctx_id': ctx.get('ctx_id'),
             '_dash_guarded': ctx.get('dash_guarded', False),
             **({'_strict_byte_range': True} if info_dict.get('_strict_byte_range') else {}),
+            'downloader_options': info_dict.get('downloader_options', {}),
         }
         frag_resume_len = 0
         if ctx['dl'].params.get('continuedl', True):
