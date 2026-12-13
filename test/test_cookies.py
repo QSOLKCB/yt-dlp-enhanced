@@ -176,7 +176,6 @@ class TestCookies(unittest.TestCase):
         self.assertEqual(key, b'g\xe1\x8e\x0fQ\x1c\x9b\xf3\xc9`!\xaa\x90\xd9\xd34')
 
 
-
 @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux profile discovery')
 class TestFirefoxProfileDiscovery(unittest.TestCase):
     # Synthetic empty markers only; no browser databases or credentials read.
