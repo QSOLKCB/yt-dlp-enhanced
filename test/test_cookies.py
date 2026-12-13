@@ -1,5 +1,10 @@
 import datetime as dt
+import os
+import sys
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 from yt_dlp import cookies
 from yt_dlp.cookies import (
@@ -169,6 +174,123 @@ class TestCookies(unittest.TestCase):
     def test_pbkdf2_sha1(self):
         key = pbkdf2_sha1(b'peanuts', b' ' * 16, 1, 16)
         self.assertEqual(key, b'g\xe1\x8e\x0fQ\x1c\x9b\xf3\xc9`!\xaa\x90\xd9\xd34')
+
+
+
+@unittest.skipUnless(sys.platform.startswith('linux'), 'Linux profile discovery')
+class TestFirefoxProfileDiscovery(unittest.TestCase):
+    # Synthetic empty markers only; no browser databases or credentials read.
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(temporary.name) / 'home'
+        self.home.mkdir()
+        self.xdg = self.home / 'custom-config'
+        env = mock.patch.dict(os.environ, {'HOME': str(self.home), 'XDG_CONFIG_HOME': str(self.xdg)})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def marker(self, root, name, timestamp=100):
+        path = root / name / 'cookies.sqlite'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+        os.utime(path, (timestamp, timestamp))
+        return str(path)
+
+    def roots(self, browser):
+        return list(map(Path, cookies._firefox_browser_dirs(browser)))
+
+    def test_config_home(self):
+        for value in (None, '', 'relative', '~/not-expanded', str(self.xdg)):
+            with self.subTest(value=value):
+                if value is None:
+                    os.environ.pop('XDG_CONFIG_HOME', None)
+                else:
+                    os.environ['XDG_CONFIG_HOME'] = value
+                expected = self.xdg if value == str(self.xdg) else self.home / '.config'
+                self.assertEqual(Path(cookies._config_home()), expected)
+
+    def test_firefox_and_zen_roots(self):
+        self.assertEqual(self.roots('firefox'), [
+            self.xdg / 'mozilla/firefox',
+            self.home / '.mozilla/firefox',
+            self.home / '.var/app/org.mozilla.firefox/config/mozilla/firefox',
+            self.home / '.var/app/org.mozilla.firefox/.mozilla/firefox',
+            self.home / 'snap/firefox/common/.mozilla/firefox',
+        ])
+        self.assertEqual(self.roots('zen'), [
+            self.xdg / 'zen', self.home / '.zen',
+            self.home / '.var/app/app.zen_browser.zen/config/zen',
+            self.home / '.var/app/app.zen_browser.zen/.zen',
+        ])
+
+    def test_librewolf_roots_and_legacy_precedence(self):
+        self.assertIn('librewolf', cookies.SUPPORTED_BROWSERS)
+        legacy = self.home / '.librewolf'
+        modern = self.xdg / 'librewolf/librewolf'
+        flatpak = self.home / '.var/app/io.gitlab.librewolf-community/.librewolf'
+        modern_db = self.marker(modern, 'modern', 200)
+        self.assertEqual(self.roots('librewolf'), [modern, flatpak])
+        self.assertEqual(cookies._newest(cookies._firefox_cookie_dbs(self.roots('librewolf'))), modern_db)
+        legacy_db = self.marker(legacy, 'legacy')
+        self.assertEqual(self.roots('librewolf'), [legacy, flatpak])
+        self.assertEqual(cookies._newest(cookies._firefox_cookie_dbs(self.roots('librewolf'))), legacy_db)
+        flatpak_db = self.marker(flatpak, 'flatpak', 300)
+        self.assertEqual(cookies._newest(cookies._firefox_cookie_dbs(self.roots('librewolf'))), flatpak_db)
+
+    def test_equal_timestamps_keep_root_order_and_sort_within_pattern(self):
+        first = self.xdg / 'mozilla/firefox'
+        second = self.home / '.mozilla/firefox'
+        z = self.marker(first, 'z')
+        a = self.marker(first, 'a')
+        other = self.marker(second, 'a')
+        roots = [first, second]
+        # Reverse enumeration deliberately; filesystem ordering is not a contract.
+        original_glob = cookies.glob.iglob
+
+        def reversed_glob(pattern):
+            return iter(sorted(original_glob(pattern), reverse=True))
+
+        with mock.patch.object(cookies.glob, 'iglob', side_effect=reversed_glob):
+            self.assertEqual(list(cookies._firefox_cookie_dbs(roots)), [a, z, other])
+            self.assertEqual(cookies._newest(cookies._firefox_cookie_dbs(roots)), a)
+            self.assertEqual(cookies._newest(cookies._firefox_cookie_dbs(roots[::-1])), other)
+            os.utime(z, (200, 200))
+            self.assertEqual(cookies._newest(cookies._firefox_cookie_dbs(roots)), z)
+
+    def test_missing_and_literal_roots(self):
+        self.assertIsNone(cookies._newest(cookies._firefox_cookie_dbs([self.home / 'missing'])))
+        literal = self.home / 'profile[1]'
+        db = self.marker(literal, '')
+        self.marker(self.home / 'profile1', '', 200)
+        self.assertEqual(list(cookies._firefox_cookie_dbs([literal])), [db])
+
+    @unittest.skipUnless(cookies.sqlite3, 'sqlite3 required for selection path')
+    def test_explicit_path_never_falls_back_to_discovery(self):
+        chosen = self.home / 'chosen[1]'
+        db = self.marker(chosen, '')
+        self.marker(self.xdg / 'mozilla/firefox', 'unrelated', 300)
+        with (
+            mock.patch.object(cookies, '_firefox_browser_dirs', side_effect=AssertionError('unexpected discovery')),
+            mock.patch.object(cookies, '_open_database_copy', side_effect=PermissionError('synthetic denial')) as open_db,
+        ):
+            with self.assertRaises(PermissionError):
+                cookies._extract_firefox_cookies(str(chosen), None, Logger())
+            self.assertEqual(open_db.call_args.args[0], db)
+            open_db.reset_mock()
+            with self.assertRaises(FileNotFoundError):
+                cookies._extract_firefox_cookies(str(self.home / 'missing'), None, Logger())
+            open_db.assert_not_called()
+
+    @unittest.skipUnless(cookies.sqlite3, 'sqlite3 required for selection path')
+    def test_named_profile_does_not_select_unrelated_profile(self):
+        root = self.xdg / 'mozilla/firefox'
+        chosen = self.marker(root, 'chosen')
+        self.marker(root, 'other', 300)
+        with mock.patch.object(cookies, '_open_database_copy', side_effect=PermissionError('synthetic denial')) as open_db:
+            with self.assertRaises(PermissionError):
+                cookies._extract_firefox_cookies('chosen', None, Logger())
+            self.assertEqual(open_db.call_args.args[0], chosen)
 
 
 class TestLenientSimpleCookie(unittest.TestCase):
