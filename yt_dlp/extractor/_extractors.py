@@ -1154,10 +1154,7 @@ from .nate import (
     NateProgramIE,
 )
 from .nationalgeographic import NationalGeographicTVIE
-from .naver import (
-    NaverIE,
-    NaverLiveIE,
-)
+from .naver import NaverIE
 from .nba import (
     NBAIE,
     NBAChannelIE,
