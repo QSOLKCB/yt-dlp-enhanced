@@ -200,8 +200,11 @@ class TestFirefoxProfileDiscovery(unittest.TestCase):
         return list(map(Path, cookies._firefox_browser_dirs(browser)))
 
     def test_config_home(self):
-        for value in (None, '', 'relative', '~/not-expanded', str(self.xdg)):
-            with self.subTest(value=value):
+        for case, value in (
+            ('unset', None), ('empty', ''), ('relative', 'relative'),
+            ('tilde', '~/not-expanded'), ('absolute', str(self.xdg)),
+        ):
+            with self.subTest(case=case):
                 if value is None:
                     os.environ.pop('XDG_CONFIG_HOME', None)
                 else:
