@@ -144,17 +144,14 @@ class RequestsResponseAdapter(Response):
             if amt < 0:
                 amt = None
         try:
-            try:
-                data = self._real_read(amt)
-            except urllib3.exceptions.HTTPError as e:
-                close_http_resource(self, e)
-                raise
+            data = self._real_read(amt)
             # A closed raw stream may still return decoded data.
             if amt is None or (amt and not data):
                 self.close()
             return data
         # See urllib3.response.HTTPResponse.read() for exceptions raised on read
         except urllib3.exceptions.HTTPError as e:
+            self.close()
             if isinstance(e, urllib3.exceptions.SSLError):
                 raise SSLError(cause=e) from e
 
