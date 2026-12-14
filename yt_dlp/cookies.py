@@ -47,7 +47,7 @@ from .utils._utils import _YDLLogger
 from .utils.networking import normalize_url
 
 CHROMIUM_BASED_BROWSERS = {'brave', 'chrome', 'chromium', 'edge', 'helium', 'opera', 'vivaldi', 'whale'}
-FIREFOX_BASED_BROWSERS = {'firefox', 'zen'}
+FIREFOX_BASED_BROWSERS = {'firefox', 'librewolf', 'zen'}
 SUPPORTED_BROWSERS = CHROMIUM_BASED_BROWSERS | FIREFOX_BASED_BROWSERS | {'safari'}
 
 
@@ -211,6 +211,9 @@ def _firefox_browser_dirs(browser_name='firefox'):
     if browser_name == 'zen':
         yield from _zen_browser_dirs()
         return
+    if browser_name == 'librewolf':
+        yield from _librewolf_browser_dirs()
+        return
 
     if sys.platform in ('cygwin', 'win32'):
         yield from map(os.path.expandvars, (
@@ -236,6 +239,22 @@ def _firefox_browser_dirs(browser_name='firefox'):
         ))
 
 
+def _librewolf_browser_dirs():
+    # Linux layouts and legacy precedence: https://librewolf.net/docs/faq/
+    # Other platforms require an explicitly selected profile path.
+    if not sys.platform.startswith('linux'):
+        return
+
+    legacy = os.path.expanduser('~/.librewolf')
+    if os.path.isdir(legacy):
+        yield legacy
+    else:
+        yield os.path.join(_config_home(), 'librewolf', 'librewolf')
+
+    # Flatpak: https://librewolf.net/docs/settings/
+    yield os.path.expanduser('~/.var/app/io.gitlab.librewolf-community/.librewolf')
+
+
 def _zen_browser_dirs():
     if sys.platform in ('cygwin', 'win32'):
         yield os.path.expandvars(R'%APPDATA%\zen\Profiles')
@@ -255,7 +274,8 @@ def _zen_browser_dirs():
 def _firefox_cookie_dbs(roots):
     for root in map(os.path.abspath, roots):
         for pattern in ('', '*/', 'Profiles/*/'):
-            yield from glob.iglob(os.path.join(root, pattern, 'cookies.sqlite'))
+            # Literal root; stable ties within a pattern, preserving root/pattern order.
+            yield from sorted(glob.iglob(os.path.join(glob.escape(root), pattern, 'cookies.sqlite')))
 
 
 def _get_chromium_based_browser_settings(browser_name):
@@ -1140,7 +1160,8 @@ def _decrypt_windows_dpapi(ciphertext, logger):
 
 
 def _config_home():
-    return os.environ.get('XDG_CONFIG_HOME', os.path.expanduser('~/.config'))
+    config = os.environ.get('XDG_CONFIG_HOME', '')
+    return config if os.path.isabs(config) else os.path.expanduser('~/.config')
 
 
 def _open_database_copy(database_path, tmpdir):

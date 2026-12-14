@@ -680,7 +680,8 @@ Tip: Use `CTRL`+`F` (or `Command`+`F`)  to search by keywords
                                     The name of the browser to load cookies
                                     from. Currently supported browsers are:
                                     brave, chrome, chromium, edge, firefox,
-                                    helium, opera, safari, vivaldi, whale, zen.
+                                    helium, librewolf, opera, safari, vivaldi,
+                                    whale, zen.
                                     Optionally, the KEYRING used for decrypting
                                     Chromium cookies on Linux, the name/path of
                                     the PROFILE to load cookies from, and the
@@ -691,6 +692,8 @@ Tip: Use `CTRL`+`F` (or `Command`+`F`)  to search by keywords
                                     profile are used. Currently supported
                                     keyrings are: basictext, gnomekeyring,
                                     kwallet, kwallet5, kwallet6
+                                    LibreWolf automatic discovery is Linux-
+                                    only; elsewhere supply a profile path.
     --no-cookies-from-browser       Do not load cookies from browser (default)
     --cache-dir DIR                 Location in the filesystem where yt-dlp can
                                     store some downloaded information (such as
