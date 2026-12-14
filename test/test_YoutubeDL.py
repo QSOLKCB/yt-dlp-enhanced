@@ -896,7 +896,8 @@ class TestYoutubeDL(unittest.TestCase):
         test('Hello %(title1)s', 'Hello $PATH')
         test('Hello %(title2)s', 'Hello %PATH%')
         test('%(title3)s', ('foo/bar\\test', 'foo⧸bar⧹test'))
-        test('folder/%(title3)s', ('folder/foo/bar\\test', f'folder{os.path.sep}foo⧸bar⧹test'))
+        expected_dir = 'folder\\' if os.name == 'nt' else 'folder/'
+        test('folder/%(title3)s', ('folder/foo/bar\\test', f'{expected_dir}foo⧸bar⧹test'))
 
     def test_format_note(self):
         ydl = YoutubeDL()
