@@ -151,7 +151,10 @@ class RequestsResponseAdapter(Response):
             return data
         # See urllib3.response.HTTPResponse.read() for exceptions raised on read
         except urllib3.exceptions.HTTPError as e:
-            self.close()
+            try:
+                self.close()
+            except Exception as close_err:
+                e.add_note(f'Failed to close response after read error: {close_err!r}')
             if isinstance(e, urllib3.exceptions.SSLError):
                 raise SSLError(cause=e) from e
 
