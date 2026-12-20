@@ -1,28 +1,86 @@
+import bisect
+import concurrent.futures
+import contextlib
 import copy
+import functools
+import hashlib
 import heapq
+import math
 import os
+import re
+import subprocess
+import tempfile
+import threading
+from pathlib import Path
 
 from .common import PostProcessor
 from .ffmpeg import FFmpegPostProcessor, FFmpegSubtitlesConvertorPP
 from .sponsorblock import SponsorBlockPP
-from ..utils import PostProcessingError, orderedSet, prepend_extension
+from ..utils import (
+    Popen,
+    PostProcessingError,
+    float_or_none,
+    orderedSet,
+    parse_duration,
+    prepend_extension,
+    shell_quote,
+    timetuple_from_msec,
+)
 
 _TINY_CHAPTER_DURATION = 1
 DEFAULT_SPONSORBLOCK_CHAPTER_TITLE = '[SponsorBlock]: %(category_names)l'
 
 
+class _CutVerification(threading.Event):
+    """Interrupt both FFmpeg readers, including one blocked inside readinto()."""
+
+    def __init__(self):
+        super().__init__()
+        self._lock = threading.Lock()
+        self._processes = set()
+
+    @contextlib.contextmanager
+    def track(self, proc):
+        with self._lock:
+            if self.is_set():
+                raise PostProcessingError('Frame verification cancelled. Original retained')
+            self._processes.add(proc)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._processes.discard(proc)
+
+    def abort(self):
+        with self._lock:
+            self.set()
+            for proc in self._processes:
+                # The owning thread closes its pipe and waits for the child.
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+
+
 class ModifyChaptersPP(FFmpegPostProcessor):
     def __init__(self, downloader, remove_chapters_patterns=None, remove_sponsor_segments=None, remove_ranges=None,
-                 *, sponsorblock_chapter_title=DEFAULT_SPONSORBLOCK_CHAPTER_TITLE, force_keyframes=False):
+                 *, sponsorblock_chapter_title=DEFAULT_SPONSORBLOCK_CHAPTER_TITLE, force_keyframes=False,
+                 round_to_keyframes=False):
         FFmpegPostProcessor.__init__(self, downloader)
         self._remove_chapters_patterns = set(remove_chapters_patterns or [])
         self._remove_sponsor_segments = set(remove_sponsor_segments or []) - set(SponsorBlockPP.NON_SKIPPABLE_CATEGORIES.keys())
-        self._ranges_to_remove = set(remove_ranges or [])
+        self._ranges_to_remove = set(map(tuple, remove_ranges or []))
+        if round_to_keyframes and force_keyframes:
+            raise PostProcessingError('Cannot round cuts and force keyframes at the same time')
+        self._round_to_keyframes = round_to_keyframes
         self._sponsorblock_chapter_title = sponsorblock_chapter_title
         self._force_keyframes = force_keyframes
 
     @PostProcessor._restrict_to(images=False)
     def run(self, info):
+        if self._round_to_keyframes:
+            # Keep the caller's timeline intact if validation rejects a stream copy.
+            info = info.copy()
+            if info.get('chapters'):
+                info['chapters'] = copy.deepcopy(info['chapters'])
         self._fixup_chapters(info)
         # Chapters must be preserved intact when downloading multiple formats of the same video.
         chapters, sponsor_chapters = self._mark_chapters_to_remove(
@@ -32,14 +90,26 @@ class ModifyChaptersPP(FFmpegPostProcessor):
             return [], info
 
         real_duration = self._get_real_video_duration(info['filepath'])
+        if self._round_to_keyframes and (not math.isfinite(real_duration) or real_duration <= 0):
+            raise PostProcessingError('Invalid input duration for rounded cuts. Original retained')
         if not chapters:
-            chapters = [{'start_time': 0, 'end_time': info.get('duration') or real_duration, 'title': info['title']}]
+            duration = real_duration if self._round_to_keyframes else info.get('duration') or real_duration
+            chapters = [{'start_time': 0, 'end_time': duration, 'title': info['title']}]
 
-        info['chapters'], cuts = self._remove_marked_arrange_sponsors(chapters + sponsor_chapters)
-        if not cuts:
-            return [], info
-        elif not info['chapters']:
+        if self._round_to_keyframes:
+            # Scope the index to one run. Reusing the processor must not reuse a previous file's index.
+            keyframes = functools.cache(self._keyframe_times)
+            chapters = self._align_removals(chapters, sponsor_chapters, info['filepath'], real_duration, keyframes)
+            if not info.get('chapters') and len(chapters) == 1:
+                return [], info
+        else:
+            chapters += sponsor_chapters
+        arranged, cuts = self._remove_marked_arrange_sponsors(chapters)
+        if cuts and not arranged:
             self.report_warning('You have requested to remove the entire video, which is not possible')
+            return [], info
+        info['chapters'] = arranged
+        if not cuts:
             return [], info
 
         original_duration, info['duration'] = info.get('duration'), info['chapters'][-1]['end_time']
@@ -57,7 +127,14 @@ class ModifyChaptersPP(FFmpegPostProcessor):
         self.write_debug('Concat spec = {}'.format(', '.join(f'{c.get("inpoint", 0.0)}-{c.get("outpoint", "inf")}' for c in concat_opts)))
 
         def remove_chapters(file, is_sub):
+            if self._round_to_keyframes and is_sub and file.lower().endswith(('.srt', '.vtt')):
+                return file, self._retime_subtitles(file, cuts)
+            if self._round_to_keyframes and not is_sub:
+                return file, self.remove_chapters(file, cuts, concat_opts, False, True, keyframes)
             return file, self.remove_chapters(file, cuts, concat_opts, self._force_keyframes and not is_sub)
+
+        if self._round_to_keyframes:
+            return self._install_rounded_cuts(info, remove_chapters), info
 
         in_out_files = [remove_chapters(info['filepath'], False)]
         in_out_files.extend(remove_chapters(in_file, True) for in_file in self._get_supported_subs(info))
@@ -73,6 +150,216 @@ class ModifyChaptersPP(FFmpegPostProcessor):
             files_to_remove.append(uncut_file)
 
         return files_to_remove, info
+
+    def _install_rounded_cuts(self, info, render):
+        # Two languages can point to the same external subtitle. Prepare each file once.
+        files = [info['filepath'], *orderedSet(self._get_supported_subs(info))]
+        planned = [(src, prepend_extension(src, 'temp'), prepend_extension(src, 'uncut'))
+                   for src in files]
+        reserved = set()
+        for _, tmp, backup in planned:
+            for path in (tmp, tmp + '.concat', backup):
+                key = os.path.normcase(os.path.abspath(path))
+                if key in reserved or os.path.lexists(path):
+                    raise PostProcessingError(f'Refusing to overwrite an existing or conflicting file: {path}')
+                reserved.add(key)
+
+        def identity(path):
+            st = os.stat(path)
+            return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+
+        backups, staged = [], {}
+        try:
+            originals = {src: identity(src) for src in files}
+            for i, (src, tmp, _) in enumerate(planned):
+                # Reserve names exclusively. A second run may have started since preflight.
+                for path in (tmp, tmp + '.concat'):
+                    with open(path, 'xb') as handle:
+                        staged[path] = os.fstat(handle.fileno())
+                render(src, i != 0)
+                if not i:
+                    self._check_cut_timestamps(tmp)
+            for src, tmp, backup in planned:
+                if identity(src) != originals[src] or not os.path.samestat(staged[tmp], os.lstat(tmp)):
+                    raise PostProcessingError(f'File changed during chapter removal: {src}')
+                mtime = os.stat(src).st_mtime
+                with open(backup, 'xb') as handle:
+                    staged[backup] = os.fstat(handle.fileno())
+                os.replace(src, backup)
+                backups.append((src, backup))
+                os.replace(tmp, src)
+                self.try_utime(src, mtime, mtime)
+        except BaseException as error:
+            # Include the current file even if its second rename was the one that failed.
+            for src, backup in reversed(backups):
+                try:
+                    os.replace(backup, src)
+                except OSError as restore_error:
+                    self.report_warning(f'Could not restore {src} from {backup}: {restore_error}')
+            if isinstance(error, (OSError, UnicodeError)):
+                raise PostProcessingError(f'Unable to finish chapter removal: {error}') from error
+            raise
+        finally:
+            for path, owned in staged.items():
+                with contextlib.suppress(FileNotFoundError):
+                    if os.path.samestat(owned, os.lstat(path)):
+                        self._delete_downloaded_files(path)
+        return [backup for _, backup in backups]
+
+    @staticmethod
+    def _retime_subtitles(filename, cuts):
+        # The concat demuxer can seek back to a discarded cue in sparse text streams.
+        # Map both endpoints onto the kept timeline, collapsing fully removed cues.
+        def shift(t):
+            removed = sum(max(0, min(t, c['end_time']) - c['start_time']) for c in cuts)
+            return round((t - removed) * 1000)
+
+        def stamp_ms(ms):
+            return '%02d:%02d:%02d,%03d' % timetuple_from_msec(ms)
+
+        stamp = r'(?:\d+:)?[0-5]\d:[0-5]\d[.,]\d{3}'
+        timing = re.compile(rf'^({stamp})[ \t]+-->[ \t]+({stamp})([ \t].*|)$', re.M)
+        vtt = filename.lower().endswith('.vtt')
+        output = prepend_extension(filename, 'temp')
+        with open(filename, encoding='utf-8-sig') as src:
+            blocks = re.split(r'\n[ \t]*\n+', src.read().strip())
+        with open(output, 'w', encoding='utf-8') as dst:
+            index = 0
+            for block in blocks:
+                if vtt and (re.search(rf'<{stamp}>', block) or block.startswith('X-TIMESTAMP-MAP')
+                            or '\nX-TIMESTAMP-MAP' in block):
+                    raise PostProcessingError(f'Unsupported WebVTT timestamp mapping or inline timing in {filename}')
+                match = timing.search(block)
+                if not match:
+                    if '-->' in block:
+                        raise PostProcessingError(f'Unsupported subtitle timing in {filename}')
+                    dst.write(block + '\n\n')
+                    continue
+                begin, finish = (parse_duration(ts.replace(',', '.')) for ts in match.group(1, 2))
+                if timing.search(block, match.end()) or begin is None or finish is None or finish <= begin:
+                    raise PostProcessingError(f'Ambiguous or reversed subtitle timing in {filename}')
+                start, end = shift(begin), shift(finish)
+                if end <= start:
+                    continue
+                index += 1
+                times = f'{stamp_ms(start)} --> {stamp_ms(end)}'
+                prefix = block[:match.start()] if vtt else f'{index}\n'
+                if vtt:
+                    times = times.replace(',', '.')
+                dst.write(prefix + times + match[3] + block[match.end():] + '\n\n')
+        return output
+
+    def _probe_cut_packets(self, filename, *selection):
+        if self.probe_basename != 'ffprobe':
+            raise PostProcessingError('Rounding cuts requires ffprobe')
+        # Stream packet records instead of buffering a full JSON dump for long recordings.
+        cmd = [self.probe_executable, '-v', 'error', *selection, '-show_entries',
+               'packet=stream_index,pts_time,dts_time,flags:format=start_time', '-of', 'compact=p=0',
+               self._ffmpeg_filename_argument(filename)]
+        self.write_debug(f'ffprobe command line: {shell_quote(cmd)}')
+        with Popen(cmd, text=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as proc:
+            try:
+                for line in proc.stdout:
+                    yield dict(item.split('=', 1) for item in line.strip().split('|') if '=' in item)
+            except BaseException:
+                proc.kill(timeout=None)
+                raise
+            if proc.wait():
+                raise PostProcessingError('ffprobe failed while checking chapter cuts')
+
+    def _keyframe_times(self, filename):
+        times, start_time = set(), None
+        for fields in self._probe_cut_packets(filename, '-select_streams', 'V:0'):
+            if 'start_time' in fields:
+                start_time = float_or_none(fields['start_time'])
+            if 'K' in fields.get('flags', ''):
+                pts = float_or_none(fields.get('pts_time'))
+                if pts is not None and math.isfinite(pts) and pts >= 0:
+                    times.add(pts)
+        if start_time is not None and -.010 <= start_time < 0 and 0 in times:
+            metadata = self.get_metadata_object(filename)
+            if self._opus_preroll(filename, metadata):
+                start_time = 0
+        if start_time != 0:
+            raise PostProcessingError('Cannot safely round cuts on an input with a nonzero or unknown start time')
+        return sorted(times)
+
+    def _check_cut_timestamps(self, filename):
+        # The concat demuxer cuts on DTS. Reordered frames or audio preroll may
+        # overlap the next segment even when its first video frame is a keyframe.
+        streams = self.get_metadata_object(filename).get('streams', [])
+        media = {str(s['index']) for s in streams if s.get('codec_type') in ('audio', 'video')}
+        # Matroska can omit initial DTS values until the decoder reorder queue fills.
+        preroll = {str(s['index']): int(s.get('has_b_frames') or 0)
+                   for s in streams if s.get('codec_type') == 'video'}
+        last_dts, max_pts = {}, {}
+        for fields in self._probe_cut_packets(filename):
+            stream = fields.get('stream_index')
+            if stream not in media:
+                continue
+            dts = float_or_none(fields.get('dts_time'))
+            pts = float_or_none(fields.get('pts_time'))
+            if any(t is not None and not math.isfinite(t) for t in (dts, pts)):
+                raise PostProcessingError('Non-finite timestamp in cut output')
+            if pts is None:
+                raise PostProcessingError('Missing presentation timestamp in cut output. Original retained')
+            if dts is None:
+                if stream in last_dts or not preroll.get(stream) or fields.get('dts_time') not in (None, 'N/A'):
+                    raise PostProcessingError('Missing decode timestamp in cut output. Original retained')
+                preroll[stream] -= 1
+            if ((dts is not None and stream in last_dts and dts <= last_dts[stream])
+                    or ('K' in fields.get('flags', '')
+                        and stream in max_pts and pts <= max_pts[stream])):
+                raise PostProcessingError(
+                    'Stream copy produced overlapping timestamps. Original retained. '
+                    'Try --force-keyframes-at-cuts instead of --round-cuts-to-keyframes')
+            if dts is not None:
+                last_dts[stream] = dts
+            max_pts[stream] = max(pts, max_pts.get(stream, pts))
+        if not media or not media.issubset(last_dts):
+            raise PostProcessingError('Could not verify output timestamps. Original retained')
+
+    def _align_removals(self, chapters, sponsors, filename, duration, keyframe_index=None):
+        # Preserve the chapter under a shortened or skipped removal. Manual ranges and
+        # SponsorBlock removals are overlays, so they must never become regular chapters.
+        ranges = []
+        for chapter in chapters + sponsors:
+            if not chapter.get('remove'):
+                continue
+            start, end = chapter.get('start_time'), chapter.get('end_time')
+            if (not isinstance(start, (int, float)) or not isinstance(end, (int, float))
+                    or not math.isfinite(start) or math.isnan(end) or end == -math.inf):
+                raise PostProcessingError('Invalid removal timestamp. Original retained')
+            ranges.append((max(0, start), min(duration, end)))
+        ranges.sort()
+        for chapter in chapters:
+            chapter.pop('remove', None)
+        result = chapters + [s for s in sponsors if not s.get('remove')]
+        merged = []
+        for start, end in ranges:
+            if end <= start:
+                continue
+            if merged and start <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+            else:
+                merged.append((start, end))
+
+        keyframes = None
+        for start, end in merged:
+            # A tail cut never resumes playback.
+            if end < duration:
+                if keyframes is None:
+                    keyframes = (keyframe_index or self._keyframe_times)(filename)
+                idx = bisect.bisect_right(keyframes, end)
+                if not idx or keyframes[idx - 1] <= start:
+                    self.report_warning(f'Skipping removal {start:g}-{end:g}s: no usable resume keyframe')
+                    continue
+                resume = keyframes[idx - 1]
+                if resume != end:
+                    self.to_screen(f'Shortening removal {start:g}-{end:g}s to resume at {resume:g}s')
+                end = resume
+            result.append({'start_time': start, 'end_time': end, 'remove': True})
+        return result
 
     def _mark_chapters_to_remove(self, chapters, sponsor_chapters):
         if self._remove_chapters_patterns:
@@ -116,6 +403,8 @@ class ModifyChaptersPP(FFmpegPostProcessor):
             if not sub_file or not os.path.exists(sub_file):
                 continue
             ext = sub['ext']
+            if self._round_to_keyframes and (ext not in ('srt', 'vtt') or not sub_file.lower().endswith(f'.{ext}')):
+                raise PostProcessingError('Rounded cuts support external SRT and WebVTT only. Original retained')
             if ext not in FFmpegSubtitlesConvertorPP.SUPPORTED_EXTS:
                 self.report_warning(f'Cannot remove chapters from external {ext} subtitles; "{sub_file}" is now out of sync')
                 continue
@@ -310,9 +599,161 @@ class ModifyChaptersPP(FFmpegPostProcessor):
             new_chapters.append(c)
         return new_chapters
 
-    def remove_chapters(self, filename, ranges_to_cut, concat_opts, force_keyframes=False):
+    def _decoded_digest(self, filename, select=None, *, cancel=None):
+        # Feed the same raw pixel bytes as the FFmpeg hash muxer to hashlib.
+        # Bound both decoders' queues and avoid buffering an entire frame in Python.
+        cmd = [self.executable, '-v', 'error', '-nostdin', '-xerror', '-copyts',
+               '-threads:v', '1', '-thread_queue_size', '1', '-filter_threads', '1',
+               '-i', self._ffmpeg_filename_argument(filename), '-map', '0:v:0']
+        if select:
+            cmd += ['-vf', f"select='not({select})'"]
+        cmd += ['-fps_mode', 'passthrough', '-threads:v', '1', '-thread_queue_size', '1',
+                '-c:v', 'rawvideo', '-f', 'rawvideo', '-']
+        digest = hashlib.sha256()
+        buffer = memoryview(bytearray(1024 * 1024))
+        size = 0
+        with Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+            try:
+                if cancel is not None and cancel.is_set():
+                    raise PostProcessingError('Frame verification cancelled. Original retained')
+                with cancel.track(proc) if cancel is not None else contextlib.nullcontext():
+                    while count := proc.stdout.readinto(buffer):
+                        digest.update(buffer[:count])
+                        size += count
+                    code = proc.wait()
+            except BaseException:
+                proc.kill(timeout=None)
+                raise
+        if code or not size:
+            raise PostProcessingError('Could not verify decoded frames. Original retained')
+        return f'SHA256={digest.hexdigest()}'
+
+    def _verify_retained_frames(self, filename, output, select):
+        cancel = _CutVerification()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            try:
+                source = pool.submit(self._decoded_digest, filename, select, cancel=cancel)
+                rendered = pool.submit(self._decoded_digest, output, cancel=cancel)
+                # A bounded wait keeps Ctrl+C responsive on Windows. Either failure stops both readers.
+                pending = {source, rendered}
+                while pending:
+                    done, pending = concurrent.futures.wait(
+                        pending, timeout=.25, return_when=concurrent.futures.FIRST_COMPLETED)
+                    for future in done:
+                        future.result()
+                if source.result() != rendered.result():
+                    raise PostProcessingError('Retained video frames differ. Original retained')
+            finally:
+                cancel.abort()
+
+    @staticmethod
+    def _opus_preroll(filename, metadata):
+        # Some Matroska muxers report the Opus decoder delay as the file start.
+        start = float_or_none(metadata.get('format', {}).get('start_time'))
+        streams = metadata.get('streams') or []
+        videos = [s for s in streams if s.get('codec_type') == 'video']
+        audio = [s for s in streams if s.get('codec_type') == 'audio']
+        return (start is not None and -.010 <= start < 0 and filename.lower().endswith(('.webm', '.mkv'))
+                and len(videos) == 1 and videos[0].get('codec_name') in ('vp9', 'av1')
+                and float_or_none(videos[0].get('start_time')) == 0 and bool(audio)
+                and all(s.get('codec_name') == 'opus' and float_or_none(s.get('start_time')) == start for s in audio))
+
+    def _mux_verified(self, filename, output, cuts, streams, args):
+        # Concat seek can duplicate sparse subtitle packets. Retime each SubRip
+        # stream independently and compare the resulting cues after remuxing.
+        with tempfile.TemporaryDirectory() as directory:
+            inputs = [(filename, ['-copyts'])]
+            captions = []
+            for i, stream in enumerate(streams):
+                if stream['codec_type'] != 'subtitle':
+                    args.extend(['-map', f'0:{i}', f'-map_metadata:s:{i}', f'0:s:{i}'])
+                    continue
+                path = os.path.join(directory, f'{i}.srt')
+                self.run_ffmpeg(filename, path, ['-map', f'0:{i}', '-c:s', 'copy'])
+                retimed = self._retime_subtitles(path, cuts)
+                if not os.path.getsize(retimed):
+                    raise PostProcessingError('No retained cues in embedded SubRip stream. Original retained')
+                flags = '+'.join(key for key, value in stream.get('disposition', {}).items() if value)
+                args.extend(['-map', f'{len(inputs)}:0', f'-map_metadata:s:{i}', f'0:s:{i}',
+                             f'-disposition:{i}', flags or '0'])
+                inputs.append((retimed, []))
+                captions.append((i, retimed))
+            self.real_run_ffmpeg(inputs, [(output, args)])
+            for i, path in captions:
+                check = os.path.join(directory, f'{i}.check.srt')
+                self.run_ffmpeg(output, check, ['-map', f'0:{i}', '-c:s', 'copy'])
+                if Path(check).read_text(encoding='utf-8').strip() != Path(path).read_text(encoding='utf-8').strip():
+                    raise PostProcessingError('Unexpected embedded subtitle timing or text. Original retained')
+
+    def _copy_verified(self, filename, output, cuts, metadata, keyframe_index=None):
+        # concat uses decode-time outpoints, so reordered frames can leak past a cut.
+        # Only drop whole groups of pictures and verify the decoded output before installation.
+        streams = metadata['streams']
+        videos = [s for s in streams if s['codec_type'] == 'video']
+        reordered = any(s.get('has_b_frames') for s in videos)
+        subs = [s for s in streams if s['codec_type'] == 'subtitle']
+        if subs and (not filename.lower().endswith('.mkv') or any(s.get('codec_name') != 'subrip' for s in subs)):
+            raise PostProcessingError('Only embedded SubRip in MKV is supported for rounded cuts. Original retained')
+        if (len(videos) != 1 or videos[0].get('codec_name') not in ('h264', 'hevc', 'vp9', 'av1')
+                or any(s['codec_type'] not in ('video', 'audio', 'subtitle') for s in streams)
+                or not filename.lower().endswith(('.mp4', '.mkv', '.webm')) or len(cuts) > 32
+                or (reordered and videos[0]['codec_name'] not in ('h264', 'hevc'))):
+            raise PostProcessingError('Unsupported stream layout or cut count for verified copy. Original retained')
+        duration = float_or_none(metadata.get('format', {}).get('duration'))
+        if not duration or not math.isfinite(duration) or duration < 0:
+            raise PostProcessingError('Cannot determine input duration for reordered frames')
+        keys = set((keyframe_index or self._keyframe_times)(filename))
+        drops, offsets = [], []
+        for cut in cuts:
+            start, end = cut['start_time'], cut['end_time']
+            if (reordered and start not in keys) or (end < duration and end not in keys):
+                raise PostProcessingError(
+                    'Cannot rule out overlapping timestamps for an unaligned B-frame cut. '
+                    'Original retained. Try --force-keyframes-at-cuts')
+            lo, hi = round(start * 1_000_000), round(end * 1_000_000)
+            drops.append(f'gte(@,{lo})*lt(@,{hi})')
+            offsets.append(f'gte(round(PTS*TB*1000000),{hi})*round({hi - lo}/(1000000*TB))')
+
+        drop = '+'.join(drops)
+        offset = '+'.join(offsets)
+        # Both timestamps must shift by the same amount, determined from the original PTS.
+        bsf = (f"noise=drop='{drop.replace('@', 'round(pts*tb*1000000)')}',"
+               f"setts=pts='PTS-({offset})':dts='DTS-({offset})'")
+        args = ['-map_chapters', '-1', '-c', 'copy', '-bsf:v', bsf]
+        if any(s['codec_type'] == 'audio' for s in streams):
+            args += ['-bsf:a', bsf]
+        self.to_screen('Copying media packets and verifying retained video frames')
+        self._mux_verified(filename, output, cuts, streams, args)
+        self._verify_retained_frames(filename, output, drop.replace('@', 'round(t*1000000)'))
+        out = self.get_metadata_object(output)
+        expected = duration - sum(c['end_time'] - c['start_time'] for c in cuts)
+
+        def layout(items):
+            return [(s.get('codec_type'), s.get('codec_name'), s.get('tags', {}).get('language'),
+                     s.get('tags', {}).get('title'), s.get('disposition', {}).get('default'),
+                     s.get('disposition', {}).get('forced')) for s in items]
+
+        actual = float_or_none(out.get('format', {}).get('duration'))
+        if (actual is None or not math.isfinite(actual) or abs(actual - expected) > .05
+                or layout(out.get('streams', [])) != layout(streams)):
+            raise PostProcessingError('Unexpected duration or streams after cutting. Original retained')
+
+    def remove_chapters(self, filename, ranges_to_cut, concat_opts, force_keyframes=False, check_reordering=False, keyframe_index=None):
         in_file = filename
         out_file = prepend_extension(in_file, 'temp')
+        if check_reordering:
+            metadata = self.get_metadata_object(filename)
+            if not metadata.get('streams'):
+                raise PostProcessingError('Cannot determine input stream layout')
+            if sum(s.get('codec_type') == 'video' for s in metadata['streams']) != 1:
+                raise PostProcessingError('Rounded cuts require exactly one video stream. Original retained')
+            start = float_or_none(metadata.get('format', {}).get('start_time'))
+            preroll = self._opus_preroll(filename, metadata)
+            if start != 0 and not preroll:
+                raise PostProcessingError('Cannot safely cut a nonzero or unknown start time. Original retained')
+            if preroll or any(s.get('has_b_frames') or s['codec_type'] == 'subtitle' for s in metadata['streams']):
+                self._copy_verified(filename, out_file, ranges_to_cut, metadata, keyframe_index)
+                return out_file
         if force_keyframes:
             in_file = self.force_keyframes(in_file, (t for c in ranges_to_cut for t in (c['start_time'], c['end_time'])))
         self.to_screen(f'Removing chapters from {filename}')

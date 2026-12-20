@@ -1831,6 +1831,21 @@ def create_parser():
         '--no-remove-chapters', dest='remove_chapters', action='store_const', const=None,
         help='Do not remove any chapters from the file (default)')
     postproc.add_option(
+        '--round-cuts-to-keyframes',
+        action='store_true', dest='round_cuts_to_keyframes', default=False,
+        help=(
+            'Resume at the last keyframe inside each chapter or SponsorBlock removal, including its end. '
+            'May retain unwanted material. Skips cuts with no safe resume keyframe. '
+            'Rejects overlapping output timestamps. H.264 and HEVC B-frames require aligned cuts in MP4 or MKV. '
+            'Supports embedded SubRip in MKV and short Opus pre-roll in VP9/AV1 WebM or MKV. '
+            'These paths verify decoded video (up to 32 cuts). Requires one video stream. '
+            'External subtitles must be SRT or WebVTT without inline timestamps or timestamp maps. '
+            'Requires ffprobe. Incompatible with --force-keyframes-at-cuts'))
+    postproc.add_option(
+        '--no-round-cuts-to-keyframes',
+        action='store_false', dest='round_cuts_to_keyframes',
+        help='Do not shorten chapter removals to existing keyframes (default)')
+    postproc.add_option(
         '--force-keyframes-at-cuts',
         action='store_true', dest='force_keyframes_at_cuts', default=False,
         help=(
