@@ -654,45 +654,34 @@ class ModifyChaptersPP(FFmpegPostProcessor):
             new_chapters.append(c)
         return new_chapters
 
-    @staticmethod
-    def _tune_decoder_pipe(pipe, size):
-        # Let FFmpeg write the next chunk while Python hashes the current one.
-        # Resize only the live pipe. A kernel limit must never require restarting FFmpeg.
-        with contextlib.suppress(ImportError, OSError, TypeError):
-            from fcntl import F_GETPIPE_SZ, F_SETPIPE_SZ, fcntl
-
-            if fcntl(pipe, F_GETPIPE_SZ) < size:
-                fcntl(pipe, F_SETPIPE_SZ, size)
-
     def _decoded_digest(self, filename, select=None, *, cancel=None):
-        # Feed the same raw pixel bytes as the FFmpeg hash muxer to hashlib.
-        # Bound both decoders' queues and avoid buffering an entire frame in Python.
+        # Hash the ordered raw pixels inside FFmpeg. Only the digest crosses the pipe.
         cmd = [self.executable, '-v', 'error', '-nostdin', '-xerror', '-copyts',
                '-threads:v', '1', '-thread_queue_size', '1', '-filter_threads', '1',
                '-i', self._ffmpeg_filename_argument(filename), '-map', '0:v:0']
         if select:
             cmd += ['-vf', f"select='not({select})'"]
         cmd += ['-fps_mode', 'passthrough', '-threads:v', '1', '-thread_queue_size', '1',
-                '-c:v', 'rawvideo', '-f', 'rawvideo', '-']
-        digest = hashlib.sha256()
-        buffer = memoryview(bytearray(1024 * 1024))
-        size = 0
+                '-c:v', 'rawvideo', '-f', 'hash', '-hash', 'sha256', '-']
+        # One SHA256 line including CRLF, plus one byte to detect extra output.
+        limit = len(b'SHA256=') + 64 + 3
         with Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
             try:
                 if cancel is not None and cancel.is_set():
                     raise PostProcessingError('Frame verification cancelled. Original retained')
                 with cancel.track(proc) if cancel is not None else contextlib.nullcontext():
-                    self._tune_decoder_pipe(proc.stdout, len(buffer))
-                    while count := proc.stdout.readinto(buffer):
-                        digest.update(buffer[:count])
-                        size += count
+                    result = proc.stdout.read(limit)
+                    if not re.fullmatch(rb'SHA256=[0-9a-f]{64}\r?\n', result):
+                        raise PostProcessingError('Could not verify decoded frames. Original retained')
                     code = proc.wait()
             except BaseException:
                 proc.kill(timeout=None)
                 raise
-        if code or not size:
+        # The hash muxer can succeed even when the filter selected no frames.
+        digest = result.rstrip().decode('ascii')
+        if code or digest == f'SHA256={hashlib.sha256().hexdigest()}':
             raise PostProcessingError('Could not verify decoded frames. Original retained')
-        return f'SHA256={digest.hexdigest()}'
+        return digest
 
     def _verify_retained_frames(self, filename, output, select):
         cancel = _CutVerification()

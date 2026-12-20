@@ -1,4 +1,4 @@
-"""R5 verification equivalence, cancellation, error propagation and full frame coverage."""
+"""Decoded frame verification equivalence, cancellation, error propagation and full frame coverage."""
 import hashlib
 import io
 import shutil
@@ -29,19 +29,27 @@ class TestFrameVerification(unittest.TestCase):
         self.addCleanup(proc.stop)
         return child
 
-    def test_partial_final_buffer(self):
+    def test_digest_record(self):
         data = bytes(range(256)) * 9000 + b'end'
-        self.decoder(data)
+        self.decoder(f'SHA256={hashlib.sha256(data).hexdigest()}\n'.encode())
         self.assertEqual(self.pp._decoded_digest('clip.mp4'), 'SHA256=' + hashlib.sha256(data).hexdigest())
 
     def test_one_byte_reads(self):
         data = b'partial reads are allowed'
 
-        class ShortReader(io.BytesIO):
-            def readinto(self, buf):
-                return super().readinto(buf[:1])
+        class ShortReader(io.RawIOBase):
+            def __init__(self, payload):
+                self.stream = io.BytesIO(payload)
 
-        self.decoder(b'').stdout = ShortReader(data)
+            def readable(self):
+                return True
+
+            def readinto(self, buf):
+                return self.stream.readinto(buf[:1])
+
+        reader = io.BufferedReader(ShortReader(f'SHA256={hashlib.sha256(data).hexdigest()}\n'.encode()))
+        self.addCleanup(reader.close)
+        self.decoder(b'').stdout = reader
         self.assertEqual(self.pp._decoded_digest('clip.mp4'), 'SHA256=' + hashlib.sha256(data).hexdigest())
 
     def test_reject_empty_output(self):
@@ -57,7 +65,7 @@ class TestFrameVerification(unittest.TestCase):
     def test_kill_interrupted_decoder(self):
         child = self.decoder(b'')
         child.stdout = MagicMock()
-        child.stdout.readinto.side_effect = KeyboardInterrupt
+        child.stdout.read.side_effect = KeyboardInterrupt
         with self.assertRaises(KeyboardInterrupt):
             self.pp._decoded_digest('clip.mp4')
         child.kill.assert_called_once_with(timeout=None)
@@ -124,23 +132,23 @@ class TestMediaVerification(unittest.TestCase):
         ], check=True)
         return video
 
-    def compare_r41(self, path, select=None):
+    def compare_raw(self, path, select=None):
         args = ['-vf', f"select='not({select})'"] if select else []
         reference = subprocess.check_output([
             'ffmpeg', '-v', 'error', '-nostdin', '-xerror', '-copyts', '-i', str(path), '-map', '0:v:0',
             *args, '-fps_mode', 'passthrough', '-threads:v', '1', '-c:v', 'rawvideo',
-            '-f', 'hash', '-hash', 'sha256', '-',
-        ], text=True).strip()
-        self.assertEqual(self.pp._decoded_digest(str(path), select), reference)
+            '-f', 'rawvideo', '-',
+        ])
+        self.assertEqual(self.pp._decoded_digest(str(path), select), 'SHA256=' + hashlib.sha256(reference).hexdigest())
 
     def test_match_unfiltered_mp4(self):
-        self.compare_r41(self.clip('test.mp4'))
+        self.compare_raw(self.clip('test.mp4'))
 
     def test_match_multicut_mkv(self):
-        self.compare_r41(self.clip('test.mkv'), 'gte(t,1)*lt(t,2)+gte(t,3)*lt(t,4)')
+        self.compare_raw(self.clip('test.mkv'), 'gte(t,1)*lt(t,2)+gte(t,3)*lt(t,4)')
 
     def test_match_ten_bit(self):
-        self.compare_r41(self.clip('test.mkv', depth=10), 'gte(t,2)*lt(t,4)')
+        self.compare_raw(self.clip('test.mkv', depth=10), 'gte(t,2)*lt(t,4)')
 
     def test_detect_change_far_from_join(self):
         source = self.clip('source.mkv')
