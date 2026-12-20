@@ -654,6 +654,16 @@ class ModifyChaptersPP(FFmpegPostProcessor):
             new_chapters.append(c)
         return new_chapters
 
+    @staticmethod
+    def _tune_decoder_pipe(pipe, size):
+        # Let FFmpeg write the next chunk while Python hashes the current one.
+        # Resize only the live pipe. A kernel limit must never require restarting FFmpeg.
+        with contextlib.suppress(ImportError, OSError, TypeError):
+            from fcntl import F_GETPIPE_SZ, F_SETPIPE_SZ, fcntl
+
+            if fcntl(pipe, F_GETPIPE_SZ) < size:
+                fcntl(pipe, F_SETPIPE_SZ, size)
+
     def _decoded_digest(self, filename, select=None, *, cancel=None):
         # Feed the same raw pixel bytes as the FFmpeg hash muxer to hashlib.
         # Bound both decoders' queues and avoid buffering an entire frame in Python.
@@ -672,6 +682,7 @@ class ModifyChaptersPP(FFmpegPostProcessor):
                 if cancel is not None and cancel.is_set():
                     raise PostProcessingError('Frame verification cancelled. Original retained')
                 with cancel.track(proc) if cancel is not None else contextlib.nullcontext():
+                    self._tune_decoder_pipe(proc.stdout, len(buffer))
                     while count := proc.stdout.readinto(buffer):
                         digest.update(buffer[:count])
                         size += count
