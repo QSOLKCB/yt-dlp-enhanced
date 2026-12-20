@@ -294,14 +294,24 @@ class ModifyChaptersPP(FFmpegPostProcessor):
         if self.probe_basename != 'ffprobe':
             raise PostProcessingError('Rounding cuts requires ffprobe')
         # Stream packet records instead of buffering a full JSON dump for long recordings.
-        cmd = [self.probe_executable, '-v', 'error', *selection, '-show_entries',
-               'packet=stream_index,pts_time,dts_time,flags:format=start_time', '-of', 'compact=p=0',
+        keyframes = selection == ('-select_streams', 'V:0')
+        entries = 'packet=pts_time,flags:format=start_time' if keyframes else 'packet=stream_index,pts_time,dts_time,flags'
+        cmd = [self.probe_executable, '-v', 'error', *selection, '-show_entries', entries, '-of', 'compact=p=0',
                self._ffmpeg_filename_argument(filename)]
         self.write_debug(f'ffprobe command line: {shell_quote(cmd)}')
         with Popen(cmd, text=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as proc:
             try:
                 for line in proc.stdout:
-                    yield dict(item.split('=', 1) for item in line.strip().split('|') if '=' in item)
+                    # Only the input index can discard non-key packets. Keep the format
+                    # record even for a missing or invalid start time.
+                    if keyframes and 'K' not in line and 'start_time=' not in line:
+                        continue
+                    fields = {}
+                    for item in line.strip().split('|'):
+                        name, sep, value = item.partition('=')
+                        if sep:
+                            fields[name] = value
+                    yield fields
             except BaseException:
                 proc.kill(timeout=None)
                 raise
@@ -338,25 +348,29 @@ class ModifyChaptersPP(FFmpegPostProcessor):
             stream = fields.get('stream_index')
             if stream not in media:
                 continue
-            dts = float_or_none(fields.get('dts_time'))
-            pts = float_or_none(fields.get('pts_time'))
-            if any(t is not None and not math.isfinite(t) for t in (dts, pts)):
+            raw_pts, raw_dts = fields.get('pts_time'), fields.get('dts_time')
+            pts = float_or_none(raw_pts)
+            # Audio and video without reordering often have identical timestamps.
+            dts = pts if raw_dts == raw_pts else float_or_none(raw_dts)
+            if (pts is not None and not math.isfinite(pts)) or (dts is not None and not math.isfinite(dts)):
                 raise PostProcessingError('Non-finite timestamp in cut output')
             if pts is None:
                 raise PostProcessingError('Missing presentation timestamp in cut output. Original retained')
+            previous = last_dts.get(stream)
             if dts is None:
-                if stream in last_dts or not preroll.get(stream) or fields.get('dts_time') not in (None, 'N/A'):
+                if previous is not None or not preroll.get(stream) or raw_dts not in (None, 'N/A'):
                     raise PostProcessingError('Missing decode timestamp in cut output. Original retained')
                 preroll[stream] -= 1
-            if ((dts is not None and stream in last_dts and dts <= last_dts[stream])
-                    or ('K' in fields.get('flags', '')
-                        and stream in max_pts and pts <= max_pts[stream])):
+            highest = max_pts.get(stream)
+            if ((dts is not None and previous is not None and dts <= previous)
+                    or (highest is not None and pts <= highest and 'K' in fields.get('flags', ''))):
                 raise PostProcessingError(
                     'Stream copy produced overlapping timestamps. Original retained. '
                     'Try --force-keyframes-at-cuts instead of --round-cuts-to-keyframes')
             if dts is not None:
                 last_dts[stream] = dts
-            max_pts[stream] = max(pts, max_pts.get(stream, pts))
+            if highest is None or pts > highest:
+                max_pts[stream] = pts
         if not media or not media.issubset(last_dts):
             raise PostProcessingError('Could not verify output timestamps. Original retained')
 
