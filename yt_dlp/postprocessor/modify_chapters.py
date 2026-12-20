@@ -664,6 +664,40 @@ class ModifyChaptersPP(FFmpegPostProcessor):
             if fcntl(pipe, F_GETPIPE_SZ) < size:
                 fcntl(pipe, F_SETPIPE_SZ, size)
 
+    @staticmethod
+    def _hash_decoder_output(proc, digest):
+        def update(block):
+            try:
+                digest.update(block)
+            except BaseException:
+                # Release a reader blocked waiting for the next chunk.
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                raise
+
+        buffer = memoryview(bytearray(2 * 1024 * 1024))
+        spare = pending = None
+        size = 0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            while count := proc.stdout.readinto(buffer):
+                # Only the read can overlap the previous update. Finish it before
+                # reusing that buffer or touching the same SHA-256 state.
+                if pending is not None:
+                    pending.result()
+                    pending = None
+                size += count
+                if count < len(buffer):
+                    # Short reads need no extra buffer or worker and may precede more data.
+                    digest.update(buffer[:count])
+                    continue
+                if spare is None:
+                    spare = memoryview(bytearray(len(buffer)))
+                pending = pool.submit(update, buffer)
+                buffer, spare = spare, buffer
+            if pending is not None:
+                pending.result()
+        return size
+
     def _decoded_digest(self, filename, select=None, *, cancel=None):
         # Feed the same raw pixel bytes as the FFmpeg hash muxer to hashlib.
         # Bound both decoders' queues and avoid buffering an entire frame in Python.
@@ -675,17 +709,13 @@ class ModifyChaptersPP(FFmpegPostProcessor):
         cmd += ['-fps_mode', 'passthrough', '-threads:v', '1', '-thread_queue_size', '1',
                 '-c:v', 'rawvideo', '-f', 'rawvideo', '-']
         digest = hashlib.sha256()
-        buffer = memoryview(bytearray(1024 * 1024))
-        size = 0
         with Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
             try:
                 if cancel is not None and cancel.is_set():
                     raise PostProcessingError('Frame verification cancelled. Original retained')
                 with cancel.track(proc) if cancel is not None else contextlib.nullcontext():
-                    self._tune_decoder_pipe(proc.stdout, len(buffer))
-                    while count := proc.stdout.readinto(buffer):
-                        digest.update(buffer[:count])
-                        size += count
+                    self._tune_decoder_pipe(proc.stdout, 1024 * 1024)
+                    size = self._hash_decoder_output(proc, digest)
                     code = proc.wait()
             except BaseException:
                 proc.kill(timeout=None)
