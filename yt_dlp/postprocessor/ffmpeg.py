@@ -293,15 +293,15 @@ class FFmpegPostProcessor(PostProcessor):
             None)
         return num, len(streams)
 
-    def _fixup_chapters(self, info):
+    def _fixup_chapters(self, info, *, get_duration=None):
         last_chapter = traverse_obj(info, ('chapters', -1))
         if last_chapter and not last_chapter.get('end_time'):
-            last_chapter['end_time'] = self._get_real_video_duration(info['filepath'])
+            last_chapter['end_time'] = (get_duration or self._get_real_video_duration)(info['filepath'])
 
-    def _get_real_video_duration(self, filepath, fatal=True):
+    def _get_real_video_duration(self, filepath, fatal=True, *, probe=None):
         try:
             duration = float_or_none(
-                traverse_obj(self.get_metadata_object(filepath), ('format', 'duration')))
+                traverse_obj((probe or self.get_metadata_object)(filepath), ('format', 'duration')))
             if not duration:
                 raise PostProcessingError('ffprobe returned empty duration')
             return duration
