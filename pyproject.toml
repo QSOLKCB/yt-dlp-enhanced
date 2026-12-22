@@ -91,7 +91,7 @@ pin-secretstorage = [
     "secretstorage==3.5.0",
 ]
 pin-deno = [
-    "deno==2.9.9",
+    "deno==2.9.10",
 ]
 
 [dependency-groups]
@@ -245,6 +245,7 @@ python = [
 exclude-newer = "7 days"
 
 [tool.uv.exclude-newer-package]
+deno = false
 pip = false
 protobug = false
 pyinstaller = false
