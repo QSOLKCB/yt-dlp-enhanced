@@ -681,19 +681,16 @@ Tip: Use `CTRL`+`F` (or `Command`+`F`)  to search by keywords
                                     from. Currently supported browsers are:
                                     brave, chrome, chromium, edge, firefox,
                                     helium, librewolf, opera, safari, vivaldi,
-                                    whale, zen.
-                                    Optionally, the KEYRING used for decrypting
-                                    Chromium cookies on Linux, the name/path of
-                                    the PROFILE to load cookies from, and the
-                                    CONTAINER name (if Firefox-based) ("none"
-                                    for no container) can be given with their
-                                    respective separators. By default, all
-                                    containers of the most recently accessed
-                                    profile are used. Currently supported
-                                    keyrings are: basictext, gnomekeyring,
-                                    kwallet, kwallet5, kwallet6
-                                    LibreWolf automatic discovery is Linux-
-                                    only; elsewhere supply a profile path.
+                                    whale, zen. Optionally, the KEYRING used for
+                                    decrypting Chromium cookies on Linux, the
+                                    name/path of the PROFILE to load cookies
+                                    from, and the CONTAINER name (if Firefox-
+                                    based) ("none" for no container) can be
+                                    given with their respective separators. By
+                                    default, all containers of the most recently
+                                    accessed profile are used. Currently
+                                    supported keyrings are: basictext,
+                                    gnomekeyring, kwallet, kwallet5, kwallet6
     --no-cookies-from-browser       Do not load cookies from browser (default)
     --cache-dir DIR                 Location in the filesystem where yt-dlp can
                                     store some downloaded information (such as
