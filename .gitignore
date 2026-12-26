@@ -63,6 +63,9 @@ cookies
 # Allow config/media files in testdata
 !test/**
 
+# Banner PNG should be explicitly added
+!banner/**
+
 # Python
 *.pyc
 *.pyo
