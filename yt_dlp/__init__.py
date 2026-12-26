@@ -388,6 +388,8 @@ def validate_options(opts):
 
         return chapters, ranges, from_url
 
+    if opts.round_cuts_to_keyframes and opts.force_keyframes_at_cuts:
+        raise ValueError('--round-cuts-to-keyframes and --force-keyframes-at-cuts are mutually exclusive')
     opts.remove_chapters, opts.remove_ranges, _ = parse_chapters('--remove-chapters', opts.remove_chapters)
     opts.download_ranges = download_range_func(*parse_chapters('--download-sections', opts.download_ranges, True))
 
@@ -564,6 +566,7 @@ def validate_options(opts):
     report_conflict('--fixup', 'fixup', val1=opts.fixup not in (None, 'never', 'ignore'), default='never')
     report_conflict('--recode-video', 'recodevideo')
     report_conflict('--remove-chapters', 'remove_chapters', default=[])
+    report_conflict('--remove-chapters', 'remove_ranges', default=[])
     report_conflict('--remux-video', 'remuxvideo')
     report_conflict('--sponsorblock-remove', 'sponsorblock_remove', default=set())
     report_conflict('--xattrs', 'xattrs')
@@ -682,7 +685,7 @@ def get_postprocessors(opts):
             opts.writesubtitles = True
 
     # ModifyChapters must run before FFmpegMetadataPP
-    if opts.remove_chapters or sponsorblock_query:
+    if opts.remove_chapters or opts.remove_ranges or sponsorblock_query:
         yield {
             'key': 'ModifyChapters',
             'remove_chapters_patterns': opts.remove_chapters,
@@ -690,6 +693,7 @@ def get_postprocessors(opts):
             'remove_ranges': opts.remove_ranges,
             'sponsorblock_chapter_title': opts.sponsorblock_chapter_title,
             'force_keyframes': opts.force_keyframes_at_cuts,
+            'round_to_keyframes': opts.round_cuts_to_keyframes,
         }
     # FFmpegMetadataPP should be run after FFmpegVideoConvertorPP and
     # FFmpegExtractAudioPP as containers before conversion may not support
