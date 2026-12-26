@@ -4,6 +4,7 @@
 import os
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -12,7 +13,7 @@ from test.helper import FakeYDL, report_warning
 from yt_dlp.update import UpdateInfo, Updater, UPDATE_SOURCES, _make_label
 
 
-# XXX: Keep in sync with yt_dlp.update.UPDATE_SOURCES
+# Upstream channels used by the test fixtures, independent of the fork's release channels.
 TEST_UPDATE_SOURCES = {
     'stable': 'yt-dlp/yt-dlp',
     'nightly': 'yt-dlp/yt-dlp-nightly-builds',
@@ -280,10 +281,13 @@ class TestUpdate(unittest.TestCase):
         test('testing', None, current_commit='9' * 40)
         test('testing', UpdateInfo('testing', commit='9' * 40))
 
+    @patch.dict('yt_dlp.update._INVERSE_UPDATE_SOURCES', {
+        TEST_UPDATE_SOURCES[channel]: channel for channel in ('nightly', 'master')
+    })
     def test_make_label(self):
         STABLE_REPO = UPDATE_SOURCES['stable']
-        NIGHTLY_REPO = UPDATE_SOURCES['nightly']
-        MASTER_REPO = UPDATE_SOURCES['master']
+        NIGHTLY_REPO = TEST_UPDATE_SOURCES['nightly']
+        MASTER_REPO = TEST_UPDATE_SOURCES['master']
 
         for inputs, expected in [
             ([STABLE_REPO, '2025.09.02', '2025.09.02'], f'stable@2025.09.02 from {STABLE_REPO}'),
