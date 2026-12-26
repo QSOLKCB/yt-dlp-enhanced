@@ -38,8 +38,8 @@ from .version import (
 
 UPDATE_SOURCES = {
     'stable': 'jbruchon/yt-dlp-enhanced',
-    'nightly': 'yt-dlp/yt-dlp-nightly-builds',
-    'master': 'yt-dlp/yt-dlp-master-builds',
+    # 'nightly': 'yt-dlp/yt-dlp-nightly-builds',
+    # 'master': 'yt-dlp/yt-dlp-master-builds',
 }
 REPOSITORY = UPDATE_SOURCES['stable']
 _INVERSE_UPDATE_SOURCES = {value: key for key, value in UPDATE_SOURCES.items()}
