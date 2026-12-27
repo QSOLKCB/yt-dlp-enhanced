@@ -557,8 +557,8 @@ class VKIE(VKBaseIE):
                 })
 
         for sub in data.get('subs') or {}:
-            subtitles.setdefault(sub.get('lang', 'en'), []).append({
-                'ext': sub.get('title', '.srt').split('.')[-1],
+            subtitles.setdefault(sub.get('lang') or 'en', []).append({
+                'ext': (sub.get('title') or '').rpartition('.')[-1] or 'srt',
                 'url': url_or_none(sub.get('url')),
             })
 
