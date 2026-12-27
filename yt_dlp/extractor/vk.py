@@ -556,10 +556,14 @@ class VKIE(VKBaseIE):
                     'ext': 'flv',
                 })
 
-        for sub in data.get('subs') or {}:
-            subtitles.setdefault(sub.get('lang') or 'en', []).append({
-                'ext': (sub.get('title') or '').rpartition('.')[-1] or 'srt',
-                'url': url_or_none(sub.get('url')),
+        for sub in data.get('subs') or []:
+            if not isinstance(sub, dict) or not (sub_url := url_or_none(sub.get('url'))):
+                continue
+            lang = traverse_obj(sub, ('lang', {str})) or 'en'
+            title = traverse_obj(sub, ('title', {str})) or ''
+            subtitles.setdefault(lang, []).append({
+                'ext': title.rpartition('.')[-1] or 'srt',
+                'url': sub_url,
             })
 
         return {

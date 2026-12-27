@@ -37,3 +37,27 @@ class TestVKSubtitles(unittest.TestCase):
             'en': [{'url': first, 'ext': 'vtt'}, {'url': second, 'ext': 'srt'}],
             'fr': [{'url': third, 'ext': 'ass'}],
         })
+
+    def test_invalid_tracks_cannot_replace_valid_subtitles(self):
+        url = 'https://example.invalid/good.vtt'
+        good = {'lang': 'en', 'title': 'good.vtt', 'url': url}
+        invalid = [
+            {'lang': lang, 'title': 'other.srt', **fields}
+            for lang in (None, '')
+            for fields in ({}, {'url': None}, {'url': ''}, {'url': 'bad'})
+        ]
+        for track in [None, *invalid]:
+            with self.subTest(track=track):
+                info = self.extract([good, track])
+                self.assertEqual(info['subtitles'], {'en': [{'url': url, 'ext': 'vtt'}]})
+
+    def test_non_string_fields_use_defaults(self):
+        url = 'https://example.invalid/captions'
+        for title in (42, {'text': 'talk.vtt'}):
+            with self.subTest(title=title):
+                info = self.extract([{'lang': 'ru', 'title': title, 'url': url}])
+                self.assertEqual(info['subtitles'], {'ru': [{'url': url, 'ext': 'srt'}]})
+        for lang in (['en'], 42):
+            with self.subTest(lang=lang):
+                info = self.extract([{'lang': lang, 'title': 'talk.vtt', 'url': url}])
+                self.assertEqual(info['subtitles'], {'en': [{'url': url, 'ext': 'vtt'}]})
