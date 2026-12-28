@@ -1,0 +1,94 @@
+name: Windows updater qualification
+on:
+  push:
+    branches: [ci/windows-updater-6c5db24]
+
+permissions: {}
+concurrency:
+  group: windows-updater-6c5db24
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Verify published asset and replace a running fixture
+    runs-on: windows-latest
+    timeout-minutes: 6
+    permissions:
+      contents: read  # Check out the exact candidate
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: 6c5db249cff3e1c1fd914ed24efc52199236a03c
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Run updater regression tests
+        run: python -B -Werror -m unittest -bv test.test_update test.test_update_integrity test.test_enhanced_release
+      - name: Inspect release as data and simulate GitHub responses on Windows
+        shell: python
+        run: |
+          import io, json, os, shutil, subprocess, sys, tempfile, time
+          from pathlib import Path
+          from unittest.mock import Mock, patch
+          sys.path.insert(0, os.getcwd())
+          from devscripts import enhanced_release as release
+          from yt_dlp import update
+
+          assert subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip() == '6c5db249cff3e1c1fd914ed24efc52199236a03c'
+          tag = '2026.12.25-enh'
+          digest = 'sha256:1fb7b3653d50c5f07829350eceddfe26ae29b05549d377358c4087b1c5319281'
+          root = 'https://github.com/jbruchon/yt-dlp-enhanced/releases'
+          api = 'https://api.github.com/repos/jbruchon/yt-dlp-enhanced/releases/latest'
+          assets = f'{root}/download/{tag}/'
+          with tempfile.TemporaryDirectory() as tmp:
+              folder = Path(tmp)
+              exe = folder / 'yt-dlp.exe'
+              subprocess.run(['curl.exe', '-fsSL', '--retry', '3', '--proto', '=https', '-o', str(exe), assets + exe.name], check=True)
+              files = release.metadata(exe, digest)
+              version = release.windows_version(folder)
+              print('Verified', digest, 'PowerShell FileVersion', repr(version), flush=True)
+              assert version == '2026.12.25'
+              subprocess.run([sys.executable, '-I', 'devscripts/enhanced_release.py', '--prepare', str(exe)], check=True)
+              for name, content in files.items():
+                  assert (folder / name).read_bytes() == content
+              print('PASS local preparation of both metadata files')
+              urls = {
+                  api: json.dumps({'tag_name': tag, 'target_commitish': 'master'}).encode(),
+                  root + '/latest/download/_update_spec': files['_update_spec'],
+                  assets + 'SHA2-256SUMS': files['SHA2-256SUMS'],
+                  assets + 'yt-dlp.exe': exe.read_bytes(),
+              }
+              seen = []
+              def respond(req):
+                  url = req if isinstance(req, str) else req.url
+                  seen.append(url)
+                  return io.BytesIO(urls[url])
+              ydl = Mock()
+              ydl.urlopen.side_effect = respond
+              installed = folder / 'installed' / exe.name
+              installed.parent.mkdir()
+              shutil.copyfile(Path(os.environ['SystemRoot']) / 'System32' / 'ping.exe', installed)
+              old = installed.read_bytes()
+              with subprocess.Popen([str(installed), '-n', '60', '127.0.0.1'], stdout=subprocess.DEVNULL) as proc:
+                  try:
+                      time.sleep(1)
+                      assert proc.poll() is None
+                      with patch.object(update, 'detect_variant', return_value='win_exe'), patch.object(update, '__version__', '2026.11.23'), patch('atexit.register'):
+                          client = update.Updater(ydl)
+                          client.filename = str(installed)
+                          assert client.update(), ydl.report_error.call_args
+                      assert proc.poll() is None and seen == list(urls), seen
+                      assert installed.read_bytes() == exe.read_bytes()
+                      assert Path(str(installed) + '.old').read_bytes() == old
+                      print('PASS running Windows fixture renamed, original retained and exact release bytes installed')
+                  finally:
+                      proc.terminate()
+              seen.clear()
+              with patch.object(update, 'detect_variant', return_value='win_exe'):
+                  client = update.Updater(ydl)
+                  client.filename = str(installed)
+                  assert client.current_version == version
+                  assert not client.update() and seen == [api]
+              ydl.report_error.assert_not_called()
+              print('PASS second check needed only the API response')
