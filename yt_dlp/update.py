@@ -43,6 +43,7 @@ REPOSITORY = UPDATE_SOURCES['stable']
 _INVERSE_UPDATE_SOURCES = {value: key for key, value in UPDATE_SOURCES.items()}
 
 _VERSION_RE = re.compile(r'(\d+\.)*\d+')
+_ENHANCED_TAG_RE = re.compile(r'([0-9]{4}\.[0-9]{2}\.[0-9]{2}(?:\.[0-9]+)?)-enh')
 _HASH_PATTERN = r'[\da-f]{40}'
 _COMMIT_RE = re.compile(rf'Generated from: https://(?:[^/?#]+/){{3}}commit/(?P<hash>{_HASH_PATTERN})')
 
@@ -337,8 +338,12 @@ class Updater:
             headers['Authorization'] = f'Bearer {github_token}'
         return json.loads(self.ydl.urlopen(Request(url, headers=headers)).read().decode())
 
+    def _enhanced_version(self, tag):
+        if self.requested_repo == REPOSITORY and (match := _ENHANCED_TAG_RE.fullmatch(tag)):
+            return match.group(1)
+
     def _get_version_info(self, tag: str) -> tuple[str | None, str | None]:
-        if _VERSION_RE.fullmatch(tag):
+        if _VERSION_RE.fullmatch(tag) or self._enhanced_version(tag):
             return tag, None
 
         api_info = self._call_api(tag)
@@ -405,11 +410,8 @@ class Updater:
         return resolved_tag
 
     def _version_compare(self, a: str, b: str):
-        """
-        Compare two version strings
-
-        This function SHOULD NOT be called if self._exact == True
-        """
+        """Compare numeric build versions, including compatibility locks."""
+        a, b = self._enhanced_version(a) or a, self._enhanced_version(b) or b
         if _VERSION_RE.fullmatch(f'{a}.{b}'):
             return version_tuple(a) >= version_tuple(b)
         return a == b
@@ -428,6 +430,10 @@ class Updater:
             self._report_network_error(f'obtain version info ({e})', delim='; Please try again later or')
             return None
 
+        # GitHub assets use the full tag, but the Windows binary embeds a numeric version.
+        resolved_tag = requested_version if self.requested_tag == 'latest' else self.requested_tag
+        requested_version = self._enhanced_version(resolved_tag) or requested_version
+
         if self._exact and self._origin != self.requested_repo:
             has_update = True
         elif requested_version:
@@ -440,7 +446,6 @@ class Updater:
         else:
             has_update = False
 
-        resolved_tag = requested_version if self.requested_tag == 'latest' else self.requested_tag
         current_label = _make_label(self._origin, self._channel.partition('@')[2] or self.current_version, self.current_version)
         requested_label = _make_label(self.requested_repo, resolved_tag, requested_version)
         latest_or_requested = f'{"Latest" if self.requested_tag == "latest" else "Requested"} version: {requested_label}'
@@ -456,9 +461,11 @@ class Updater:
         result_tag = self._process_update_spec(update_spec, resolved_tag)
         if not result_tag or result_tag == self.current_version:
             return None
-        elif result_tag == resolved_tag:
+        if result_tag == resolved_tag:
             result_version = requested_version
         elif _VERSION_RE.fullmatch(result_tag):
+            if not self._exact and self._enhanced_version(resolved_tag) and self._version_compare(self.current_version, result_tag):
+                return None
             result_version = result_tag
         else:  # actual version being updated to is unknown
             result_version = None
@@ -472,14 +479,17 @@ class Updater:
                 if not isinstance(error, HTTPError) or error.status != 404:
                     self._report_network_error(f'fetch checksums: {error}')
                     return None
-                self.ydl.report_warning('No hash information found for the release, skipping verification')
+                self._report_error('Missing SHA2-256SUMS for the requested release', True)
+                return None
             else:
-                for ln in hashes.decode().splitlines():
-                    if ln.endswith(_get_binary_name()):
-                        checksum = ln.split()[0]
-                        break
-                if not checksum:
-                    self.ydl.report_warning('The hash could not be found in the checksum file, skipping verification')
+                binary = _get_binary_name().encode()
+                matches = [
+                    fields[0] for line in hashes.splitlines()
+                    if len(fields := line.split(maxsplit=1)) == 2 and fields[1].removeprefix(b'*') == binary]
+                if len(matches) != 1 or not re.fullmatch(rb'[0-9a-fA-F]{64}', matches[0]):
+                    self._report_error('Expected exactly one valid checksum for the requested binary', True)
+                    return None
+                checksum = matches[0].decode('ascii')
 
         if _output:
             update_label = _make_label(self.requested_repo, result_tag, result_version)

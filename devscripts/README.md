@@ -26,6 +26,20 @@ Use ordinary Git merges when the remote shares history and the intended upstream
 
 An executable update requires a matching SHA-256 checksum; a release-provided checksum alone does not authenticate its publisher. Concurrent updates and hostile writers in the installation directory are not supported. Cookie reload refuses missing, malformed or known incomplete sources, but cannot establish that a browser supplied every cookie.
 
+## Windows releases with self-update
+
+Use a new tag of the form `YYYY.MM.DD[.revision]-enh` for each stable build. The numeric part must match the Windows file version. For another build on the same day, increment the numeric revision before rebuilding. Keep the asset name `yt-dlp.exe`.
+
+For a manually published GitHub release, attach the executable before publishing. **Enhanced Windows update metadata** checks the uploaded bytes against GitHub's digest and reads the Windows version resource without running the executable. It adds `SHA2-256SUMS` and then `_update_spec` without overwriting existing files. The default spec contains no compatibility locks. To retry a partial upload, run the workflow manually with the same tag. Resolve any conflicting metadata before retrying.
+
+For immutable releases or releases created with the Actions `GITHUB_TOKEN`, prepare all three files before publication. Put the final executable in a clean staging directory and run this from the repository root after any signing step.
+
+```sh
+python devscripts/enhanced_release.py --prepare dist/yt-dlp.exe
+```
+
+Upload the executable and both generated files together. A previously installed client can upgrade when a newer release supplies both files. Adding metadata to an old release alone cannot fix the version comparison in its executable.
+
 ## Provenance
 
 The parallel test runner was developed using ideas from [OPT v1.5.0](https://github.com/QSOLKCB/OPT/tree/2e521bba0f10f84046a59dfd5c3daee31b37d697). Earlier experimental diagnostics, audit context and benchmark notes are preserved in [the pre-cleanup revision](https://github.com/QSOLKCB/yt-dlp-enhanced/tree/4f9435dc916fd86b377a44aa76809bc4f8f06026). They are not required to run or maintain the downloader.
