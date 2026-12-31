@@ -562,6 +562,7 @@ The only reliable way to check if a site is supported is to try it.
  - **huya:live**: 虎牙直播
  - **huya:video**: 虎牙视频
  - **Hypem**
+ - **Hypnotube**
  - **Hytale**
  - **Icareus**
  - **IdagioAlbum**
