@@ -269,8 +269,7 @@ Tip: Use `CTRL`+`F` (or `Command`+`F`)  to search by keywords
                                     CHANNEL can be a repository as well. CHANNEL
                                     and TAG default to "stable" and "latest"
                                     respectively if omitted; See "UPDATE" for
-                                    details. Supported channels: stable,
-                                    nightly, master
+                                    details. Supported channels: stable
     -i, --ignore-errors             Ignore download and postprocessing errors.
                                     The download will be considered successful
                                     even if the postprocessing fails
@@ -1044,19 +1043,18 @@ Tip: Use `CTRL`+`F` (or `Command`+`F`)  to search by keywords
                                     (default)
     --round-cuts-to-keyframes       Resume at the last keyframe inside each
                                     chapter or SponsorBlock removal, including
-                                    its end. May retain unwanted material.
-                                    Skips cuts with no safe resume keyframe.
-                                    Rejects overlapping output timestamps.
-                                    H.264 and HEVC B-frames require aligned
-                                    cuts in MP4 or MKV. Supports embedded
-                                    SubRip in MKV and short Opus pre-roll in
-                                    VP9/AV1 WebM or MKV. These paths verify
-                                    decoded video (up to 32 cuts). Requires
-                                    one video stream. External subtitles must
-                                    be SRT or WebVTT without inline timestamps
-                                    or timestamp maps.
-                                    Requires ffprobe. Incompatible with
-                                    --force-keyframes-at-cuts
+                                    its end. May retain unwanted material. Skips
+                                    cuts with no safe resume keyframe. Rejects
+                                    overlapping output timestamps. H.264 and
+                                    HEVC B-frames require aligned cuts in MP4 or
+                                    MKV. Supports embedded SubRip in MKV and
+                                    short Opus pre-roll in VP9/AV1 WebM or MKV.
+                                    These paths verify decoded video (up to 32
+                                    cuts). Requires one video stream. External
+                                    subtitles must be SRT or WebVTT without
+                                    inline timestamps or timestamp maps.
+                                    Requires ffprobe. Incompatible with --force-
+                                    keyframes-at-cuts
     --no-round-cuts-to-keyframes    Do not shorten chapter removals to existing
                                     keyframes (default)
     --force-keyframes-at-cuts       Force keyframes at cuts when
