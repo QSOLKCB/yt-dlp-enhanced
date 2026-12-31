@@ -1365,6 +1365,9 @@ The only reliable way to check if a site is supported is to try it.
  - **SztvHu**
  - **t-online.de**: (**Currently broken**)
  - **Tagesschau**: (**Currently broken**)
+ - **tango**
+ - **tango:cdn**
+ - **tango:live**
  - **TapTapApp**
  - **TapTapAppIntl**
  - **TapTapMoment**
